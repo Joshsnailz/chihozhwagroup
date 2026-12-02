@@ -8,16 +8,35 @@ are invented for this project.
 
 ## Status
 
-Environment set up. No agent code yet.
+The environment and a thin Ollama client are in place. The agent itself is not built yet.
 
 ## Setup
 
-Requires `uv` and Ollama. The project runs on Python 3.14.
+Requires `uv` and Ollama with `qwen3:8b` pulled. The project runs on Python 3.14.
 
 ```
 uv sync --all-groups
 ```
 
 ```
-uv run pytest tests/test_dependencies.py
+uv run pytest
 ```
+
+Tests marked `live` call the real model and are skipped when Ollama is not running.
+To leave them out:
+
+```
+uv run pytest -m "not live"
+```
+
+## What is here
+
+| Path | What it is |
+|---|---|
+| `src/chihozhwagroup/ollama.py` | Client for the Ollama chat API. Sets the context length on every request, rejects a prompt that fills it, and measures time to first token. |
+| `src/chihozhwagroup/tools.py` | Writes the tools into the system prompt in Qwen3's published format, and parses and classifies every tool call the model attempts. |
+| `scripts/measure_runtime.py` | Context length, memory and speed of the model on this machine. |
+| `scripts/measure_prefix_cache.py` | How prompt layout changes the time to first token. |
+| `scripts/repro_dropped_tool_call.py` | Shows Ollama discarding a call to an undeclared tool. |
+| `scripts/compare_tool_paths.py` | Smoke comparison of Ollama's tool handling against the client's. |
+| `scripts/run_tau2.py` | Runs τ²-bench with the client as the agent. |
