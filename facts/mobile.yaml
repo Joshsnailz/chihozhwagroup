@@ -81,6 +81,13 @@ plans:
     included_roaming_zones: [zone-a, zone-b]
     open_to_new_customers: true
 
+  # Plans that are no longer sold. Customers who have one keep it.
+  - {id: mobile-starter, name: Mobile Starter, monthly_price_pence: 800, data_gb: 2, contract_months: 12, network: 4G, included_roaming_zones: [], open_to_new_customers: false, changes: [{field: monthly_price_pence, previous_value: 650, changed_on: 2026-04-01, reason: Annual price rise}, {field: open_to_new_customers, previous_value: true, changed_on: 2025-09-01, reason: Withdrawn from sale and replaced by Mobile Lite}]}
+  - {id: mobile-saver-10, name: Mobile Saver 10, monthly_price_pence: 1250, data_gb: 10, contract_months: 12, network: 4G, included_roaming_zones: [], open_to_new_customers: false, changes: [{field: monthly_price_pence, previous_value: 1100, changed_on: 2026-04-01, reason: Annual price rise}, {field: open_to_new_customers, previous_value: true, changed_on: 2025-09-01, reason: Withdrawn from sale}]}
+  - {id: mobile-traveller, name: Mobile Traveller, monthly_price_pence: 2600, data_gb: 60, contract_months: 24, network: 5G, included_roaming_zones: [zone-a, zone-b], open_to_new_customers: false, changes: [{field: monthly_price_pence, previous_value: 2450, changed_on: 2026-04-01, reason: Annual price rise}, {field: open_to_new_customers, previous_value: true, changed_on: 2026-02-01, reason: Withdrawn from sale and replaced by Mobile Unlimited}]}
+  - {id: mobile-flex, name: Mobile Flex, monthly_price_pence: 1800, data_gb: 25, contract_months: 1, network: 5G, included_roaming_zones: [], open_to_new_customers: true, changes: [{field: monthly_price_pence, previous_value: 1650, changed_on: 2026-04-01, reason: Annual price rise}]}
+  - {id: mobile-flex-unlimited, name: Mobile Flex Unlimited, monthly_price_pence: 3400, data_gb: unlimited, contract_months: 1, network: 5G, included_roaming_zones: [zone-a], open_to_new_customers: true}
+
 add_ons:
   - id: data-boost-5gb
     name: Data Boost 5 GB
@@ -105,6 +112,11 @@ add_ons:
     roaming_zone: zone-c
     valid_days: 7
     eligible_plans: [mobile-lite, mobile-core, mobile-plus, mobile-unlimited]
+
+  - {id: data-boost-20gb, name: Data Boost 20 GB, price_pence: 1500, billing: one_off, data_gb: 20, valid_days: 30, eligible_plans: [mobile-lite, mobile-core, mobile-plus, mobile-flex]}
+  - {id: data-extra-10gb, name: Monthly Data Extra 10 GB, price_pence: 500, billing: monthly, data_gb: 10, eligible_plans: [mobile-lite, mobile-core, mobile-starter, mobile-saver-10]}
+  - {id: roaming-week-zone-a, name: "Roaming Week, Zone A", price_pence: 1000, billing: one_off, roaming_zone: zone-a, valid_days: 7, eligible_plans: [mobile-lite, mobile-core, mobile-starter, mobile-saver-10, mobile-flex]}
+  - {id: roaming-month-zone-b, name: "Roaming Month, Zone B", price_pence: 6000, billing: one_off, roaming_zone: zone-b, valid_days: 30, eligible_plans: [mobile-lite, mobile-core, mobile-plus, mobile-flex, mobile-flex-unlimited]}
 
 fees:
   - id: late-payment

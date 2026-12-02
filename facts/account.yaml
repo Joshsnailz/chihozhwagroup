@@ -1,0 +1,145 @@
+# Chihozhwa Group: accounts, contracts and personal data. Everything in this file is
+# invented. Conventions are described at the top of mobile.yaml.
+
+area: account
+as_of: 2026-12-01
+currency: GBP
+
+fees:
+  - id: account-name-change
+    name: Change of account holder fee
+    amount_pence: 0
+    charged_when: Never. Moving an account to another person is free.
+
+policies:
+  - id: who-can-open-an-account
+    name: Opening an account
+    statement: >-
+      An account holder must be 18 or over and live in the UK. A line can be used by
+      someone under 18, but the account holder is responsible for the bill.
+    actioned_by: automatic
+    parameters:
+      minimum_age: 18
+      uk_address_required: true
+
+  - id: lines-per-account
+    name: Lines on one account
+    statement: >-
+      One account can hold up to 5 mobile lines and 1 home broadband service. Each
+      line has its own plan and its own contract end date.
+    actioned_by: automatic
+    parameters:
+      maximum_mobile_lines: 5
+      maximum_broadband_services: 1
+      contract_end_date_per_line: true
+
+  - id: end-of-contract
+    name: When the contract ends
+    statement: >-
+      The customer is told between 10 and 40 days before the minimum term ends. After
+      it ends the plan carries on month to month at the same price, and can be
+      cancelled with 30 days' notice and no charge.
+    actioned_by: automatic
+    parameters:
+      notice_sent_days_before_at_least: 10
+      notice_sent_days_before_at_most: 40
+      cancellation_notice_days: 30
+      price_changes_at_end: false
+
+  - id: change-of-address
+    name: Change of address
+    statement: >-
+      A customer changes the billing address in the app. A support agent can change it
+      after the identity check. For home broadband a change of address is a home move.
+    actioned_by: customer
+    parameters:
+      agent_can_change_after_identity_check: true
+      broadband_address_change_is_home_move: true
+
+  - id: change-of-account-holder
+    name: Passing an account to someone else
+    statement: >-
+      An account can be moved to another person if both agree and the new holder
+      passes a credit check. The contract carries on with the same end date. It is
+      done by the account team, not by a support agent.
+    actioned_by: agent
+    parameters:
+      both_parties_must_agree: true
+      credit_check_for_new_holder: true
+      done_by: account team
+
+  - id: personal-data-requests
+    name: Asking for personal data
+    statement: >-
+      A customer can ask for a copy of the personal data held about them through the
+      data request form. It is sent within one month and is free. A support agent does
+      not read personal data out beyond what is needed for the conversation.
+    actioned_by: customer
+    parameters:
+      answered_within_months: 1
+      charge_pence: 0
+      requested_through: data request form
+
+  - id: marketing-preferences
+    name: Marketing messages
+    statement: >-
+      A customer can stop marketing by text, email, post or phone in the app, or by
+      asking a support agent. Service messages such as bills and outage updates are
+      still sent.
+    actioned_by: agent
+    parameters:
+      agent_can_change: true
+      service_messages_can_be_stopped: false
+
+  - id: password-and-pin
+    name: Passwords and PINs
+    statement: >-
+      A support agent never asks for a password, a full card number or a one-time
+      code. A customer who is asked for one by someone claiming to be from Chihozhwa
+      Group should end the contact and report it.
+    actioned_by: agent
+    parameters:
+      agent_asks_for_password: false
+      agent_asks_for_one_time_code: false
+
+  - id: credit-balance
+    name: Credit on an account
+    statement: >-
+      Credit on an account is used against the next bills. A customer can ask for
+      credit of 5 pounds or more to be refunded, and any credit left when an account
+      closes is refunded automatically within 30 days.
+    actioned_by: agent
+    parameters:
+      minimum_refund_pence: 500
+      refunded_on_closure_within_days: 30
+
+  - id: account-closure
+    name: Closing an account
+    statement: >-
+      When the last service on an account ends, the account stays open for 90 days so
+      the final bill can be paid and seen in the app, and is then closed.
+    actioned_by: automatic
+    parameters:
+      open_after_last_service_days: 90
+
+  - id: debt-collection
+    name: Unpaid final bill
+    statement: >-
+      A final bill unpaid after 60 days is passed to a collections agency and reported
+      to credit reference agencies. Before that the customer is offered a payment plan.
+    actioned_by: automatic
+    parameters:
+      passed_to_collections_after_days: 60
+      payment_plan_offered_first: true
+
+  - id: referral-scheme
+    name: Referring a friend
+    statement: >-
+      A customer who refers a friend gets 20 pounds of account credit once the friend
+      has paid their first bill. A customer can earn credit for up to 10 friends in a
+      calendar year.
+    actioned_by: automatic
+    parameters:
+      referrer_credit_pence: 2000
+      paid_after_friends_first_bill: true
+      maximum_referrals_per_year: 10

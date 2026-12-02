@@ -1,0 +1,90 @@
+# Chihozhwa Group: calling and texting abroad from the UK. Everything in this file is
+# invented. Conventions are described at the top of mobile.yaml.
+#
+# This is not roaming. Roaming is using the phone while abroad, and it is in
+# mobile.yaml. These are the prices for calling a foreign number from the UK.
+
+area: international
+as_of: 2026-12-01
+currency: GBP
+
+call_rates:
+  - {id: calls-europe-1, name: Europe 1, countries: [France, Germany, Ireland, Italy, Netherlands, Portugal, Spain], pence_per_minute: 15, pence_per_text: 10, included_in_plans: [mobile-unlimited]}
+  - {id: calls-europe-2, name: Europe 2, countries: [Greece, Poland, Romania, Sweden, Switzerland, Turkey], pence_per_minute: 35, pence_per_text: 15, included_in_plans: []}
+  - {id: calls-north-america, name: North America, countries: [Canada, United States], pence_per_minute: 10, pence_per_text: 10, included_in_plans: [mobile-unlimited]}
+  - {id: calls-southern-africa, name: Southern Africa, countries: [Botswana, Mozambique, South Africa, Zambia, Zimbabwe], pence_per_minute: 60, pence_per_text: 20, included_in_plans: []}
+  - {id: calls-east-and-west-africa, name: East and West Africa, countries: [Ghana, Kenya, Nigeria, Tanzania, Uganda], pence_per_minute: 70, pence_per_text: 20, included_in_plans: []}
+  - {id: calls-south-asia, name: South Asia, countries: [Bangladesh, India, Pakistan, Sri Lanka], pence_per_minute: 25, pence_per_text: 15, included_in_plans: []}
+  - {id: calls-asia-pacific, name: Asia Pacific, countries: [Australia, China, Japan, New Zealand, Singapore], pence_per_minute: 40, pence_per_text: 20, included_in_plans: []}
+  - {id: calls-middle-east, name: Middle East, countries: [Egypt, Jordan, Saudi Arabia, United Arab Emirates], pence_per_minute: 55, pence_per_text: 20, included_in_plans: []}
+  - {id: calls-latin-america, name: Latin America, countries: [Argentina, Brazil, Colombia, Mexico], pence_per_minute: 65, pence_per_text: 25, included_in_plans: []}
+
+fees:
+  - id: premium-rate-bar-removal
+    name: Premium rate bar removal
+    amount_pence: 0
+    charged_when: Never. Adding or removing the bar on premium rate numbers is free.
+
+policies:
+  - id: international-call-billing
+    name: How calls abroad are charged
+    statement: >-
+      A call from the UK to a foreign number is charged by the minute, rounded up to
+      the next full minute, with a minimum charge of one minute. Calls to mobiles and
+      landlines in a country cost the same.
+    actioned_by: automatic
+    parameters:
+      rounded_up_to_seconds: 60
+      minimum_charge_minutes: 1
+      mobile_and_landline_same_price: true
+
+  - id: international-not-roaming
+    name: Calls abroad are not roaming
+    statement: >-
+      Calling a foreign number from the UK uses these call rates. Using the phone in
+      another country uses the roaming zones. A plan that includes roaming in a
+      country does not for that reason include calls to it from the UK.
+    actioned_by: automatic
+    parameters:
+      roaming_inclusion_covers_calls_from_uk: false
+
+  - id: international-bar
+    name: Barring calls abroad
+    statement: >-
+      Calls to foreign numbers are allowed on every line by default. A support agent
+      can bar or allow them at the customer's request, and the change applies within
+      15 minutes.
+    actioned_by: agent
+    parameters:
+      default_state: allowed
+      takes_effect_within_minutes: 15
+
+  - id: unlisted-countries
+    name: Countries not listed
+    statement: >-
+      A country that is in none of the groups is charged at 1 pound 50 pence a minute
+      and 40 pence a text.
+    actioned_by: automatic
+    parameters:
+      pence_per_minute: 150
+      pence_per_text: 40
+
+  - id: receiving-calls-from-abroad
+    name: Receiving calls from abroad
+    statement: >-
+      Receiving a call or a text from a foreign number while in the UK is free.
+    actioned_by: automatic
+    parameters:
+      charge_pence: 0
+
+  - id: spend-cap
+    name: Spend cap
+    statement: >-
+      Each line has a cap on charges outside the plan, which the customer sets in the
+      app. It is 20 pounds a month unless the customer changes it. When the cap is
+      reached, chargeable calls and texts are blocked until the next bill date.
+    actioned_by: customer
+    parameters:
+      default_cap_pence: 2000
+      blocked_when_reached: true
+      set_by: customer in the app

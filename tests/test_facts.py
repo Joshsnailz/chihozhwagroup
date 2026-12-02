@@ -94,7 +94,7 @@ def test_atoms_have_unique_ids(mobile):
 
 def test_atom_count(mobile):
     # Changing the number of facts is deliberate, so it has to be changed here too.
-    assert len(mobile.atoms()) == 76
+    assert len(mobile.atoms()) == 125
 
 
 def test_atoms_carry_the_values_in_the_file(mobile):
@@ -120,13 +120,27 @@ def test_every_price_change_matches_the_annual_rise(mobile):
 
 
 def test_dearer_plans_never_give_less(mobile):
+    # Holds for the plans on sale with a minimum term. Withdrawn plans and one-month
+    # plans are priced on other grounds.
     def data(plan):
         return float("inf") if plan.data_gb == "unlimited" else plan.data_gb
 
-    plans = sorted(mobile.plans, key=lambda plan: plan.monthly_price_pence)
+    on_sale = [p for p in mobile.plans if p.open_to_new_customers and p.contract_months > 1]
+    plans = sorted(on_sale, key=lambda plan: plan.monthly_price_pence)
+    assert len(plans) == 4
     for cheaper, dearer in itertools.pairwise(plans):
         assert data(dearer) >= data(cheaper)
         assert set(dearer.included_roaming_zones) >= set(cheaper.included_roaming_zones)
+
+
+def test_one_month_plan_costs_more_than_the_same_data_on_a_contract(mobile):
+    plans = {plan.id: plan for plan in mobile.plans}
+    assert plans["mobile-flex"].data_gb == plans["mobile-core"].data_gb
+    assert plans["mobile-flex"].monthly_price_pence > plans["mobile-core"].monthly_price_pence
+    assert (
+        plans["mobile-flex-unlimited"].monthly_price_pence
+        > plans["mobile-unlimited"].monthly_price_pence
+    )
 
 
 def test_fee_named_in_a_policy_exists(mobile):
@@ -179,6 +193,71 @@ def test_ticket_response_must_come_before_resolution():
     )
 
 
+def test_instalments_must_add_up_to_the_price():
+    raw_devices = yaml.safe_load((FACTS / "devices.yaml").read_text(encoding="utf-8"))
+    rejected(
+        raw_devices,
+        lambda f: f["devices"][0].update(monthly_instalment_pence=650),
+        "do not add up",
+    )
+
+
+def test_5g_coverage_cannot_be_wider_than_4g():
+    raw_coverage = yaml.safe_load((FACTS / "coverage.yaml").read_text(encoding="utf-8"))
+    rejected(
+        raw_coverage,
+        lambda f: f["coverage_areas"][0].update(mobile_5g_percent=100),
+        "cannot be wider than 4G",
+    )
+
+
+def test_promotion_cannot_end_before_it_starts():
+    raw_promotions = yaml.safe_load((FACTS / "promotions.yaml").read_text(encoding="utf-8"))
+    rejected(
+        raw_promotions,
+        lambda f: f["promotions"][0].update(ends_on="2026-01-01"),
+        "ends before it starts",
+    )
+
+
+def test_channel_cannot_close_before_it_opens():
+    raw_contact = yaml.safe_load((FACTS / "contact.yaml").read_text(encoding="utf-8"))
+    rejected(
+        raw_contact, lambda f: f["channels"][2].update(closes_hour=7), "closes before it opens"
+    )
+
+
+def test_country_cannot_be_in_two_call_rate_groups():
+    raw_calls = yaml.safe_load((FACTS / "international.yaml").read_text(encoding="utf-8"))
+    rejected(raw_calls, lambda f: f["call_rates"][1]["countries"].append("France"), "is in both")
+
+
+def test_reference_to_a_plan_in_no_file_is_rejected(tmp_path, raw):
+    promotion = {
+        "id": "ghost",
+        "name": "Ghost Offer",
+        "applies_to": ["mobile-mega"],
+        "monthly_discount_pence": 100,
+        "discount_months": 1,
+        "starts_on": "2026-01-01",
+        "ends_on": "2026-02-01",
+        "new_customers_only": True,
+    }
+    (tmp_path / "mobile.yaml").write_text(yaml.safe_dump(raw))
+    (tmp_path / "promotions.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "area": "promotions",
+                "as_of": raw["as_of"],
+                "currency": "GBP",
+                "promotions": [promotion],
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="unknown plan 'mobile-mega'"):
+        load_all(tmp_path)
+
+
 def test_same_entity_in_two_files_is_rejected(tmp_path, raw):
     (tmp_path / "mobile.yaml").write_text(yaml.safe_dump(raw))
     (tmp_path / "copy.yaml").write_text(yaml.safe_dump({**raw, "area": "copy"}))
@@ -189,12 +268,19 @@ def test_same_entity_in_two_files_is_rejected(tmp_path, raw):
 # All areas together
 
 ATOM_COUNTS = {
-    "mobile": 76,
-    "broadband": 84,
+    "mobile": 125,
+    "broadband": 108,
     "billing": 35,
     "outages": 25,
     "tickets": 25,
     "handoff": 34,
+    "devices": 210,
+    "coverage": 306,
+    "promotions": 92,
+    "contact": 51,
+    "international": 55,
+    "sim": 90,
+    "account": 42,
 }
 
 TEAMS = {
@@ -205,7 +291,17 @@ TEAMS = {
     "account team",
 }
 # The tools a procedure may name. The mock API has to provide each of them.
-AGENT_TOOLS = {"check_outage", "run_line_test", "create_ticket", "book_engineer"}
+AGENT_TOOLS = {
+    "check_outage",
+    "run_line_test",
+    "create_ticket",
+    "book_engineer",
+    "get_line_details",
+    "set_roaming",
+    "refresh_network_connection",
+    "block_sim",
+    "order_replacement_sim",
+}
 
 
 @pytest.fixture(scope="module")
@@ -214,7 +310,11 @@ def areas() -> dict[str, Facts]:
 
 
 def test_every_area_loads(areas):
-    assert set(areas) == {"mobile", "broadband", "billing", "outages", "tickets", "handoff"}
+    assert set(areas) == set(ATOM_COUNTS)
+
+
+def test_total_number_of_atoms(areas):
+    assert sum(len(facts.atoms()) for facts in areas.values()) == 1198
 
 
 def test_atom_ids_are_unique_across_areas(areas):
@@ -265,7 +365,8 @@ def test_procedures_only_name_known_tools(areas):
 def test_handoffs_go_to_known_teams(areas):
     targets = {
         policy.parameters["handed_to"]
-        for policy in areas["handoff"].policies
+        for facts in areas.values()
+        for policy in facts.policies
         if "handed_to" in policy.parameters
     }
     assert targets <= TEAMS
@@ -290,3 +391,83 @@ def test_agent_refund_limit_covers_every_fee(areas):
     limit = next(p for p in areas["billing"].policies if p.id == "refunds").parameters
     fees = [fee for facts in areas.values() for fee in facts.fees]
     assert all(fee.amount_pence <= limit["agent_approval_limit_pence"] for fee in fees)
+
+
+def all_plans(areas) -> dict:
+    return {plan.id: plan for plan in [*areas["mobile"].plans, *areas["broadband"].broadband_plans]}
+
+
+def test_town_without_full_fibre_gets_a_part_fibre_plan(areas):
+    plans = all_plans(areas)
+    for town in areas["coverage"].coverage_areas:
+        technology = plans[town.fastest_broadband_plan].technology
+        assert technology == ("full_fibre" if town.full_fibre_available else "part_fibre")
+
+
+def test_fastest_plan_in_a_town_is_on_sale(areas):
+    plans = all_plans(areas)
+    for town in areas["coverage"].coverage_areas:
+        assert plans[town.fastest_broadband_plan].open_to_new_customers
+
+
+def test_promotion_never_makes_a_plan_free(areas):
+    plans = all_plans(areas)
+    for promotion in areas["promotions"].promotions:
+        for plan_id in promotion.applies_to:
+            assert promotion.monthly_discount_pence < plans[plan_id].monthly_price_pence
+
+
+def test_promotions_include_ended_running_and_future_ones(areas):
+    today = areas["promotions"].as_of
+    promotions = areas["promotions"].promotions
+    assert [p for p in promotions if p.ends_on < today]
+    assert [p for p in promotions if p.starts_on <= today <= p.ends_on]
+    assert [p for p in promotions if p.starts_on > today]
+
+
+def test_promotion_codes_are_unique(areas):
+    codes = [p.code for p in areas["promotions"].promotions if p.code]
+    assert len(codes) == len(set(codes))
+
+
+def test_5g_phone_is_never_cheaper_than_the_same_brands_4g_phone(areas):
+    devices = areas["devices"].devices
+    for brand in {device.brand for device in devices}:
+        own = [device for device in devices if device.brand == brand]
+        cheapest_5g = min(d.upfront_price_pence for d in own if d.network == "5G")
+        assert all(d.upfront_price_pence < cheapest_5g for d in own if d.network == "4G")
+
+
+def test_people_channels_keep_the_staffed_hours(areas):
+    hours = next(p for p in areas["handoff"].policies if p.id == "staffed-hours").parameters
+    channels = {channel.id: channel for channel in areas["contact"].channels}
+    for name in ("support-phone", "live-chat"):
+        assert channels[name].opens_hour == hours["opens_hour"]
+        assert channels[name].closes_hour == hours["closes_hour"]
+        assert channels[name].days == hours["staffed_days"]
+
+
+def test_assistants_are_always_open_and_not_people(areas):
+    for channel in areas["contact"].channels:
+        if not channel.staffed_by_people:
+            assert (channel.opens_hour, channel.closes_hour, channel.days) == (0, 24, "every day")
+
+
+def test_calls_abroad_are_included_only_in_the_top_plan(areas):
+    for rate in areas["international"].call_rates:
+        assert set(rate.included_in_plans) <= {"mobile-unlimited"}
+
+
+def test_unlisted_country_costs_more_than_any_listed_one(areas):
+    unlisted = next(
+        p for p in areas["international"].policies if p.id == "unlisted-countries"
+    ).parameters
+    for rate in areas["international"].call_rates:
+        assert rate.pence_per_minute < unlisted["pence_per_minute"]
+        assert rate.pence_per_text < unlisted["pence_per_text"]
+
+
+def test_broadband_extras_are_only_for_real_broadband_plans(areas):
+    broadband = {plan.id for plan in areas["broadband"].broadband_plans}
+    for extra in areas["broadband"].extras:
+        assert set(extra.available_with) <= broadband

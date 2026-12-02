@@ -1,0 +1,125 @@
+# Chihozhwa Group: coverage by town. Everything in this file is invented: the towns are
+# real places, and the coverage figures are made up for a company that does not exist.
+# Conventions are described at the top of mobile.yaml.
+#
+# Percentages are of outdoor locations in the town. A town with no full fibre can only
+# have Fibre Essential.
+
+area: coverage
+as_of: 2026-12-01
+currency: GBP
+
+coverage_areas:
+  - {id: aberdeen, name: Aberdeen, region: Scotland, mobile_4g_percent: 97, mobile_5g_percent: 62, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: dundee, name: Dundee, region: Scotland, mobile_4g_percent: 98, mobile_5g_percent: 70, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: edinburgh, name: Edinburgh, region: Scotland, mobile_4g_percent: 99, mobile_5g_percent: 91, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: glasgow, name: Glasgow, region: Scotland, mobile_4g_percent: 99, mobile_5g_percent: 93, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: inverness, name: Inverness, region: Scotland, mobile_4g_percent: 94, mobile_5g_percent: 41, full_fibre_available: false, fastest_broadband_plan: fibre-essential}
+  - {id: stirling, name: Stirling, region: Scotland, mobile_4g_percent: 96, mobile_5g_percent: 55, full_fibre_available: true, fastest_broadband_plan: fibre-ultra}
+  - {id: oban, name: Oban, region: Scotland, mobile_4g_percent: 81, mobile_5g_percent: 0, full_fibre_available: false, fastest_broadband_plan: fibre-essential}
+  - {id: newcastle-upon-tyne, name: Newcastle upon Tyne, region: North East, mobile_4g_percent: 99, mobile_5g_percent: 88, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: sunderland, name: Sunderland, region: North East, mobile_4g_percent: 98, mobile_5g_percent: 79, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: durham, name: Durham, region: North East, mobile_4g_percent: 96, mobile_5g_percent: 58, full_fibre_available: true, fastest_broadband_plan: fibre-ultra}
+  - {id: middlesbrough, name: Middlesbrough, region: North East, mobile_4g_percent: 98, mobile_5g_percent: 74, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: hexham, name: Hexham, region: North East, mobile_4g_percent: 88, mobile_5g_percent: 12, full_fibre_available: false, fastest_broadband_plan: fibre-essential}
+  - {id: manchester, name: Manchester, region: North West, mobile_4g_percent: 99, mobile_5g_percent: 95, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: liverpool, name: Liverpool, region: North West, mobile_4g_percent: 99, mobile_5g_percent: 92, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: preston, name: Preston, region: North West, mobile_4g_percent: 98, mobile_5g_percent: 71, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: lancaster, name: Lancaster, region: North West, mobile_4g_percent: 95, mobile_5g_percent: 49, full_fibre_available: true, fastest_broadband_plan: fibre-ultra}
+  - {id: carlisle, name: Carlisle, region: North West, mobile_4g_percent: 94, mobile_5g_percent: 38, full_fibre_available: false, fastest_broadband_plan: fibre-essential}
+  - {id: kendal, name: Kendal, region: North West, mobile_4g_percent: 86, mobile_5g_percent: 9, full_fibre_available: false, fastest_broadband_plan: fibre-essential}
+  - {id: leeds, name: Leeds, region: Yorkshire, mobile_4g_percent: 99, mobile_5g_percent: 93, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: sheffield, name: Sheffield, region: Yorkshire, mobile_4g_percent: 99, mobile_5g_percent: 89, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: york, name: York, region: Yorkshire, mobile_4g_percent: 98, mobile_5g_percent: 76, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: hull, name: Hull, region: Yorkshire, mobile_4g_percent: 98, mobile_5g_percent: 68, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: harrogate, name: Harrogate, region: Yorkshire, mobile_4g_percent: 96, mobile_5g_percent: 52, full_fibre_available: true, fastest_broadband_plan: fibre-ultra}
+  - {id: whitby, name: Whitby, region: Yorkshire, mobile_4g_percent: 84, mobile_5g_percent: 0, full_fibre_available: false, fastest_broadband_plan: fibre-essential}
+  - {id: birmingham, name: Birmingham, region: Midlands, mobile_4g_percent: 99, mobile_5g_percent: 96, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: nottingham, name: Nottingham, region: Midlands, mobile_4g_percent: 99, mobile_5g_percent: 87, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: leicester, name: Leicester, region: Midlands, mobile_4g_percent: 99, mobile_5g_percent: 85, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: coventry, name: Coventry, region: Midlands, mobile_4g_percent: 99, mobile_5g_percent: 83, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: derby, name: Derby, region: Midlands, mobile_4g_percent: 98, mobile_5g_percent: 72, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: shrewsbury, name: Shrewsbury, region: Midlands, mobile_4g_percent: 93, mobile_5g_percent: 31, full_fibre_available: false, fastest_broadband_plan: fibre-essential}
+  - {id: ludlow, name: Ludlow, region: Midlands, mobile_4g_percent: 82, mobile_5g_percent: 0, full_fibre_available: false, fastest_broadband_plan: fibre-essential}
+  - {id: cardiff, name: Cardiff, region: Wales, mobile_4g_percent: 99, mobile_5g_percent: 90, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: swansea, name: Swansea, region: Wales, mobile_4g_percent: 98, mobile_5g_percent: 77, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: newport, name: Newport, region: Wales, mobile_4g_percent: 98, mobile_5g_percent: 73, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: wrexham, name: Wrexham, region: Wales, mobile_4g_percent: 95, mobile_5g_percent: 44, full_fibre_available: true, fastest_broadband_plan: fibre-ultra}
+  - {id: aberystwyth, name: Aberystwyth, region: Wales, mobile_4g_percent: 87, mobile_5g_percent: 14, full_fibre_available: false, fastest_broadband_plan: fibre-essential}
+  - {id: brecon, name: Brecon, region: Wales, mobile_4g_percent: 79, mobile_5g_percent: 0, full_fibre_available: false, fastest_broadband_plan: fibre-essential}
+  - {id: cambridge, name: Cambridge, region: East of England, mobile_4g_percent: 98, mobile_5g_percent: 81, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: norwich, name: Norwich, region: East of England, mobile_4g_percent: 97, mobile_5g_percent: 66, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: ipswich, name: Ipswich, region: East of England, mobile_4g_percent: 97, mobile_5g_percent: 61, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: peterborough, name: Peterborough, region: East of England, mobile_4g_percent: 98, mobile_5g_percent: 70, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: cromer, name: Cromer, region: East of England, mobile_4g_percent: 85, mobile_5g_percent: 6, full_fibre_available: false, fastest_broadband_plan: fibre-essential}
+  - {id: london, name: London, region: London and South East, mobile_4g_percent: 99, mobile_5g_percent: 98, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: brighton, name: Brighton, region: London and South East, mobile_4g_percent: 99, mobile_5g_percent: 88, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: reading, name: Reading, region: London and South East, mobile_4g_percent: 99, mobile_5g_percent: 86, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: oxford, name: Oxford, region: London and South East, mobile_4g_percent: 98, mobile_5g_percent: 80, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: canterbury, name: Canterbury, region: London and South East, mobile_4g_percent: 96, mobile_5g_percent: 57, full_fibre_available: true, fastest_broadband_plan: fibre-ultra}
+  - {id: hastings, name: Hastings, region: London and South East, mobile_4g_percent: 94, mobile_5g_percent: 39, full_fibre_available: false, fastest_broadband_plan: fibre-essential}
+  - {id: bristol, name: Bristol, region: South West, mobile_4g_percent: 99, mobile_5g_percent: 92, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: plymouth, name: Plymouth, region: South West, mobile_4g_percent: 98, mobile_5g_percent: 71, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: exeter, name: Exeter, region: South West, mobile_4g_percent: 97, mobile_5g_percent: 64, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: bath, name: Bath, region: South West, mobile_4g_percent: 97, mobile_5g_percent: 63, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: truro, name: Truro, region: South West, mobile_4g_percent: 90, mobile_5g_percent: 22, full_fibre_available: false, fastest_broadband_plan: fibre-essential}
+  - {id: penzance, name: Penzance, region: South West, mobile_4g_percent: 83, mobile_5g_percent: 5, full_fibre_available: false, fastest_broadband_plan: fibre-essential}
+  - {id: belfast, name: Belfast, region: Northern Ireland, mobile_4g_percent: 99, mobile_5g_percent: 89, full_fibre_available: true, fastest_broadband_plan: fibre-gigabit}
+  - {id: derry, name: Derry, region: Northern Ireland, mobile_4g_percent: 96, mobile_5g_percent: 54, full_fibre_available: true, fastest_broadband_plan: fibre-ultra}
+  - {id: newry, name: Newry, region: Northern Ireland, mobile_4g_percent: 93, mobile_5g_percent: 33, full_fibre_available: false, fastest_broadband_plan: fibre-essential}
+  - {id: enniskillen, name: Enniskillen, region: Northern Ireland, mobile_4g_percent: 84, mobile_5g_percent: 8, full_fibre_available: false, fastest_broadband_plan: fibre-essential}
+
+policies:
+  - id: coverage-checker
+    name: Checking coverage
+    statement: >-
+      Coverage at an address is checked by postcode in the coverage checker. The town
+      figures are a guide and are not a promise for any one address.
+    actioned_by: agent
+    parameters:
+      checked_by: postcode
+      town_figure_is_a_promise: false
+
+  - id: indoor-coverage
+    name: Coverage indoors
+    statement: >-
+      Coverage figures are for outdoors. Indoors the signal is usually weaker, and
+      wifi calling lets a customer call and text over any wifi connection at no extra
+      charge.
+    actioned_by: customer
+    parameters:
+      figures_measured: outdoors
+      wifi_calling_charge_pence: 0
+
+  - id: no-coverage-at-home
+    name: No mobile coverage at home
+    statement: >-
+      A customer who finds there is no usable mobile signal at home within 30 days of
+      joining can leave with no early termination charge, after a ticket has confirmed
+      it.
+    actioned_by: agent
+    parameters:
+      within_days_of_joining: 30
+      ticket_required: true
+      leave_without_charge: true
+
+  - id: network-3g-closed
+    name: 3G network
+    statement: >-
+      The 3G network was switched off on 31 March 2025. A phone that only supports 3G
+      can no longer make calls or use data on the network.
+    actioned_by: automatic
+    parameters:
+      switched_off_on: "2025-03-31"
+      three_g_phones_work: false
+
+  - id: full-fibre-rollout
+    name: Full fibre rollout
+    statement: >-
+      Towns without full fibre can register interest. Registered customers are told at
+      least 60 days before full fibre can be ordered at their address. No date is given
+      before then, and a support agent does not estimate one.
+    actioned_by: customer
+    parameters:
+      notice_days: 60
+      agent_gives_estimated_date: false

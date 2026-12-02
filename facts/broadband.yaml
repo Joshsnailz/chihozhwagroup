@@ -88,6 +88,14 @@ broadband_plans:
         changed_on: 2025-10-01
         reason: Withdrawn from sale. Existing customers keep it.
 
+extras:
+  - {id: wifi-booster, name: Wifi Booster, monthly_price_pence: 500, setup_fee_pence: 0, minimum_months: 1, available_with: [fibre-essential, fibre-fast, fibre-ultra, fibre-gigabit]}
+  - {id: whole-home-wifi, name: Whole Home Wifi, monthly_price_pence: 900, setup_fee_pence: 0, minimum_months: 12, available_with: [fibre-fast, fibre-ultra, fibre-gigabit]}
+  - {id: static-ip, name: Static IP Address, monthly_price_pence: 600, setup_fee_pence: 1000, minimum_months: 1, available_with: [fibre-fast, fibre-ultra, fibre-gigabit]}
+  - {id: home-phone, name: Home Phone, monthly_price_pence: 700, setup_fee_pence: 0, minimum_months: 1, available_with: [fibre-essential, fibre-fast, fibre-ultra, fibre-gigabit, broadband-classic]}
+  - {id: anytime-calls, name: Anytime UK Calls, monthly_price_pence: 800, setup_fee_pence: 0, minimum_months: 1, available_with: [fibre-essential, fibre-fast, fibre-ultra, fibre-gigabit, broadband-classic]}
+  - {id: online-security, name: Online Security, monthly_price_pence: 300, setup_fee_pence: 0, minimum_months: 1, available_with: [fibre-essential, fibre-fast, fibre-ultra, fibre-gigabit, broadband-classic]}
+
 fees:
   - id: missed-engineer-visit
     name: Missed engineer visit fee

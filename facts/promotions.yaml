@@ -1,0 +1,76 @@
+# Chihozhwa Group: promotions. Everything in this file is invented.
+# Conventions are described at the top of mobile.yaml.
+#
+# A promotion that has ended stays here, because customers ask about adverts they saw
+# and old pages still mention them. Whether one is running depends on the date.
+
+area: promotions
+as_of: 2026-12-01
+currency: GBP
+
+promotions:
+  - {id: winter-fibre-2026, name: Winter Fibre Offer, applies_to: [fibre-fast, fibre-ultra], monthly_discount_pence: 500, discount_months: 6, starts_on: 2026-11-01, ends_on: 2027-01-31, new_customers_only: true}
+  - {id: gigabit-launch, name: Gigabit Launch Offer, applies_to: [fibre-gigabit], monthly_discount_pence: 1000, discount_months: 3, starts_on: 2026-10-01, ends_on: 2026-12-31, new_customers_only: true, code: GIGA10}
+  - {id: summer-sim-2026, name: Summer SIM Offer, applies_to: [mobile-core, mobile-plus], monthly_discount_pence: 300, discount_months: 12, starts_on: 2026-06-01, ends_on: 2026-08-31, new_customers_only: true}
+  - {id: black-friday-2026, name: Black Friday Mobile Offer, applies_to: [mobile-plus, mobile-unlimited], monthly_discount_pence: 600, discount_months: 6, starts_on: 2026-11-20, ends_on: 2026-12-02, new_customers_only: false, code: FRIDAY6}
+  - {id: january-sale-2027, name: January Sale, applies_to: [mobile-core, fibre-essential], monthly_discount_pence: 200, discount_months: 12, starts_on: 2027-01-02, ends_on: 2027-01-31, new_customers_only: true}
+  - {id: student-2026, name: Student Offer, applies_to: [mobile-lite, mobile-core, fibre-fast], monthly_discount_pence: 250, discount_months: 9, starts_on: 2026-09-01, ends_on: 2026-10-31, new_customers_only: true, code: STUDENT26}
+  - {id: loyalty-renewal, name: Renewal Thank-you, applies_to: [mobile-core, mobile-plus, mobile-unlimited], monthly_discount_pence: 200, discount_months: 24, starts_on: 2026-01-01, ends_on: 2026-12-31, new_customers_only: false}
+  - {id: bundle-saver, name: Mobile and Broadband Together, applies_to: [fibre-essential, fibre-fast, fibre-ultra, fibre-gigabit], monthly_discount_pence: 400, discount_months: 24, starts_on: 2026-03-01, ends_on: 2027-02-28, new_customers_only: false}
+  - {id: spring-fibre-2026, name: Spring Fibre Offer, applies_to: [fibre-essential], monthly_discount_pence: 300, discount_months: 6, starts_on: 2026-03-15, ends_on: 2026-05-15, new_customers_only: true, code: SPRING3}
+  - {id: refer-a-friend-credit, name: Friend Referral Discount, applies_to: [mobile-lite, mobile-core, mobile-plus, mobile-unlimited], monthly_discount_pence: 500, discount_months: 2, starts_on: 2026-01-01, ends_on: 2026-12-31, new_customers_only: true}
+  - {id: easter-data-2026, name: Easter Mobile Offer, applies_to: [mobile-lite], monthly_discount_pence: 100, discount_months: 12, starts_on: 2026-03-27, ends_on: 2026-04-12, new_customers_only: true}
+  - {id: ultra-upgrade-2026, name: Ultra Upgrade Offer, applies_to: [fibre-ultra], monthly_discount_pence: 700, discount_months: 3, starts_on: 2026-08-01, ends_on: 2026-09-30, new_customers_only: false, code: ULTRA7}
+
+policies:
+  - id: promotion-stacking
+    name: Using more than one promotion
+    statement: >-
+      Only one promotion can apply to a plan at a time. The customer gets whichever
+      gives the larger total saving. The Mobile and Broadband Together discount is the
+      exception and can be combined with one other promotion.
+    actioned_by: automatic
+    parameters:
+      promotions_per_plan: 1
+      bundle_discount_combines: true
+
+  - id: promotion-after-it-ends
+    name: When a promotion has ended
+    statement: >-
+      A promotion cannot be applied after its end date, and a support agent cannot
+      extend one or apply it to an order already placed. A customer who believes they
+      were promised one is handed to the support team.
+    actioned_by: agent
+    parameters:
+      agent_can_apply_after_end: false
+      agent_can_backdate: false
+      handed_to: support team
+
+  - id: promotion-and-price-rise
+    name: Promotions and the annual price rise
+    statement: >-
+      The annual price rise applies to the full plan price. The discount stays the
+      same amount, so the discounted price also goes up by the amount of the rise.
+    actioned_by: automatic
+    parameters:
+      discount_changes_with_price_rise: false
+
+  - id: promotion-on-plan-change
+    name: Promotions and plan changes
+    statement: >-
+      A promotion ends if the customer moves to a plan it does not cover. It carries
+      on, for the months that are left, if the new plan is covered.
+    actioned_by: automatic
+    parameters:
+      kept_if_new_plan_covered: true
+      kept_if_new_plan_not_covered: false
+
+  - id: promotion-codes
+    name: Promotion codes
+    statement: >-
+      A promotion with a code needs the code to be entered when the order is placed. A
+      promotion with no code is applied automatically.
+    actioned_by: customer
+    parameters:
+      code_entered_at_order: true
+      applied_automatically_without_code: true

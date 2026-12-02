@@ -1,0 +1,263 @@
+# Chihozhwa Group: SIMs, phone numbers and mobile troubleshooting. Everything in this
+# file is invented. Conventions are described at the top of mobile.yaml.
+
+area: sim
+as_of: 2026-12-01
+currency: GBP
+
+fees:
+  - id: esim-reissue
+    name: eSIM reissue fee
+    amount_pence: 0
+    charged_when: Never. A new eSIM for the same line is free.
+
+  - id: extra-sim
+    name: Second SIM for a watch or tablet
+    amount_pence: 400
+    charged_when: Each month, for each extra SIM that shares a line's allowance.
+
+policies:
+  - id: sim-types
+    name: Kinds of SIM
+    statement: >-
+      A line can use a plastic SIM or an eSIM, but not both at once. Moving between
+      the two is free and can be done up to 3 times in 12 months.
+    actioned_by: agent
+    parameters:
+      both_at_once: false
+      free_moves_per_12_months: 3
+
+  - id: esim-activation
+    name: Setting up an eSIM
+    statement: >-
+      An eSIM is set up by scanning a QR code shown in the app. The code works once
+      and runs out after 72 hours. The phone must be on wifi while it is set up.
+    actioned_by: customer
+    parameters:
+      code_valid_hours: 72
+      code_uses: 1
+      wifi_needed: true
+
+  - id: sim-activation
+    name: Activating a new SIM
+    statement: >-
+      A new plastic SIM is activated in the app or by a support agent. It starts
+      working within 2 hours, and the old SIM stops working at the same time.
+    actioned_by: agent
+    parameters:
+      active_within_hours: 2
+      old_sim_stops: true
+
+  - id: lost-or-stolen
+    name: Lost or stolen phone
+    statement: >-
+      A support agent blocks the SIM straight away at the customer's request, after the
+      identity check. The customer is not charged for use after the time the loss is
+      reported, and pays up to 100 pounds of charges run up before that.
+    actioned_by: agent
+    parameters:
+      blocked_within_minutes: 5
+      liability_before_report_pence: 10000
+      liability_after_report_pence: 0
+
+  - id: replacement-sim-delivery
+    name: Getting a replacement SIM
+    statement: >-
+      A replacement SIM is posted first class and arrives in 2 to 3 working days, or
+      can be collected from a store the same day. The phone number stays the same.
+    actioned_by: agent
+    parameters:
+      post_working_days_at_most: 3
+      store_collection_same_day: true
+      number_kept: true
+
+  - id: keeping-your-number
+    name: Bringing a number from another network
+    statement: >-
+      A customer brings a number by giving the switching code from the old network.
+      The number moves on the next working day if the code is given before 5 in the
+      afternoon. A switching code is valid for 30 days.
+    actioned_by: customer
+    parameters:
+      moves_within_working_days: 1
+      cutoff_hour: 17
+      code_valid_days: 30
+
+  - id: leaving-with-your-number
+    name: Taking a number to another network
+    statement: >-
+      A customer gets a switching code by texting PAC to 65075, free of charge, and the
+      reply comes within a minute. A support agent can also read it out after the
+      identity check. Giving out the code does not cancel the plan or waive any early
+      termination charge.
+    actioned_by: customer
+    parameters:
+      text_keyword: PAC
+      text_number: "65075"
+      reply_within_minutes: 1
+      waives_early_termination: false
+
+  - id: voicemail
+    name: Voicemail
+    statement: >-
+      Voicemail is free to listen to in the UK by calling 121. Messages are kept for 30
+      days and then deleted, and cannot be recovered.
+    actioned_by: customer
+    parameters:
+      number: "121"
+      charge_in_uk_pence: 0
+      messages_kept_days: 30
+      deleted_messages_recoverable: false
+
+  - id: wifi-calling
+    name: Wifi calling
+    statement: >-
+      Wifi calling is included on every plan at no extra charge and is switched on in
+      the phone's settings. Calls made over wifi come out of the plan in the same way
+      as other calls.
+    actioned_by: customer
+    parameters:
+      extra_charge_pence: 0
+      on_every_plan: true
+
+  - id: sim-swap-protection
+    name: Protection against SIM swap fraud
+    statement: >-
+      After a SIM or eSIM is changed, the line cannot be moved to another SIM again
+      for 24 hours, and the customer gets a text and an email about the change.
+    actioned_by: automatic
+    parameters:
+      lock_hours_after_change: 24
+      customer_notified: true
+
+  - id: inactive-line
+    name: Unused line
+    statement: >-
+      A line on a monthly plan stays active for as long as the bills are paid, whether
+      or not it is used.
+    actioned_by: automatic
+    parameters:
+      closed_for_inactivity: false
+
+procedures:
+  - id: no-mobile-signal
+    name: No mobile signal
+    symptom: The phone shows no bars or "No service".
+    steps:
+      - id: check-outage
+        instruction: Check for a known outage or planned work at the customer's postcode.
+        actioned_by: agent
+        tool: check_outage
+      - id: check-line
+        instruction: Check that the line is active and not blocked or restricted for an unpaid bill.
+        actioned_by: agent
+        tool: get_line_details
+      - id: airplane-mode
+        instruction: Switch airplane mode on, wait 10 seconds, and switch it off.
+        actioned_by: customer
+      - id: restart-phone
+        instruction: Switch the phone off and on again.
+        actioned_by: customer
+      - id: refresh-connection
+        instruction: Send a network refresh to the line and ask the customer to restart the phone once more.
+        actioned_by: agent
+        tool: refresh_network_connection
+      - id: raise-ticket
+        instruction: If there is still no signal, raise a fault ticket.
+        actioned_by: agent
+        tool: create_ticket
+
+  - id: mobile-data-not-working
+    name: Mobile data not working
+    symptom: Calls and texts work but the internet does not.
+    steps:
+      - id: check-outage
+        instruction: Check for a known outage or planned work at the customer's postcode.
+        actioned_by: agent
+        tool: check_outage
+      - id: check-allowance
+        instruction: Check whether the line has reached its data allowance or spend cap.
+        actioned_by: agent
+        tool: get_line_details
+      - id: mobile-data-setting
+        instruction: Check that Mobile Data is switched on in the phone's settings.
+        actioned_by: customer
+      - id: airplane-mode
+        instruction: Switch airplane mode on, wait 10 seconds, and switch it off.
+        actioned_by: customer
+      - id: refresh-connection
+        instruction: Send a network refresh to the line and ask the customer to restart the phone.
+        actioned_by: agent
+        tool: refresh_network_connection
+      - id: raise-ticket
+        instruction: If data still does not work, raise a fault ticket.
+        actioned_by: agent
+        tool: create_ticket
+
+  - id: roaming-not-working
+    name: Phone not working abroad
+    symptom: The phone has no service or no data in another country.
+    steps:
+      - id: check-account-roaming
+        instruction: Check whether roaming is switched on for the line, and which zone the country is in.
+        actioned_by: agent
+        tool: get_line_details
+      - id: switch-on-roaming
+        instruction: If roaming is off on the line, switch it on after the customer confirms.
+        actioned_by: agent
+        tool: set_roaming
+      - id: data-roaming-setting
+        instruction: Switch on Data Roaming in the phone's settings.
+        actioned_by: customer
+      - id: choose-network
+        instruction: In the phone's network settings, turn off automatic selection and pick a listed partner network.
+        actioned_by: customer
+      - id: restart-phone
+        instruction: Switch the phone off and on again.
+        actioned_by: customer
+      - id: raise-ticket
+        instruction: If it still does not work after 15 minutes, raise a fault ticket.
+        actioned_by: agent
+        tool: create_ticket
+
+  - id: lost-or-stolen-phone
+    name: Lost or stolen phone
+    symptom: The customer no longer has the phone.
+    steps:
+      - id: verify-identity
+        instruction: Carry out the identity check.
+        actioned_by: agent
+      - id: block-sim
+        instruction: Block the SIM so it cannot be used.
+        actioned_by: agent
+        tool: block_sim
+      - id: order-sim
+        instruction: Offer a replacement SIM by post or for collection, and order it if the customer wants one.
+        actioned_by: agent
+        tool: order_replacement_sim
+      - id: report-to-police
+        instruction: Report a theft to the police and keep the crime reference for any insurance claim.
+        actioned_by: customer
+
+  - id: cannot-send-texts
+    name: Texts will not send
+    symptom: Texts fail to send, while calls work.
+    steps:
+      - id: check-line
+        instruction: Check that the line is active and has not reached its spend cap.
+        actioned_by: agent
+        tool: get_line_details
+      - id: check-number-format
+        instruction: Check the number being texted, including the country code for a foreign number.
+        actioned_by: customer
+      - id: restart-phone
+        instruction: Switch the phone off and on again.
+        actioned_by: customer
+      - id: refresh-connection
+        instruction: Send a network refresh to the line.
+        actioned_by: agent
+        tool: refresh_network_connection
+      - id: raise-ticket
+        instruction: If texts still fail, raise a fault ticket.
+        actioned_by: agent
+        tool: create_ticket

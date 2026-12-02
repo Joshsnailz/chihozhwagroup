@@ -1,0 +1,132 @@
+# Chihozhwa Group: phones sold with a mobile plan. Everything in this file is invented,
+# including the brands and models. Conventions are described at the top of mobile.yaml.
+#
+# Phones are paid for upfront or in interest-free monthly instalments, so the
+# instalments always add up to the upfront price.
+
+area: devices
+as_of: 2026-12-01
+currency: GBP
+
+devices:
+  - {id: kestrel-k3, name: Kestrel K3, brand: Kestrel, upfront_price_pence: 14400, monthly_instalment_pence: 600, instalment_months: 24, network: 4G, storage_gb: 64, esim_supported: false, warranty_months: 12, in_stock: true}
+  - {id: kestrel-k5, name: Kestrel K5, brand: Kestrel, upfront_price_pence: 21600, monthly_instalment_pence: 900, instalment_months: 24, network: 5G, storage_gb: 128, esim_supported: false, warranty_months: 12, in_stock: true}
+  - {id: kestrel-k7, name: Kestrel K7, brand: Kestrel, upfront_price_pence: 36000, monthly_instalment_pence: 1500, instalment_months: 24, network: 5G, storage_gb: 128, esim_supported: true, warranty_months: 24, in_stock: true}
+  - {id: kestrel-k7-max, name: Kestrel K7 Max, brand: Kestrel, upfront_price_pence: 46800, monthly_instalment_pence: 1300, instalment_months: 36, network: 5G, storage_gb: 256, esim_supported: true, warranty_months: 24, in_stock: true}
+  - {id: kestrel-k9, name: Kestrel K9, brand: Kestrel, upfront_price_pence: 64800, monthly_instalment_pence: 1800, instalment_months: 36, network: 5G, storage_gb: 256, esim_supported: true, warranty_months: 24, in_stock: false}
+  - {id: tavira-one, name: Tavira One, brand: Tavira, upfront_price_pence: 19200, monthly_instalment_pence: 800, instalment_months: 24, network: 4G, storage_gb: 64, esim_supported: false, warranty_months: 12, in_stock: true}
+  - {id: tavira-one-plus, name: Tavira One Plus, brand: Tavira, upfront_price_pence: 26400, monthly_instalment_pence: 1100, instalment_months: 24, network: 5G, storage_gb: 128, esim_supported: true, warranty_months: 12, in_stock: true}
+  - {id: tavira-air, name: Tavira Air, brand: Tavira, upfront_price_pence: 43200, monthly_instalment_pence: 1200, instalment_months: 36, network: 5G, storage_gb: 256, esim_supported: true, warranty_months: 24, in_stock: true}
+  - {id: tavira-pro, name: Tavira Pro, brand: Tavira, upfront_price_pence: 75600, monthly_instalment_pence: 2100, instalment_months: 36, network: 5G, storage_gb: 256, esim_supported: true, warranty_months: 24, in_stock: true}
+  - {id: tavira-pro-512, name: Tavira Pro 512, brand: Tavira, upfront_price_pence: 86400, monthly_instalment_pence: 2400, instalment_months: 36, network: 5G, storage_gb: 512, esim_supported: true, warranty_months: 24, in_stock: true}
+  - {id: ardent-a2, name: Ardent A2, brand: Ardent, upfront_price_pence: 9600, monthly_instalment_pence: 400, instalment_months: 24, network: 4G, storage_gb: 64, esim_supported: false, warranty_months: 12, in_stock: true}
+  - {id: ardent-a4, name: Ardent A4, brand: Ardent, upfront_price_pence: 16800, monthly_instalment_pence: 700, instalment_months: 24, network: 5G, storage_gb: 128, esim_supported: false, warranty_months: 12, in_stock: true}
+  - {id: ardent-a6, name: Ardent A6, brand: Ardent, upfront_price_pence: 28800, monthly_instalment_pence: 1200, instalment_months: 24, network: 5G, storage_gb: 128, esim_supported: true, warranty_months: 24, in_stock: true}
+  - {id: ardent-a6-256, name: Ardent A6 256, brand: Ardent, upfront_price_pence: 33600, monthly_instalment_pence: 1400, instalment_months: 24, network: 5G, storage_gb: 256, esim_supported: true, warranty_months: 24, in_stock: false}
+  - {id: ardent-fold, name: Ardent Fold, brand: Ardent, upfront_price_pence: 108000, monthly_instalment_pence: 3000, instalment_months: 36, network: 5G, storage_gb: 512, esim_supported: true, warranty_months: 24, in_stock: true}
+  - {id: brightwell-b1, name: Brightwell B1, brand: Brightwell, upfront_price_pence: 7200, monthly_instalment_pence: 300, instalment_months: 24, network: 4G, storage_gb: 64, esim_supported: false, warranty_months: 12, in_stock: true}
+  - {id: brightwell-b2, name: Brightwell B2, brand: Brightwell, upfront_price_pence: 12000, monthly_instalment_pence: 500, instalment_months: 24, network: 4G, storage_gb: 128, esim_supported: false, warranty_months: 12, in_stock: true}
+  - {id: brightwell-b3, name: Brightwell B3, brand: Brightwell, upfront_price_pence: 24000, monthly_instalment_pence: 1000, instalment_months: 24, network: 5G, storage_gb: 128, esim_supported: true, warranty_months: 12, in_stock: true}
+  - {id: brightwell-b3-pro, name: Brightwell B3 Pro, brand: Brightwell, upfront_price_pence: 39600, monthly_instalment_pence: 1100, instalment_months: 36, network: 5G, storage_gb: 256, esim_supported: true, warranty_months: 24, in_stock: true}
+  - {id: brightwell-easy, name: Brightwell Easy, brand: Brightwell, upfront_price_pence: 4800, monthly_instalment_pence: 200, instalment_months: 24, network: 4G, storage_gb: 64, esim_supported: false, warranty_months: 24, in_stock: true}
+
+fees:
+  - id: out-of-warranty-repair-check
+    name: Repair assessment fee
+    amount_pence: 2500
+    charged_when: A phone outside its warranty is sent in to be assessed. It is taken off the repair price if the repair goes ahead.
+
+  - id: device-return-restocking
+    name: Opened phone return fee
+    amount_pence: 1500
+    charged_when: A phone is returned in the cooling-off period with its seal broken and no fault.
+
+policies:
+  - id: device-instalments
+    name: Paying for a phone in instalments
+    statement: >-
+      A phone can be paid for upfront or in monthly instalments with no interest. The
+      instalment agreement is separate from the mobile plan, and it can be paid off
+      early at any time with no charge.
+    actioned_by: agent
+    parameters:
+      interest_percent: 0
+      separate_from_plan: true
+      early_settlement_charge_pence: 0
+
+  - id: device-credit-check
+    name: Credit check for instalments
+    statement: >-
+      Instalments need a credit check, which the customer agrees to in the app. A
+      support agent cannot see the reason for a declined check and cannot override it.
+    actioned_by: automatic
+    parameters:
+      credit_check_required: true
+      agent_can_override: false
+
+  - id: device-delivery
+    name: Delivery of a phone
+    statement: >-
+      A phone in stock and ordered before 4 in the afternoon on a working day is
+      delivered the next working day, free of charge. Somebody must sign for it.
+    actioned_by: automatic
+    parameters:
+      order_cutoff_hour: 16
+      delivery_working_days: 1
+      delivery_charge_pence: 0
+      signature_required: true
+
+  - id: device-returns
+    name: Returning a phone
+    statement: >-
+      A phone can be returned within 14 days of delivery. A faulty phone can be
+      returned for a refund within 30 days, and after that it is repaired or replaced
+      under warranty.
+    actioned_by: agent
+    parameters:
+      change_of_mind_days: 14
+      faulty_refund_days: 30
+
+  - id: device-warranty
+    name: Warranty
+    statement: >-
+      The warranty covers faults in the phone. It does not cover accidental damage,
+      water damage or a cracked screen. A warranty repair takes up to 10 working days,
+      and no loan phone is provided.
+    actioned_by: agent
+    parameters:
+      covers_accidental_damage: false
+      repair_within_working_days: 10
+      loan_phone_provided: false
+
+  - id: device-unlocking
+    name: Network lock
+    statement: >-
+      Every phone sold by Chihozhwa Group is unlocked, so it works with a SIM from any
+      network. There is nothing to unlock and no fee.
+    actioned_by: automatic
+    parameters:
+      sold_unlocked: true
+      unlock_fee_pence: 0
+
+  - id: device-upgrade
+    name: Upgrading a phone
+    statement: >-
+      A customer can take a new phone once the instalments on the current one are paid
+      off. In the last 3 months of the instalment agreement the customer can upgrade
+      early by paying the remaining instalments.
+    actioned_by: agent
+    parameters:
+      early_upgrade_window_months: 3
+      remaining_instalments_payable: true
+
+  - id: device-trade-in
+    name: Trade-in
+    statement: >-
+      An old phone can be traded in for credit on the account. The value is quoted in
+      the app and is held for 14 days. A support agent cannot quote or change a
+      trade-in value.
+    actioned_by: customer
+    parameters:
+      quote_valid_days: 14
+      agent_can_quote: false

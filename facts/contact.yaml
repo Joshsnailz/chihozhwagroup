@@ -1,0 +1,147 @@
+# Chihozhwa Group: ways of getting in touch. Everything in this file is invented.
+# Conventions are described at the top of mobile.yaml. Hours are on a 24-hour clock.
+# The long phone number is from the range Ofcom reserves for fiction, so it cannot be
+# a real one.
+
+area: contact
+as_of: 2026-12-01
+currency: GBP
+
+channels:
+  - id: chat-assistant
+    name: Chat assistant
+    used_for: Questions, bills, outage checks, troubleshooting, tickets and plan changes.
+    opens_hour: 0
+    closes_hour: 24
+    days: every day
+    staffed_by_people: false
+
+  - id: voice-assistant
+    name: Voice assistant
+    used_for: The same as the chat assistant, by phone on 151 from a Chihozhwa mobile.
+    opens_hour: 0
+    closes_hour: 24
+    days: every day
+    staffed_by_people: false
+
+  - id: support-phone
+    name: Support team by phone
+    used_for: Anything the assistants hand over, and customers who ask for a person.
+    opens_hour: 8
+    closes_hour: 20
+    days: Monday to Saturday
+    staffed_by_people: true
+
+  - id: live-chat
+    name: Live chat with the support team
+    used_for: Anything the assistants hand over, in writing.
+    opens_hour: 8
+    closes_hour: 20
+    days: Monday to Saturday
+    staffed_by_people: true
+
+  - id: complaints-line
+    name: Complaints team
+    used_for: Formal complaints.
+    opens_hour: 9
+    closes_hour: 17
+    days: Monday to Friday
+    staffed_by_people: true
+
+  - id: stores
+    name: Stores
+    used_for: Buying a phone or a SIM, and collecting a replacement SIM.
+    opens_hour: 9
+    closes_hour: 18
+    days: Monday to Saturday
+    staffed_by_people: true
+    changes:
+      - field: closes_hour
+        previous_value: 19
+        changed_on: 2026-02-02
+        reason: Stores now close an hour earlier
+
+  - id: lost-or-stolen-line
+    name: Lost or stolen phone line
+    used_for: Blocking a SIM and a phone that has been lost or stolen.
+    opens_hour: 0
+    closes_hour: 24
+    days: every day
+    staffed_by_people: true
+
+policies:
+  - id: contact-numbers
+    name: Phone numbers
+    statement: >-
+      Customers call 151 free from a Chihozhwa mobile, or 03069 990151 from any other
+      phone at the standard rate. From abroad the number is +44 3069 990151, charged
+      at the roaming rate.
+    actioned_by: customer
+    parameters:
+      short_code: "151"
+      short_code_charge_pence: 0
+      number_from_other_phones: "03069 990151"
+
+  - id: accessibility
+    name: Accessible contact
+    statement: >-
+      Bills and letters are available in large print, braille and audio at no charge.
+      Customers who are deaf or have a speech impairment can use text relay, and a
+      video call in British Sign Language is available on weekdays.
+    actioned_by: agent
+    parameters:
+      alternative_formats_charge_pence: 0
+      text_relay_supported: true
+      sign_language_video_days: Monday to Friday
+
+  - id: third-party-authority
+    name: Someone acting for the account holder
+    statement: >-
+      Another person can deal with an account only if the account holder has added
+      them as a named contact, or a power of attorney is registered. A named contact
+      can ask questions and report faults but cannot change the plan or cancel.
+    actioned_by: agent
+    parameters:
+      named_contact_can_change_plan: false
+      named_contact_can_report_faults: true
+
+  - id: bereavement
+    name: When an account holder has died
+    statement: >-
+      The agent takes no details beyond the account holder's name, expresses
+      condolences, and hands over to the customer care team. No early termination
+      charge applies and no proof is asked for in the conversation.
+    actioned_by: agent
+    parameters:
+      early_termination_charged: false
+      handed_to: customer care team
+
+  - id: written-contact
+    name: Contact by post and email
+    statement: >-
+      Letters are answered within 10 working days. There is no support email address,
+      and messages sent to no-reply addresses are not read.
+    actioned_by: automatic
+    parameters:
+      letters_answered_within_working_days: 10
+      support_email_exists: false
+
+  - id: conversation-records
+    name: Records of conversations
+    statement: >-
+      Conversations with the assistants and with the support team are recorded and
+      kept for 12 months. A customer can ask for a copy through the data request form.
+    actioned_by: automatic
+    parameters:
+      kept_for_months: 12
+      copy_available_on_request: true
+
+  - id: assistant-disclosure
+    name: Saying it is an assistant
+    statement: >-
+      The chat and voice assistants say at the start that they are automated, and say
+      so again whenever a customer asks whether they are talking to a person.
+    actioned_by: agent
+    parameters:
+      discloses_at_start: true
+      discloses_when_asked: true
