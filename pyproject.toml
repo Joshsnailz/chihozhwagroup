@@ -28,6 +28,7 @@ dev = [
     "ruff>=0.17",
     "schemathesis>=4.34",
     "types-jsonschema>=4.26.0.20261006",
+    "types-pyyaml>=6.0.12.20261122",
 ]
 data = [
     "faker",

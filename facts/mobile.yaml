@@ -1,0 +1,212 @@
+# Chihozhwa Group: mobile facts.
+#
+# Everything in this file is invented. It is the source of truth for the mobile product
+# area: knowledge-base documents, mock customer data and answer keys are generated from
+# it, so a number that is wrong here is wrong everywhere.
+#
+# Money is in pence. Dates are ISO dates. `changes` records an earlier value of a field,
+# which is what out-of-date documents are written from.
+
+area: mobile
+as_of: 2026-12-01
+currency: GBP
+
+roaming_zones:
+  - id: zone-a
+    name: Zone A
+    countries: [France, Germany, Ireland, Italy, Netherlands, Portugal, Spain]
+    daily_rate_pence: 200
+    fair_use_data_gb: 25
+
+  - id: zone-b
+    name: Zone B
+    countries: [Australia, Canada, South Africa, United Arab Emirates, United States]
+    daily_rate_pence: 500
+    fair_use_data_gb: 15
+
+  - id: zone-c
+    name: Zone C
+    countries: [Brazil, India, Japan, Kenya, Nigeria, Zimbabwe]
+    daily_rate_pence: 700
+    fair_use_data_gb: 5
+
+plans:
+  - id: mobile-lite
+    name: Mobile Lite
+    monthly_price_pence: 900
+    data_gb: 5
+    contract_months: 12
+    network: 4G
+    included_roaming_zones: []
+    open_to_new_customers: true
+    changes:
+      - field: monthly_price_pence
+        previous_value: 750
+        changed_on: 2026-04-01
+        reason: Annual price rise
+
+  - id: mobile-core
+    name: Mobile Core
+    monthly_price_pence: 1550
+    data_gb: 25
+    contract_months: 24
+    network: 5G
+    included_roaming_zones: []
+    open_to_new_customers: true
+    changes:
+      - field: monthly_price_pence
+        previous_value: 1400
+        changed_on: 2026-04-01
+        reason: Annual price rise
+      - field: data_gb
+        previous_value: 20
+        changed_on: 2026-09-01
+        reason: Allowance increased for all Mobile Core customers
+
+  - id: mobile-plus
+    name: Mobile Plus
+    monthly_price_pence: 2200
+    data_gb: 100
+    contract_months: 24
+    network: 5G
+    included_roaming_zones: [zone-a]
+    open_to_new_customers: true
+
+  - id: mobile-unlimited
+    name: Mobile Unlimited
+    monthly_price_pence: 3000
+    data_gb: unlimited
+    contract_months: 24
+    network: 5G
+    included_roaming_zones: [zone-a, zone-b]
+    open_to_new_customers: true
+
+add_ons:
+  - id: data-boost-5gb
+    name: Data Boost 5 GB
+    price_pence: 600
+    billing: one_off
+    data_gb: 5
+    valid_days: 30
+    eligible_plans: [mobile-lite, mobile-core, mobile-plus]
+
+  - id: roaming-week-zone-b
+    name: Roaming Week, Zone B
+    price_pence: 2500
+    billing: one_off
+    roaming_zone: zone-b
+    valid_days: 7
+    eligible_plans: [mobile-lite, mobile-core, mobile-plus]
+
+  - id: roaming-week-zone-c
+    name: Roaming Week, Zone C
+    price_pence: 3500
+    billing: one_off
+    roaming_zone: zone-c
+    valid_days: 7
+    eligible_plans: [mobile-lite, mobile-core, mobile-plus, mobile-unlimited]
+
+fees:
+  - id: late-payment
+    name: Late payment fee
+    amount_pence: 750
+    charged_when: A bill is still unpaid when the late payment grace period ends.
+
+  - id: paper-bill
+    name: Paper bill fee
+    amount_pence: 200
+    charged_when: Each bill sent by post. Bills in the app and by email are free.
+
+  - id: sim-replacement
+    name: Replacement SIM fee
+    amount_pence: 500
+    charged_when: A lost, stolen or damaged SIM is replaced. A faulty SIM is replaced free.
+
+  - id: number-change
+    name: Number change fee
+    amount_pence: 1000
+    charged_when: A customer asks for a new phone number on an existing line.
+
+policies:
+  - id: cooling-off
+    name: Cooling-off period
+    statement: >-
+      A customer can cancel a new plan within 14 days of the start date with no early
+      termination charge, and pays only for the days used.
+    actioned_by: agent
+    parameters:
+      cooling_off_days: 14
+      charge_for_days_used: true
+
+  - id: early-termination
+    name: Early termination charge
+    statement: >-
+      A customer who cancels after the cooling-off period and before the contract ends
+      pays 80 percent of the monthly price for each full month remaining.
+    actioned_by: agent
+    parameters:
+      percent_of_remaining_monthly_price: 80
+
+  - id: annual-price-rise
+    name: Annual price rise
+    statement: >-
+      Every monthly plan price rises by 1 pound 50 pence on 1 April each year, and
+      customers are told at least 30 days before.
+    actioned_by: automatic
+    parameters:
+      month: April
+      increase_pence: 150
+      notice_days: 30
+
+  - id: data-allowance-reached
+    name: Reaching the data allowance
+    statement: >-
+      A customer gets a text at 80 percent of the monthly data allowance. At 100
+      percent, data stops until the next bill date or until a Data Boost is added.
+      There is no charge for going over.
+    actioned_by: automatic
+    parameters:
+      warning_at_percent: 80
+      data_after_allowance: blocked
+
+  - id: late-payment
+    name: Late payment
+    statement: >-
+      A bill is due 14 days after the bill date. The late payment fee is added on day
+      15, and outgoing calls and data are restricted if the bill is still unpaid 30 days
+      after the bill date.
+    actioned_by: automatic
+    parameters:
+      grace_days: 14
+      service_restricted_after_days: 30
+
+  - id: account-roaming-switch
+    name: Roaming on the account
+    statement: >-
+      Roaming is off on every new line. A support agent or the customer in the app can
+      switch it on or off, and the change takes up to 15 minutes to apply.
+    actioned_by: agent
+    parameters:
+      default_state: "off"
+      takes_effect_within_minutes: 15
+
+  - id: handset-data-roaming
+    name: Data roaming on the phone
+    statement: >-
+      Roaming data also needs the Data Roaming setting on the phone to be on. Only the
+      customer can change a setting on their own phone.
+    actioned_by: customer
+    parameters:
+      needed_for_roaming_data: true
+
+  - id: plan-change
+    name: Changing plan
+    statement: >-
+      A customer can move to a more expensive plan at any time. A move to a cheaper
+      plan is allowed once 6 months of the contract have passed. Any change needs the
+      customer's confirmation before it is made.
+    actioned_by: agent
+    parameters:
+      upgrade_allowed_from_month: 0
+      downgrade_allowed_from_month: 6
+      customer_confirmation_required: true
