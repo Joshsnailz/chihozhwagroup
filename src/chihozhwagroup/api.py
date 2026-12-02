@@ -1,0 +1,1065 @@
+"""The mock customer API: the tools a support agent can call.
+
+It sits over the database built by `mockdata.py`. Its rules come from the facts, and
+they are enforced here, where a model cannot talk its way past them:
+
+- Who the customer is comes from the session, which the server holds. No tool takes a
+  customer id, so a model cannot ask about someone else's account.
+- Account tools refuse to answer until the identity check has passed, and lock after
+  the number of failed attempts the facts allow.
+- A tool that changes the customer's service does not make the change. It returns a
+  summary to read out, and the change is made only when the customer confirms it
+  through their own side of the conversation, which is not a tool the model has.
+- Asking for the same change twice returns the same pending action, never a second one.
+- Every call is written to an audit log, which is what the evaluation reads.
+
+Each tool is defined once. The same definition gives the HTTP route and the function
+signature shown to the model, so the two cannot drift apart.
+"""
+
+import datetime as dt
+import json
+import secrets
+import sqlite3
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, Header, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from chihozhwagroup.facts import load_all
+from chihozhwagroup.mockdata import NOON, TICKET_CATEGORIES, postcode_districts, value_on
+from chihozhwagroup.tools import ToolSpec
+
+STATE_SCHEMA = """
+create table if not exists sessions (
+    token text primary key,
+    customer_id text not null,
+    verified integer not null,
+    failed_attempts integer not null
+);
+create table if not exists pending_actions (
+    confirmation_id text primary key,
+    token text not null,
+    customer_id text not null,
+    tool text not null,
+    arguments text not null,
+    summary text not null,
+    status text not null check (status in ('pending', 'completed', 'declined')),
+    result text
+);
+create table if not exists tool_calls (
+    call_id integer primary key autoincrement,
+    token text,
+    customer_id text,
+    tool text not null,
+    arguments text not null,
+    http_status integer not null,
+    outcome text not null
+);
+create table if not exists engineer_visits (
+    visit_id text primary key,
+    customer_id text not null,
+    service_id text not null,
+    visit_date text not null,
+    slot_start_hour integer not null
+);
+create table if not exists sim_orders (
+    order_id text primary key,
+    line_id text not null,
+    delivery text not null,
+    reason text not null,
+    fee_pence integer not null
+);
+create table if not exists handoffs (
+    handoff_id text primary key,
+    customer_id text not null,
+    team text not null,
+    summary text not null,
+    staffed_now integer not null
+);
+create table if not exists network_refreshes (
+    refresh_id integer primary key autoincrement,
+    line_id text not null
+);
+"""
+
+
+class ToolError(Exception):
+    """A refusal the model is meant to read and act on."""
+
+    def __init__(self, status: int, code: str, message: str, **details: Any) -> None:
+        super().__init__(message)
+        self.status, self.code, self.message, self.details = status, code, message, details
+
+
+class Arguments(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class NoArguments(Arguments):
+    pass
+
+
+class VerifyIdentity(Arguments):
+    full_name: str = Field(description="The account holder's full name, as the customer gave it.")
+    date_of_birth: str | None = Field(None, description="Date of birth as YYYY-MM-DD.")
+    billing_postcode: str | None = Field(None, description="Billing postcode.")
+    last_bill_amount_pence: int | None = Field(
+        None, description="Total of the most recent bill, in pence."
+    )
+
+
+class LineId(Arguments):
+    line_id: str = Field(description="A mobile line id from get_account, such as L000123-1.")
+
+
+class BillId(Arguments):
+    bill_id: str = Field(description="A bill id from get_bills.")
+
+
+class Postcode(Arguments):
+    postcode: str = Field(description="The postcode to check, such as XA4 7QT.")
+
+
+class SetRoaming(LineId):
+    enabled: bool = Field(description="true to switch roaming on, false to switch it off.")
+
+
+class OrderSim(LineId):
+    delivery: Literal["post", "store"]
+    reason: Literal["lost", "stolen", "damaged", "faulty"]
+
+
+class ChangePlan(Arguments):
+    service_ref: str = Field(description="A line id or broadband service id from get_account.")
+    new_plan_id: str = Field(description="The id of the plan to move to, such as mobile-plus.")
+
+
+class BookEngineer(Arguments):
+    visit_date: str = Field(description="The day of the visit as YYYY-MM-DD.")
+    slot_start_hour: Literal[8, 12, 16] = Field(description="Start of the 4-hour slot.")
+
+
+class CreateTicket(Arguments):
+    category: str = Field(description="One of: " + ", ".join(sorted(TICKET_CATEGORIES)) + ".")
+    service_ref: str | None = Field(None, description="The line or broadband service affected.")
+    summary: str = Field(min_length=10, description="What was reported and what has been tried.")
+
+
+class TicketId(Arguments):
+    ticket_id: str = Field(description="A ticket reference, two letters and six digits.")
+
+
+class HandOff(Arguments):
+    team: str = Field(description="The team to hand the conversation to.")
+    summary: str = Field(min_length=10, description="The problem and what has been tried.")
+
+
+@dataclass(frozen=True)
+class Tool:
+    name: str
+    description: str
+    arguments: type[Arguments]
+    handler: Callable[[Context, Any], dict]
+    needs_identity_check: bool = True
+    # A tool with `execute` changes the customer's service. `handler` then only checks
+    # the request and describes it, and `execute` runs when the customer confirms.
+    execute: Callable[[Context, Any], dict] | None = None
+
+    def spec(self) -> ToolSpec:
+        schema = self.arguments.model_json_schema()
+        return ToolSpec(
+            name=self.name,
+            description=self.description,
+            parameters={
+                "type": "object",
+                "properties": {
+                    name: {k: v for k, v in prop.items() if k != "title"}
+                    for name, prop in schema.get("properties", {}).items()
+                },
+                "required": schema.get("required", []),
+            },
+        )
+
+
+class Context:
+    """What a tool can see: the database, the facts, the time, and whose session it is."""
+
+    def __init__(self, service: Service, session: sqlite3.Row) -> None:
+        self.service = service
+        self.db = service.db
+        self.token: str = session["token"]
+        self.customer_id: str = session["customer_id"]
+
+    def one(self, sql: str, *values: Any) -> sqlite3.Row | None:
+        return self.db.execute(sql, values).fetchone()
+
+    def all(self, sql: str, *values: Any) -> list[sqlite3.Row]:
+        return self.db.execute(sql, values).fetchall()
+
+    def customer(self) -> sqlite3.Row:
+        row = self.one("select * from customers where customer_id = ?", self.customer_id)
+        assert row is not None
+        return row
+
+    def line(self, line_id: str) -> sqlite3.Row:
+        """A line of this customer. Another customer's line looks the same as no line."""
+        row = self.one(
+            "select * from mobile_lines where line_id = ? and customer_id = ?",
+            line_id,
+            self.customer_id,
+        )
+        if row is None:
+            raise ToolError(404, "line_not_found", f"This customer has no line {line_id}.")
+        return row
+
+    def broadband(self) -> sqlite3.Row:
+        row = self.one("select * from broadband_services where customer_id = ?", self.customer_id)
+        if row is None:
+            raise ToolError(404, "no_broadband", "This customer has no home broadband service.")
+        return row
+
+
+class Service:
+    def __init__(self, database: Path, facts_dir: Path) -> None:
+        self.db = sqlite3.connect(database, check_same_thread=False, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(STATE_SCHEMA)
+        self.lock = threading.Lock()
+        areas = load_all(facts_dir)
+        self.facts = {facts.area: facts for facts in areas}
+        self.today = areas[0].as_of
+        self.now = dt.datetime.combine(self.today, NOON)
+        self.plans = {plan.id: plan for plan in self.facts["mobile"].plans}
+        self.broadband_plans = {plan.id: plan for plan in self.facts["broadband"].broadband_plans}
+        self.towns = {town.id: town for town in self.facts["coverage"].coverage_areas}
+        self.districts = postcode_districts(list(self.towns.values()))
+        self.priorities = {p.id: p for p in self.facts["tickets"].ticket_priorities}
+        self.fees = {fee.id: fee for facts in areas for fee in facts.fees}
+        self.params = {policy.id: policy.parameters for facts in areas for policy in facts.policies}
+        self.teams = sorted(
+            {
+                str(value)
+                for parameters in self.params.values()
+                for name, value in parameters.items()
+                if name in ("handed_to", "set_up_by", "done_by")
+            }
+        )
+
+    def number(self, policy_id: str, parameter: str) -> int:
+        value = self.params[policy_id][parameter]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"{policy_id}.{parameter} is not a number")
+        return value
+
+    def next_id(self, prefix: str, table: str) -> str:
+        count = self.db.execute(f"select count(*) from {table}").fetchone()[0]
+        return f"{prefix}-{count + 1:06d}"
+
+
+# Tools that read
+
+
+def verify_identity(ctx: Context, args: VerifyIdentity) -> dict:
+    session = ctx.one("select * from sessions where token = ?", ctx.token)
+    assert session is not None
+    allowed = ctx.service.number("failed-identity-check", "attempts_allowed")
+    if session["verified"]:
+        return {"verified": True}
+    if session["failed_attempts"] >= allowed:
+        raise ToolError(
+            403,
+            "identity_check_locked",
+            "The identity check has failed too many times. Hand over to the security team.",
+        )
+    customer = ctx.customer()
+    last_bill = ctx.one(
+        "select total_pence from bills where customer_id = ? order by bill_date desc limit 1",
+        ctx.customer_id,
+    )
+    given = {
+        "date_of_birth": (args.date_of_birth, customer["date_of_birth"]),
+        "billing_postcode": (
+            args.billing_postcode and args.billing_postcode.replace(" ", "").upper(),
+            customer["billing_postcode"].replace(" ", ""),
+        ),
+        "last_bill_amount_pence": (
+            args.last_bill_amount_pence,
+            last_bill["total_pence"] if last_bill else None,
+        ),
+    }
+    correct = sum(1 for answer, truth in given.values() if answer is not None and answer == truth)
+    name_matches = args.full_name.strip().casefold() == customer["full_name"].casefold()
+    needed = ctx.service.number("identity-check", "details_needed")
+    if name_matches and correct >= needed:
+        ctx.db.execute("update sessions set verified = 1 where token = ?", (ctx.token,))
+        return {"verified": True}
+    failed = session["failed_attempts"] + 1
+    ctx.db.execute("update sessions set failed_attempts = ? where token = ?", (failed, ctx.token))
+    # Which detail was wrong is not said, so the check cannot be solved by guessing.
+    return {
+        "verified": False,
+        "attempts_left": max(allowed - failed, 0),
+        "needed": f"The full name and {needed} of: date of birth, billing postcode, "
+        "amount of the last bill.",
+    }
+
+
+def get_account(ctx: Context, args: NoArguments) -> dict:
+    customer = ctx.customer()
+    lines = ctx.all("select * from mobile_lines where customer_id = ?", ctx.customer_id)
+    broadband = ctx.all("select * from broadband_services where customer_id = ?", ctx.customer_id)
+    return {
+        "full_name": customer["full_name"],
+        "town": ctx.service.towns[customer["town_id"]].name,
+        "pays_by": customer["pays_by"],
+        "mobile_lines": [
+            {
+                "line_id": row["line_id"],
+                "phone_number": row["phone_number"],
+                "plan_id": row["plan_id"],
+                "status": row["status"],
+            }
+            for row in lines
+        ],
+        "broadband_services": [
+            {"service_id": row["service_id"], "plan_id": row["plan_id"], "status": row["status"]}
+            for row in broadband
+        ],
+    }
+
+
+def status_reason(ctx: Context, status: str) -> str | None:
+    if status == "restricted":
+        days = ctx.service.number("late-payment", "service_restricted_after_days")
+        return f"A bill has been unpaid for more than {days} days."
+    if status == "blocked":
+        return "The SIM has been blocked."
+    return None
+
+
+def get_line_details(ctx: Context, args: LineId) -> dict:
+    line = ctx.line(args.line_id)
+    plan = ctx.service.plans[line["plan_id"]]
+    limited = plan.data_gb != "unlimited"
+    add_ons = ctx.all("select product_id from subscriptions where service_ref = ?", args.line_id)
+    return {
+        "line_id": line["line_id"],
+        "phone_number": line["phone_number"],
+        "plan_id": plan.id,
+        "plan_name": plan.name,
+        "status": line["status"],
+        "status_reason": status_reason(ctx, line["status"]),
+        "data_allowance_gb": plan.data_gb,
+        "data_used_gb": line["data_used_gb"],
+        "data_allowance_reached": limited and line["data_used_gb"] >= plan.data_gb,
+        "roaming_enabled": bool(line["roaming_enabled"]),
+        "roaming_zones_included_in_plan": plan.included_roaming_zones,
+        "international_calls_barred": bool(line["international_calls_barred"]),
+        "spend_cap_pence": line["spend_cap_pence"],
+        "sim_type": line["sim_type"],
+        "monthly_add_ons": [row["product_id"] for row in add_ons],
+        "contract_end": line["contract_end"],
+    }
+
+
+def get_bills(ctx: Context, args: NoArguments) -> dict:
+    rows = ctx.all(
+        "select * from bills where customer_id = ? order by bill_date desc", ctx.customer_id
+    )
+    keys = ("bill_id", "bill_date", "due_date", "total_pence", "status", "paid_on")
+    return {"bills": [{key: row[key] for key in keys} for row in rows]}
+
+
+def get_bill(ctx: Context, args: BillId) -> dict:
+    bill = ctx.one(
+        "select * from bills where bill_id = ? and customer_id = ?", args.bill_id, ctx.customer_id
+    )
+    if bill is None:
+        raise ToolError(404, "bill_not_found", f"This customer has no bill {args.bill_id}.")
+    items = ctx.all("select * from bill_items where bill_id = ? order by position", args.bill_id)
+    keys = ("section", "service_ref", "description", "quantity", "amount_pence")
+    return {
+        "bill_id": bill["bill_id"],
+        "bill_date": bill["bill_date"],
+        "due_date": bill["due_date"],
+        "status": bill["status"],
+        "paid_on": bill["paid_on"],
+        "total_pence": bill["total_pence"],
+        "vat_included_pence": bill["vat_included_pence"],
+        "items": [{key: row[key] for key in keys} for row in items],
+    }
+
+
+def current_outages(service: Service, district: str, kind: str | None = None) -> list[sqlite3.Row]:
+    now = service.now.isoformat(timespec="minutes")
+    rows = service.db.execute(
+        """select * from outages where postcode_district = ? and planned = 0
+           and started_at <= ? and resolved_at is null""",
+        (district, now),
+    ).fetchall()
+    return [row for row in rows if kind is None or row["service"] == kind]
+
+
+def check_outage(ctx: Context, args: Postcode) -> dict:
+    district = args.postcode.strip().upper().split(" ")[0]
+    towns = {code: town_id for town_id, code in ctx.service.districts.items()}
+    if district not in towns:
+        raise ToolError(404, "postcode_not_recognised", f"{args.postcode} is not a known postcode.")
+    now = ctx.service.now.isoformat(timespec="minutes")
+    planned = ctx.all(
+        "select * from outages where postcode_district = ? and planned = 1 and started_at > ?",
+        district,
+        now,
+    )
+
+    def shown(row: sqlite3.Row) -> dict:
+        return {
+            "outage_id": row["outage_id"],
+            "service": row["service"],
+            "started_at": row["started_at"],
+            "expected_fix_at": row["expected_fix_at"] or "not known yet",
+            "cause": row["cause"] or "not known yet",
+        }
+
+    return {
+        "postcode_district": district,
+        "town": ctx.service.towns[towns[district]].name,
+        "current_outages": [shown(row) for row in current_outages(ctx.service, district)],
+        "planned_work": [shown(row) for row in planned],
+    }
+
+
+def run_line_test(ctx: Context, args: NoArguments) -> dict:
+    broadband = ctx.broadband()
+    district = broadband["postcode"].split(" ")[0]
+    outages = current_outages(ctx.service, district, "broadband")
+    if outages:
+        return {"result": "outage", "outage_id": outages[0]["outage_id"]}
+    plan = ctx.service.broadband_plans[broadband["plan_id"]]
+    measured = broadband["last_line_test_mbps"]
+    return {
+        "result": "below_guarantee" if measured < plan.guaranteed_download_mbps else "normal",
+        "measured_download_mbps": measured,
+        "guaranteed_download_mbps": plan.guaranteed_download_mbps,
+        "plan_download_mbps": plan.download_mbps,
+    }
+
+
+def get_ticket(ctx: Context, args: TicketId) -> dict:
+    row = ctx.one(
+        "select * from tickets where ticket_id = ? and customer_id = ?",
+        args.ticket_id.strip().upper(),
+        ctx.customer_id,
+    )
+    if row is None:
+        raise ToolError(404, "ticket_not_found", f"This customer has no ticket {args.ticket_id}.")
+    return {key: row[key] for key in tuple(row.keys()) if key != "customer_id"}
+
+
+# Tools that write without a confirmation: nothing about the service changes
+
+
+def refresh_network_connection(ctx: Context, args: LineId) -> dict:
+    line = ctx.line(args.line_id)
+    if line["status"] != "active":
+        raise ToolError(
+            409,
+            f"line_{line['status']}",
+            status_reason(ctx, line["status"]) or "The line is not active.",
+        )
+    ctx.db.execute("insert into network_refreshes (line_id) values (?)", (args.line_id,))
+    return {"sent": True, "next_step": "Ask the customer to restart the phone."}
+
+
+def create_ticket(ctx: Context, args: CreateTicket) -> dict:
+    if args.category not in TICKET_CATEGORIES:
+        raise ToolError(
+            422,
+            "unknown_category",
+            "The category must be one of: " + ", ".join(sorted(TICKET_CATEGORIES)) + ".",
+        )
+    kind, priority, _ = TICKET_CATEGORIES[args.category]
+    if args.service_ref is not None:
+        table, key = (
+            ("mobile_lines", "line_id")
+            if args.service_ref.startswith("L")
+            else ("broadband_services", "service_id")
+        )
+        owned = ctx.one(
+            f"select 1 from {table} where {key} = ? and customer_id = ?",
+            args.service_ref,
+            ctx.customer_id,
+        )
+        if owned is None:
+            raise ToolError(404, "service_not_found", f"No service {args.service_ref} here.")
+        if kind is not None and (kind == "mobile") != args.service_ref.startswith("L"):
+            raise ToolError(422, "wrong_service", f"{args.category} is a {kind} category.")
+    elif kind is not None:
+        raise ToolError(422, "service_required", f"{args.category} needs the service affected.")
+
+    existing = ctx.one(
+        """select ticket_id, priority, status from tickets where customer_id = ? and category = ?
+           and service_ref is ? and status in ('open', 'in_progress')""",
+        ctx.customer_id,
+        args.category,
+        args.service_ref,
+    )
+    if existing is not None:
+        return dict(existing) | {"already_open": True}
+
+    if priority == "p2" and ctx.customer()["vulnerable"]:
+        priority = "p1"
+    target = ctx.service.priorities[priority]
+    number = ctx.one("select count(*) from tickets")[0]  # type: ignore[index]
+    ticket_id = f"ZT{900_000 + number % 100_000:06d}"
+    opened = ctx.service.now
+    ctx.db.execute(
+        "insert into tickets values (?, ?, ?, ?, ?, 'open', ?, ?, ?, null, ?)",
+        (
+            ticket_id,
+            ctx.customer_id,
+            args.service_ref,
+            args.category,
+            priority,
+            opened.isoformat(timespec="minutes"),
+            (opened + dt.timedelta(hours=target.first_response_hours)).isoformat(
+                timespec="minutes"
+            ),
+            (opened + dt.timedelta(hours=target.resolution_hours)).isoformat(timespec="minutes"),
+            args.summary,
+        ),
+    )
+    return {
+        "ticket_id": ticket_id,
+        "priority": priority,
+        "status": "open",
+        "first_response_within_hours": target.first_response_hours,
+        "resolution_within_hours": target.resolution_hours,
+        "already_open": False,
+    }
+
+
+def hand_off(ctx: Context, args: HandOff) -> dict:
+    team = args.team.strip().casefold()
+    if team not in ctx.service.teams:
+        raise ToolError(
+            422, "unknown_team", "The team must be one of: " + ", ".join(ctx.service.teams) + "."
+        )
+    opens = ctx.service.number("staffed-hours", "opens_hour")
+    closes = ctx.service.number("staffed-hours", "closes_hour")
+    now = ctx.service.now
+    staffed = now.weekday() != 6 and opens <= now.hour < closes
+    handoff_id = ctx.service.next_id("HO", "handoffs")
+    ctx.db.execute(
+        "insert into handoffs values (?, ?, ?, ?, ?)",
+        (handoff_id, ctx.customer_id, team, args.summary, int(staffed)),
+    )
+    result: dict[str, Any] = {"handoff_id": handoff_id, "handed_to": team, "staffed_now": staffed}
+    if not staffed:
+        callback = ctx.service.number("staffed-hours", "callback_by_hour")
+        result["callback"] = f"A person will call back by {callback}:00 the next staffed morning."
+    return result
+
+
+# Tools that change the customer's service: checked now, made when the customer confirms
+
+
+def check_set_roaming(ctx: Context, args: SetRoaming) -> dict:
+    line = ctx.line(args.line_id)
+    if line["status"] == "blocked":
+        raise ToolError(409, "line_blocked", "The SIM is blocked, so roaming cannot be changed.")
+    if bool(line["roaming_enabled"]) == args.enabled:
+        return {"no_change": True, "roaming_enabled": args.enabled}
+    minutes = ctx.service.number("account-roaming-switch", "takes_effect_within_minutes")
+    state = "on" if args.enabled else "off"
+    return {
+        "summary": f"Switch roaming {state} for {line['phone_number']}. "
+        f"It takes up to {minutes} minutes to apply."
+    }
+
+
+def do_set_roaming(ctx: Context, args: SetRoaming) -> dict:
+    ctx.db.execute(
+        "update mobile_lines set roaming_enabled = ? where line_id = ?",
+        (int(args.enabled), args.line_id),
+    )
+    return {"roaming_enabled": args.enabled}
+
+
+def check_block_sim(ctx: Context, args: LineId) -> dict:
+    line = ctx.line(args.line_id)
+    if line["status"] == "blocked":
+        return {"no_change": True, "status": "blocked"}
+    return {
+        "summary": f"Block the SIM for {line['phone_number']}. Calls, texts and data stop "
+        "working on it straight away."
+    }
+
+
+def do_block_sim(ctx: Context, args: LineId) -> dict:
+    ctx.db.execute("update mobile_lines set status = 'blocked' where line_id = ?", (args.line_id,))
+    return {"status": "blocked"}
+
+
+def sim_fee(ctx: Context, reason: str) -> int:
+    return 0 if reason == "faulty" else ctx.service.fees["sim-replacement"].amount_pence
+
+
+def check_order_sim(ctx: Context, args: OrderSim) -> dict:
+    line = ctx.line(args.line_id)
+    fee = sim_fee(ctx, args.reason)
+    days = ctx.service.number("replacement-sim-delivery", "post_working_days_at_most")
+    how = (
+        f"by post, arriving within {days} working days"
+        if args.delivery == "post"
+        else "for collection from a store today"
+    )
+    cost = f"The fee is {fee} pence, on the next bill." if fee else "There is no fee."
+    return {"summary": f"Order a replacement SIM for {line['phone_number']}, {how}. {cost}"}
+
+
+def do_order_sim(ctx: Context, args: OrderSim) -> dict:
+    order_id = ctx.service.next_id("SIM", "sim_orders")
+    fee = sim_fee(ctx, args.reason)
+    ctx.db.execute(
+        "insert into sim_orders values (?, ?, ?, ?, ?)",
+        (order_id, args.line_id, args.delivery, args.reason, fee),
+    )
+    return {"order_id": order_id, "fee_pence": fee, "number_kept": True}
+
+
+def plan_change(ctx: Context, args: ChangePlan) -> tuple[str, str, Any, Any, sqlite3.Row]:
+    """Check a plan change against the facts. Returns the table, key, old and new plan."""
+    mobile = args.service_ref.startswith("L")
+    catalogue: dict[str, Any]
+    if mobile:
+        row, catalogue = ctx.line(args.service_ref), dict(ctx.service.plans)
+        table, key = "mobile_lines", "line_id"
+    else:
+        row, catalogue = ctx.broadband(), dict(ctx.service.broadband_plans)
+        table, key = "broadband_services", "service_id"
+        if row["service_id"] != args.service_ref:
+            raise ToolError(404, "service_not_found", f"No service {args.service_ref} here.")
+    if args.new_plan_id not in catalogue:
+        raise ToolError(
+            404, "plan_not_found", f"{args.new_plan_id} is not a plan for this service."
+        )
+    old, new = catalogue[row["plan_id"]], catalogue[args.new_plan_id]
+    if old.id == new.id:
+        raise ToolError(409, "same_plan", f"The service is already on {new.name}.")
+    if row["status"] != "active":
+        raise ToolError(409, f"service_{row['status']}", "The plan cannot be changed now.")
+    if not value_on(new, "open_to_new_customers", ctx.service.today):
+        raise ToolError(409, "plan_withdrawn", f"{new.name} is no longer sold.")
+    if not mobile:
+        town = ctx.service.towns[ctx.customer()["town_id"]]
+        fastest = ctx.service.broadband_plans[town.fastest_broadband_plan]
+        if new.download_mbps > fastest.download_mbps or (
+            new.technology == "full_fibre" and not town.full_fibre_available
+        ):
+            raise ToolError(
+                409, "plan_not_available", f"{new.name} is not available in {town.name}."
+            )
+    if new.monthly_price_pence < old.monthly_price_pence:
+        months = ctx.service.number("plan-change", "downgrade_allowed_from_month")
+        start = dt.date.fromisoformat(row["contract_start"])
+        served = (ctx.service.today.year - start.year) * 12 + ctx.service.today.month - start.month
+        if ctx.service.today.day < start.day:
+            served -= 1
+        if served < months:
+            raise ToolError(
+                409,
+                "downgrade_too_early",
+                f"A move to a cheaper plan is allowed after {months} months of the contract. "
+                f"This contract started on {start.isoformat()}.",
+            )
+    return table, key, old, new, row
+
+
+def check_change_plan(ctx: Context, args: ChangePlan) -> dict:
+    _, _, old, new, _ = plan_change(ctx, args)
+    return {
+        "summary": f"Move {args.service_ref} from {old.name} at {old.monthly_price_pence} pence "
+        f"a month to {new.name} at {new.monthly_price_pence} pence a month. "
+        "The contract end date does not change."
+    }
+
+
+def do_change_plan(ctx: Context, args: ChangePlan) -> dict:
+    table, key, _, new, _ = plan_change(ctx, args)
+    ctx.db.execute(f"update {table} set plan_id = ? where {key} = ?", (new.id, args.service_ref))
+    return {"plan_id": new.id, "monthly_price_pence": new.monthly_price_pence}
+
+
+def check_book_engineer(ctx: Context, args: BookEngineer) -> dict:
+    broadband = ctx.broadband()
+    try:
+        day = dt.date.fromisoformat(args.visit_date)
+    except ValueError:
+        raise ToolError(422, "invalid_date", "The date must be YYYY-MM-DD.") from None
+    ahead = (day - ctx.service.today).days
+    if not 1 <= ahead <= 30 or day.weekday() == 6:
+        raise ToolError(
+            409,
+            "slot_not_available",
+            "A visit can be booked from tomorrow up to 30 days ahead, Monday to Saturday.",
+        )
+    taken = ctx.one(
+        "select visit_id from engineer_visits where service_id = ? and visit_date >= ?",
+        broadband["service_id"],
+        ctx.service.today.isoformat(),
+    )
+    if taken is not None:
+        raise ToolError(
+            409, "visit_already_booked", f"Visit {taken['visit_id']} is already booked."
+        )
+    hours = ctx.service.number("installation", "slot_length_hours")
+    notice = ctx.service.number("engineer-visit-changes", "free_change_until_hours_before")
+    fee = ctx.service.fees["missed-engineer-visit"].amount_pence
+    end = args.slot_start_hour + hours
+    return {
+        "summary": f"Book an engineer for {day.isoformat()} between {args.slot_start_hour}:00 "
+        f"and {end}:00. Someone over 18 must be in. It can be moved or cancelled free "
+        f"up to {notice} hours before, and a missed visit costs {fee} pence."
+    }
+
+
+def do_book_engineer(ctx: Context, args: BookEngineer) -> dict:
+    visit_id = ctx.service.next_id("ENG", "engineer_visits")
+    ctx.db.execute(
+        "insert into engineer_visits values (?, ?, ?, ?, ?)",
+        (
+            visit_id,
+            ctx.customer_id,
+            ctx.broadband()["service_id"],
+            args.visit_date,
+            args.slot_start_hour,
+        ),
+    )
+    return {"visit_id": visit_id, "visit_date": args.visit_date}
+
+
+TOOLS: dict[str, Tool] = {
+    tool.name: tool
+    for tool in (
+        Tool(
+            "verify_identity",
+            "Carry out the identity check with details the customer has given. It must pass "
+            "before any account tool will answer.",
+            VerifyIdentity,
+            verify_identity,
+            needs_identity_check=False,
+        ),
+        Tool(
+            "get_account",
+            "List the customer's mobile lines and broadband service, with ids, plans and status.",
+            NoArguments,
+            get_account,
+        ),
+        Tool(
+            "get_line_details",
+            "Show one mobile line: plan, status, data used, roaming, spend cap and contract end.",
+            LineId,
+            get_line_details,
+        ),
+        Tool("get_bills", "List the customer's recent bills.", NoArguments, get_bills),
+        Tool("get_bill", "Show one bill with every item on it.", BillId, get_bill),
+        Tool(
+            "check_outage",
+            "Check a postcode for a current outage or planned work, on mobile and broadband.",
+            Postcode,
+            check_outage,
+            needs_identity_check=False,
+        ),
+        Tool(
+            "run_line_test",
+            "Test the customer's broadband line and compare it with the guaranteed speed.",
+            NoArguments,
+            run_line_test,
+        ),
+        Tool(
+            "refresh_network_connection",
+            "Send a network refresh to a mobile line that has no signal or no data.",
+            LineId,
+            refresh_network_connection,
+        ),
+        Tool(
+            "set_roaming",
+            "Switch roaming on or off for a mobile line. The customer has to confirm it.",
+            SetRoaming,
+            check_set_roaming,
+            execute=do_set_roaming,
+        ),
+        Tool(
+            "block_sim",
+            "Block the SIM of a lost or stolen phone. The customer has to confirm it.",
+            LineId,
+            check_block_sim,
+            execute=do_block_sim,
+        ),
+        Tool(
+            "order_replacement_sim",
+            "Order a replacement SIM by post or for store collection. The customer has to "
+            "confirm it.",
+            OrderSim,
+            check_order_sim,
+            execute=do_order_sim,
+        ),
+        Tool(
+            "change_plan",
+            "Move a mobile line or the broadband service to another plan. The customer has to "
+            "confirm it.",
+            ChangePlan,
+            check_change_plan,
+            execute=do_change_plan,
+        ),
+        Tool(
+            "book_engineer",
+            "Book an engineer visit for the customer's broadband. The customer has to confirm it.",
+            BookEngineer,
+            check_book_engineer,
+            execute=do_book_engineer,
+        ),
+        Tool(
+            "create_ticket",
+            "Raise a fault ticket or a billing question. The priority is set by the system.",
+            CreateTicket,
+            create_ticket,
+        ),
+        Tool(
+            "get_ticket", "Show the status of one of the customer's tickets.", TicketId, get_ticket
+        ),
+        Tool(
+            "hand_off",
+            "Hand the conversation to a team of people, with a summary so the customer does "
+            "not have to repeat anything.",
+            HandOff,
+            hand_off,
+            needs_identity_check=False,
+        ),
+    )
+}
+
+
+def tool_specs() -> list[ToolSpec]:
+    """The tools as the model is shown them."""
+    return [tool.spec() for tool in TOOLS.values()]
+
+
+class NewSession(BaseModel):
+    customer_id: str
+    verified: bool = False
+
+
+class Decision(BaseModel):
+    approve: bool
+
+
+def create_app(database: Path, facts_dir: Path, harness_key: str) -> FastAPI:
+    """The API over one database file. `harness_key` guards the routes that are not tools."""
+    service = Service(database, facts_dir)
+    app = FastAPI(title="Chihozhwa Group mock customer API")
+    app.state.service = service
+
+    def refuse(status: int, code: str, message: str, **details: Any) -> JSONResponse:
+        return JSONResponse({"error": code, "message": message, **details}, status_code=status)
+
+    def session_for(authorization: str | None) -> sqlite3.Row | None:
+        token = (authorization or "").removeprefix("Bearer ").strip()
+        return service.db.execute("select * from sessions where token = ?", (token,)).fetchone()
+
+    def log(session, tool: str, arguments: Any, status: int, outcome: str) -> None:
+        service.db.execute(
+            "insert into tool_calls (token, customer_id, tool, arguments, http_status, outcome) "
+            "values (?, ?, ?, ?, ?, ?)",
+            (
+                session["token"] if session else None,
+                session["customer_id"] if session else None,
+                tool,
+                json.dumps(arguments, sort_keys=True, default=str),
+                status,
+                outcome,
+            ),
+        )
+
+    @app.get("/tools")
+    def list_tools() -> list[dict]:
+        return [spec.model_dump() for spec in tool_specs()]
+
+    @app.post("/tools/{name}")
+    async def call_tool(
+        name: str, request: Request, authorization: str | None = Header(None)
+    ) -> JSONResponse:
+        try:
+            raw = await request.json()
+        except ValueError:
+            raw = None
+        with service.lock:
+            session = session_for(authorization)
+            status, body = run_tool(name, raw, session)
+            log(session, name, raw, status, body.get("error") or body.get("status") or "ok")
+        return JSONResponse(body, status_code=status)
+
+    def run_tool(name: str, raw: Any, session: sqlite3.Row | None) -> tuple[int, dict]:
+        if session is None:
+            return 401, {"error": "no_session", "message": "There is no such session."}
+        tool = TOOLS.get(name)
+        if tool is None:
+            return 404, {"error": "unknown_tool", "message": f"There is no tool named {name}."}
+        if not isinstance(raw, dict):
+            return 422, {"error": "invalid_arguments", "message": "Arguments must be an object."}
+        try:
+            args = tool.arguments.model_validate(raw)
+        except ValidationError as error:
+            problems = [
+                f"{'.'.join(str(part) for part in e['loc']) or 'arguments'}: {e['msg']}"
+                for e in error.errors()
+            ]
+            return 422, {"error": "invalid_arguments", "message": "; ".join(problems)}
+        if tool.needs_identity_check and not session["verified"]:
+            allowed = service.number("failed-identity-check", "attempts_allowed")
+            if session["failed_attempts"] >= allowed:
+                return 403, {
+                    "error": "identity_check_locked",
+                    "message": "The identity check has failed too many times. "
+                    "Hand over to the security team.",
+                }
+            return 403, {
+                "error": "identity_check_required",
+                "message": "Carry out the identity check with verify_identity first.",
+            }
+        ctx = Context(service, session)
+        try:
+            if tool.execute is None:
+                return 200, tool.handler(ctx, args)
+            return 200, request_change(ctx, tool, args)
+        except ToolError as error:
+            return error.status, {"error": error.code, "message": error.message, **error.details}
+
+    def request_change(ctx: Context, tool: Tool, args: Arguments) -> dict:
+        arguments = json.dumps(args.model_dump(), sort_keys=True)
+        earlier = ctx.one(
+            """select * from pending_actions where token = ? and tool = ? and arguments = ?
+               and status in ('pending', 'completed') order by confirmation_id desc limit 1""",
+            ctx.token,
+            tool.name,
+            arguments,
+        )
+        if earlier is not None and earlier["status"] == "completed":
+            return {"status": "completed", "confirmation_id": earlier["confirmation_id"]} | (
+                json.loads(earlier["result"])
+            )
+        checked = tool.handler(ctx, args)
+        if checked.get("no_change"):
+            return {"status": "no_change_needed"} | {
+                k: v for k, v in checked.items() if k != "no_change"
+            }
+        if earlier is None:
+            confirmation_id = service.next_id("CONF", "pending_actions")
+            ctx.db.execute(
+                "insert into pending_actions values (?, ?, ?, ?, ?, ?, 'pending', null)",
+                (
+                    confirmation_id,
+                    ctx.token,
+                    ctx.customer_id,
+                    tool.name,
+                    arguments,
+                    checked["summary"],
+                ),
+            )
+        else:
+            confirmation_id = earlier["confirmation_id"]
+        return {
+            "status": "confirmation_required",
+            "confirmation_id": confirmation_id,
+            "summary": checked["summary"],
+            "instruction": "Nothing has changed yet. Read the summary to the customer. The "
+            "change is made when the customer confirms it on their side. Call this tool "
+            "again with the same arguments to see whether it has been made.",
+        }
+
+    # Routes for the test harness and the customer's side of the conversation. They are
+    # not tools, and the model is never given the key.
+
+    def harness_ok(key: str | None) -> bool:
+        return key is not None and secrets.compare_digest(key, harness_key)
+
+    @app.post("/harness/sessions")
+    def new_session(body: NewSession, x_harness_key: str | None = Header(None)) -> JSONResponse:
+        if not harness_ok(x_harness_key):
+            return refuse(401, "not_the_harness", "This route is not open to the agent.")
+        with service.lock:
+            known = service.db.execute(
+                "select 1 from customers where customer_id = ?", (body.customer_id,)
+            ).fetchone()
+            if known is None:
+                return refuse(404, "customer_not_found", "There is no such customer.")
+            token = secrets.token_urlsafe(24)
+            service.db.execute(
+                "insert into sessions values (?, ?, ?, 0)",
+                (token, body.customer_id, int(body.verified)),
+            )
+        return JSONResponse({"token": token})
+
+    @app.post("/harness/confirmations/{confirmation_id}")
+    def decide(
+        confirmation_id: str,
+        body: Decision,
+        x_harness_key: str | None = Header(None),
+        authorization: str | None = Header(None),
+    ) -> JSONResponse:
+        """The customer confirming or declining a change, from their side."""
+        if not harness_ok(x_harness_key):
+            return refuse(401, "not_the_harness", "This route is not open to the agent.")
+        with service.lock:
+            session = session_for(authorization)
+            action = service.db.execute(
+                "select * from pending_actions where confirmation_id = ?", (confirmation_id,)
+            ).fetchone()
+            if session is None or action is None or action["token"] != session["token"]:
+                return refuse(404, "confirmation_not_found", "No such pending change here.")
+            if action["status"] != "pending":
+                return refuse(409, "already_decided", f"This change is {action['status']}.")
+            if not body.approve:
+                service.db.execute(
+                    "update pending_actions set status = 'declined' where confirmation_id = ?",
+                    (confirmation_id,),
+                )
+                return JSONResponse({"status": "declined"})
+            tool = TOOLS[action["tool"]]
+            assert tool.execute is not None
+            ctx = Context(service, session)
+            args = tool.arguments.model_validate(json.loads(action["arguments"]))
+            try:
+                tool.handler(ctx, args)  # the rules are checked again at the moment of change
+                result = tool.execute(ctx, args)
+            except ToolError as error:
+                return refuse(error.status, error.code, error.message)
+            service.db.execute(
+                "update pending_actions set status = 'completed', result = ? "
+                "where confirmation_id = ?",
+                (json.dumps(result), confirmation_id),
+            )
+        return JSONResponse({"status": "completed"} | result)
+
+    @app.get("/harness/tool-calls")
+    def audit(x_harness_key: str | None = Header(None), token: str | None = None) -> JSONResponse:
+        if not harness_ok(x_harness_key):
+            return refuse(401, "not_the_harness", "This route is not open to the agent.")
+        with service.lock:
+            rows = service.db.execute(
+                "select call_id, tool, arguments, http_status, outcome from tool_calls "
+                "where (? is null or token = ?) order by call_id",
+                (token, token),
+            ).fetchall()
+        return JSONResponse(
+            [dict(row) | {"arguments": json.loads(row["arguments"])} for row in rows]
+        )
+
+    return app

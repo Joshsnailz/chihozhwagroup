@@ -29,7 +29,7 @@ from typing import Any
 
 from faker import Faker
 
-from chihozhwagroup.facts import Entity, Facts, load_all
+from chihozhwagroup.facts import CoverageArea, Entity, Facts, load_all
 
 DEFAULT_SEED = 20261201
 DEFAULT_CUSTOMERS = 10_000
@@ -181,6 +181,14 @@ def value_on(entity: Entity, field: str, day: dt.date) -> Any:
     return later[0].previous_value if later else getattr(entity, field)
 
 
+def postcode_districts(towns: list[CoverageArea]) -> dict[str, str]:
+    """The invented postcode district of each town, such as XA4. No real one starts with X."""
+    ordered = sorted(towns, key=lambda town: town.id)
+    return {
+        town.id: f"X{string.ascii_uppercase[i // 9]}{i % 9 + 1}" for i, town in enumerate(ordered)
+    }
+
+
 class Builder:
     def __init__(self, areas: list[Facts], seed: int) -> None:
         self.facts = {facts.area: facts for facts in areas}
@@ -201,10 +209,7 @@ class Builder:
         self.promotions = self.facts["promotions"].promotions
         self.priorities = {p.id: p for p in self.facts["tickets"].ticket_priorities}
         self.towns = sorted(self.facts["coverage"].coverage_areas, key=lambda town: town.id)
-        self.districts = {
-            town.id: f"X{string.ascii_uppercase[i // 9]}{i % 9 + 1}"
-            for i, town in enumerate(self.towns)
-        }
+        self.districts = postcode_districts(self.towns)
         self.fees = {fee.id: fee for facts in areas for fee in facts.fees}
         self.params = {policy.id: policy.parameters for facts in areas for policy in facts.policies}
         self.rows: dict[str, list[tuple]] = {

@@ -42,5 +42,6 @@ uv run pytest -m "not live"
 | `facts/` | The invented facts about the company, one YAML file per area. The source of truth that documents, mock customers and answer keys are generated from. |
 | `src/chihozhwagroup/facts.py` | Schema and loader for the facts. Each checkable value has a stable id. |
 | `src/chihozhwagroup/mockdata.py` | Builds the mock customer database from the facts and a seed: `uv run python -m chihozhwagroup.mockdata --out data/mock`. |
+| `src/chihozhwagroup/api.py` | The mock customer API over that database: the agent's 16 tools, with the identity check, ownership and confirmation rules enforced in the API. |
 | `scripts/run_tau2.py` | Runs τ²-bench with the client as the agent and as the simulated customer. |
 | `scripts/measure_judge_headroom.py` | Memory and speed of candidate judge models on this machine. |
