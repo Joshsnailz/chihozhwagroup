@@ -1,0 +1,237 @@
+# Chihozhwa Group: home broadband facts. Everything in this file is invented.
+# Conventions are described at the top of mobile.yaml.
+
+area: broadband
+as_of: 2026-12-01
+currency: GBP
+
+broadband_plans:
+  - id: fibre-essential
+    name: Fibre Essential
+    monthly_price_pence: 2600
+    download_mbps: 50
+    upload_mbps: 10
+    guaranteed_download_mbps: 25
+    technology: part_fibre
+    contract_months: 18
+    setup_fee_pence: 2500
+    open_to_new_customers: true
+    changes:
+      - field: monthly_price_pence
+        previous_value: 2450
+        changed_on: 2026-04-01
+        reason: Annual price rise
+
+  - id: fibre-fast
+    name: Fibre Fast
+    monthly_price_pence: 3200
+    download_mbps: 150
+    upload_mbps: 30
+    guaranteed_download_mbps: 75
+    technology: full_fibre
+    contract_months: 24
+    setup_fee_pence: 0
+    open_to_new_customers: true
+    changes:
+      - field: monthly_price_pence
+        previous_value: 3050
+        changed_on: 2026-04-01
+        reason: Annual price rise
+      - field: download_mbps
+        previous_value: 100
+        changed_on: 2026-06-01
+        reason: Speed upgrade for all Fibre Fast customers
+      - field: guaranteed_download_mbps
+        previous_value: 50
+        changed_on: 2026-06-01
+        reason: Speed upgrade for all Fibre Fast customers
+
+  - id: fibre-ultra
+    name: Fibre Ultra
+    monthly_price_pence: 4200
+    download_mbps: 500
+    upload_mbps: 70
+    guaranteed_download_mbps: 250
+    technology: full_fibre
+    contract_months: 24
+    setup_fee_pence: 0
+    open_to_new_customers: true
+
+  - id: fibre-gigabit
+    name: Fibre Gigabit
+    monthly_price_pence: 5500
+    download_mbps: 1000
+    upload_mbps: 110
+    guaranteed_download_mbps: 500
+    technology: full_fibre
+    contract_months: 24
+    setup_fee_pence: 0
+    open_to_new_customers: true
+
+  - id: broadband-classic
+    name: Broadband Classic
+    monthly_price_pence: 2350
+    download_mbps: 17
+    upload_mbps: 1
+    guaranteed_download_mbps: 8
+    technology: part_fibre
+    contract_months: 12
+    setup_fee_pence: 0
+    open_to_new_customers: false
+    changes:
+      - field: monthly_price_pence
+        previous_value: 2200
+        changed_on: 2026-04-01
+        reason: Annual price rise
+      - field: open_to_new_customers
+        previous_value: true
+        changed_on: 2025-10-01
+        reason: Withdrawn from sale. Existing customers keep it.
+
+fees:
+  - id: missed-engineer-visit
+    name: Missed engineer visit fee
+    amount_pence: 3000
+    charged_when: >-
+      Nobody over 18 is at the address for a booked engineer visit, and the visit was
+      not cancelled or moved at least 24 hours before.
+
+  - id: router-not-returned
+    name: Unreturned router fee
+    amount_pence: 5000
+    charged_when: The router is not returned within the return period after the service ends.
+
+  - id: home-move
+    name: Home move fee
+    amount_pence: 2000
+    charged_when: A customer moves the broadband service to a new address.
+
+policies:
+  - id: speed-guarantee
+    name: Speed guarantee
+    statement: >-
+      Each plan has a guaranteed minimum download speed, measured on a wired
+      connection to the router. If the speed stays below it and the fault is not fixed
+      within 30 days of being reported, the customer can leave with no early
+      termination charge.
+    actioned_by: agent
+    parameters:
+      fix_within_days: 30
+      measured_on: wired
+      leave_without_charge: true
+
+  - id: installation
+    name: Installation
+    statement: >-
+      A new full fibre line needs an engineer visit, normally within 10 working days of
+      the order. Visits are booked in 4-hour slots. A part fibre line is switched on
+      without a visit.
+    actioned_by: agent
+    parameters:
+      typical_wait_working_days: 10
+      slot_length_hours: 4
+      full_fibre_needs_engineer: true
+      part_fibre_needs_engineer: false
+
+  - id: router-return
+    name: Returning the router
+    statement: >-
+      The router stays the company's property. It must be sent back within 21 days of
+      the service ending, using the free returns bag.
+    actioned_by: customer
+    parameters:
+      return_within_days: 21
+      return_postage_free: true
+
+  - id: moving-home
+    name: Moving home
+    statement: >-
+      A customer should give 14 days' notice of a move. The contract carries on at the
+      new address with the same end date. If the new address cannot get the service,
+      the customer can leave with no early termination charge.
+    actioned_by: agent
+    parameters:
+      notice_days: 14
+      contract_end_date_changes: false
+      leave_without_charge_if_unavailable: true
+
+  - id: engineer-visit-changes
+    name: Changing an engineer visit
+    statement: >-
+      An engineer visit can be moved or cancelled free of charge up to 24 hours before
+      the slot starts.
+    actioned_by: agent
+    parameters:
+      free_change_until_hours_before: 24
+
+procedures:
+  - id: slow-broadband
+    name: Slow broadband
+    symptom: The connection works but is slower than expected.
+    steps:
+      - id: check-outage
+        instruction: Check for a known outage or planned work at the customer's postcode.
+        actioned_by: agent
+        tool: check_outage
+      - id: restart-router
+        instruction: Switch the router off at the wall, wait 30 seconds, and switch it on.
+        actioned_by: customer
+      - id: wired-speed-test
+        instruction: >-
+          Connect a computer to the router with a cable and run a speed test, then
+          read out the download speed.
+        actioned_by: customer
+      - id: line-test
+        instruction: Run a line test and compare the result with the plan's guaranteed speed.
+        actioned_by: agent
+        tool: run_line_test
+      - id: raise-ticket
+        instruction: >-
+          If the line test or the wired speed is below the guaranteed speed, raise a
+          fault ticket.
+        actioned_by: agent
+        tool: create_ticket
+
+  - id: no-connection
+    name: No broadband connection
+    symptom: No device can get online.
+    steps:
+      - id: check-outage
+        instruction: Check for a known outage or planned work at the customer's postcode.
+        actioned_by: agent
+        tool: check_outage
+      - id: check-lights
+        instruction: Say which lights are on at the front of the router, and their colour.
+        actioned_by: customer
+      - id: check-cables
+        instruction: Check that the power cable and the cable to the wall socket are pushed in.
+        actioned_by: customer
+      - id: restart-router
+        instruction: Switch the router off at the wall, wait 30 seconds, and switch it on.
+        actioned_by: customer
+      - id: line-test
+        instruction: Run a line test.
+        actioned_by: agent
+        tool: run_line_test
+      - id: book-engineer
+        instruction: If the line test finds a fault, book an engineer visit with the customer.
+        actioned_by: agent
+        tool: book_engineer
+
+  - id: weak-wifi
+    name: Weak wifi in part of the home
+    symptom: The connection is fine near the router and poor elsewhere.
+    steps:
+      - id: move-router
+        instruction: >-
+          Put the router in the open, off the floor, and away from thick walls,
+          microwaves and cordless phones.
+        actioned_by: customer
+      - id: compare-wired
+        instruction: Run a speed test next to the router and another in the weak spot.
+        actioned_by: customer
+      - id: offer-booster
+        instruction: >-
+          If the speed is fine next to the router, explain that the line is working and
+          the wifi does not reach, and offer a wifi booster.
+        actioned_by: agent

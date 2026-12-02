@@ -1,0 +1,85 @@
+# Chihozhwa Group: outage facts. Everything in this file is invented.
+# Conventions are described at the top of mobile.yaml.
+
+area: outages
+as_of: 2026-12-01
+currency: GBP
+
+policies:
+  - id: outage-check-first
+    name: Check for an outage first
+    statement: >-
+      Before any troubleshooting, a support agent checks for a known outage or planned
+      work at the customer's postcode. If there is one, the agent gives the expected
+      fix time and does not ask the customer to try anything.
+    actioned_by: agent
+    parameters:
+      looked_up_by: postcode
+      troubleshooting_during_outage: false
+
+  - id: outage-updates
+    name: Updates during an outage
+    statement: >-
+      Affected customers get a text within 30 minutes of an outage being confirmed, an
+      update at least every 2 hours, and a text when service is back.
+    actioned_by: automatic
+    parameters:
+      first_text_within_minutes: 30
+      update_every_hours: 2
+      text_when_fixed: true
+
+  - id: broadband-outage-compensation
+    name: Compensation for a broadband outage
+    statement: >-
+      If home broadband is down for more than 2 full days after the fault is reported,
+      the customer gets 8 pounds for each further full day, up to 30 days. It is added
+      to the next bill without the customer asking.
+    actioned_by: automatic
+    parameters:
+      starts_after_full_days: 2
+      amount_pence_per_day: 800
+      maximum_days: 30
+
+  - id: mobile-outage-compensation
+    name: Compensation for a mobile outage
+    statement: >-
+      If the mobile network is down in the customer's home area for more than 24 hours,
+      the customer can ask for a credit of one day's plan price for each full day
+      without service. It is given on request, not automatically.
+    actioned_by: agent
+    parameters:
+      starts_after_hours: 24
+      credit_per_full_day: one day of the plan price
+      given_automatically: false
+
+  - id: planned-work
+    name: Planned work
+    statement: >-
+      Planned work is done between midnight and 6 in the morning. Affected customers
+      are told at least 7 days before. Planned work does not count towards outage
+      compensation.
+    actioned_by: automatic
+    parameters:
+      notice_days: 7
+      window_start_hour: 0
+      window_end_hour: 6
+      counts_towards_compensation: false
+
+  - id: missed-appointment-by-company
+    name: Engineer does not arrive
+    statement: >-
+      If an engineer does not arrive in the booked slot, or the company cancels with
+      less than 24 hours' notice, the customer gets 25 pounds on the next bill.
+    actioned_by: automatic
+    parameters:
+      amount_pence: 2500
+      short_notice_hours: 24
+
+  - id: outage-cause-not-guessed
+    name: Cause of an outage
+    statement: >-
+      A support agent gives the cause and the expected fix time only as they are shown
+      for the outage. If none is shown, the agent says it is not known yet.
+    actioned_by: agent
+    parameters:
+      agent_may_estimate_fix_time: false

@@ -1,0 +1,117 @@
+# Chihozhwa Group: billing facts. Everything in this file is invented.
+# Conventions are described at the top of mobile.yaml. Late payment is in mobile.yaml.
+
+area: billing
+as_of: 2026-12-01
+currency: GBP
+
+fees:
+  - id: non-direct-debit
+    name: Manual payment charge
+    amount_pence: 200
+    charged_when: Each monthly bill that is not paid by Direct Debit.
+
+  - id: failed-payment
+    name: Failed payment fee
+    amount_pence: 500
+    charged_when: A Direct Debit or card payment is returned unpaid by the bank.
+
+policies:
+  - id: billing-cycle
+    name: Billing cycle
+    statement: >-
+      A bill is issued each month on the day of the month the service started. The
+      monthly plan price is charged one month in advance, and add-ons and fees are
+      charged in arrears.
+    actioned_by: automatic
+    parameters:
+      plan_charged_in_advance: true
+      add_ons_and_fees_charged_in_arrears: true
+      bill_day: service_start_day
+
+  - id: first-bill
+    name: First bill
+    statement: >-
+      The first bill is larger than later ones. It covers the days from the start date
+      to the first bill date, the next full month in advance, and any setup fee.
+    actioned_by: automatic
+    parameters:
+      includes_part_month: true
+      includes_month_in_advance: true
+      includes_setup_fee: true
+
+  - id: bill-sections
+    name: Sections of a bill
+    statement: >-
+      A bill lists, in this order: plan charges, add-ons, charges outside the plan,
+      fees, credits and refunds, and the total including VAT.
+    actioned_by: automatic
+    parameters:
+      section_order: plan charges, add-ons, charges outside the plan, fees, credits and refunds, total
+
+  - id: vat
+    name: VAT
+    statement: All prices shown to consumers include VAT at 20 percent.
+    actioned_by: automatic
+    parameters:
+      prices_include_vat: true
+      vat_percent: 20
+
+  - id: payment-methods
+    name: Ways to pay
+    statement: >-
+      Bills can be paid by Direct Debit, or by debit or credit card in the app. Cash
+      and cheques are not accepted. A support agent never takes card details in a
+      conversation.
+    actioned_by: customer
+    parameters:
+      direct_debit_accepted: true
+      card_accepted: true
+      cash_or_cheque_accepted: false
+      agent_takes_card_details: false
+
+  - id: bill-dispute
+    name: Disputing a charge
+    statement: >-
+      A customer can dispute a charge within 90 days of the bill date. The disputed
+      amount is put on hold and attracts no late fee while it is looked at, and the
+      customer gets an answer within 10 working days.
+    actioned_by: agent
+    parameters:
+      dispute_window_days: 90
+      disputed_amount_on_hold: true
+      answer_within_working_days: 10
+
+  - id: refunds
+    name: Refunds
+    statement: >-
+      A refund goes back to the payment method that was used, within 5 working days of
+      being approved. A refund of up to 50 pounds can be approved by a support agent,
+      and a larger one goes to the billing team.
+    actioned_by: agent
+    parameters:
+      paid_within_working_days: 5
+      agent_approval_limit_pence: 5000
+      refunded_to: original payment method
+
+  - id: payment-plan
+    name: Payment plan
+    statement: >-
+      A customer who cannot pay an overdue balance can spread it over up to 6 monthly
+      payments. No late fee is added while the plan is kept to. Payment plans are set
+      up by the billing team, not by a support agent.
+    actioned_by: agent
+    parameters:
+      maximum_months: 6
+      late_fee_while_kept: false
+      set_up_by: billing team
+
+  - id: bill-copies
+    name: Copies of bills
+    statement: >-
+      The last 24 months of bills are free to download in the app. A support agent can
+      send a copy by email at no charge.
+    actioned_by: customer
+    parameters:
+      months_available: 24
+      email_copy_free: true

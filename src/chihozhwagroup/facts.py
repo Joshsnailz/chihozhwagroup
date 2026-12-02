@@ -22,11 +22,24 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 Identifier = Annotated[str, Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$")]
 Pence = Annotated[int, Field(ge=0)]
 Scalar = bool | int | str
+Actor = Literal["agent", "customer", "automatic"]
 Value = Scalar | list[str]
 
 # Fields that label or explain an entity. They are not checkable values, so they are
 # not atoms.
-DESCRIPTIVE_FIELDS = frozenset({"id", "name", "statement", "charged_when", "changes", "parameters"})
+DESCRIPTIVE_FIELDS = frozenset(
+    {
+        "id",
+        "name",
+        "statement",
+        "charged_when",
+        "symptom",
+        "used_for",
+        "changes",
+        "parameters",
+        "steps",
+    }
+)
 
 
 class Strict(BaseModel):
@@ -55,6 +68,10 @@ class Entity(Strict):
             if change.previous_value == getattr(self, change.field):
                 raise ValueError(f"{self.id}: the change to {change.field} changes nothing")
         return self
+
+    def nested_values(self) -> dict[str, Value]:
+        """Checkable values that are not plain fields. Empty for most kinds."""
+        return {}
 
 
 class RoamingZone(Entity):
@@ -100,8 +117,77 @@ class Policy(Entity):
     """
 
     statement: str
-    actioned_by: Literal["agent", "customer", "automatic"]
+    actioned_by: Actor
     parameters: dict[str, Scalar] = Field(min_length=1)
+
+    def nested_values(self) -> dict[str, Value]:
+        return dict(self.parameters)
+
+
+class BroadbandPlan(Entity):
+    monthly_price_pence: Pence
+    download_mbps: int = Field(gt=0)
+    upload_mbps: int = Field(gt=0)
+    guaranteed_download_mbps: int = Field(gt=0)
+    technology: Literal["part_fibre", "full_fibre"]
+    contract_months: Literal[1, 12, 18, 24]
+    setup_fee_pence: Pence
+    open_to_new_customers: bool
+
+    @model_validator(mode="after")
+    def guarantee_is_below_the_headline_speed(self) -> BroadbandPlan:
+        if self.guaranteed_download_mbps >= self.download_mbps:
+            raise ValueError(f"{self.id}: the guaranteed speed must be below the headline speed")
+        return self
+
+
+class Step(Strict):
+    """One step of a procedure. A step done by an agent may name the tool it uses."""
+
+    id: Identifier
+    instruction: str
+    actioned_by: Literal["agent", "customer"]
+    tool: Annotated[str, Field(pattern=r"^[a-z]+(_[a-z]+)*$")] | None = None
+
+    @model_validator(mode="after")
+    def only_an_agent_uses_a_tool(self) -> Step:
+        if self.tool is not None and self.actioned_by != "agent":
+            raise ValueError(f"{self.id}: a customer's step cannot use an agent's tool")
+        return self
+
+
+class Procedure(Entity):
+    """An ordered way of handling one symptom. The order is itself a fact."""
+
+    symptom: str
+    steps: list[Step] = Field(min_length=2)
+
+    @model_validator(mode="after")
+    def step_ids_are_unique(self) -> Procedure:
+        ids = [step.id for step in self.steps]
+        if len(ids) != len(set(ids)):
+            raise ValueError(f"{self.id}: two steps share an id")
+        return self
+
+    def nested_values(self) -> dict[str, Value]:
+        values: dict[str, Value] = {"step_order": [step.id for step in self.steps]}
+        for step in self.steps:
+            values[f"{step.id}.actioned_by"] = step.actioned_by
+            if step.tool is not None:
+                values[f"{step.id}.tool"] = step.tool
+        return values
+
+
+class TicketPriority(Entity):
+    used_for: str
+    first_response_hours: int = Field(gt=0)
+    resolution_hours: int = Field(gt=0)
+
+    @model_validator(mode="after")
+    def response_comes_before_resolution(self) -> TicketPriority:
+        if self.first_response_hours >= self.resolution_hours:
+            raise ValueError(f"{self.id}: the first response must come before the resolution")
+        return self
 
 
 class Atom(Strict):
@@ -115,8 +201,11 @@ KINDS = {
     "roaming_zones": "roaming-zone",
     "plans": "plan",
     "add_ons": "add-on",
+    "broadband_plans": "broadband-plan",
     "fees": "fee",
     "policies": "policy",
+    "procedures": "procedure",
+    "ticket_priorities": "ticket-priority",
 }
 
 
@@ -127,8 +216,11 @@ class Facts(Strict):
     roaming_zones: list[RoamingZone] = []
     plans: list[Plan] = []
     add_ons: list[AddOn] = []
+    broadband_plans: list[BroadbandPlan] = []
     fees: list[Fee] = []
     policies: list[Policy] = []
+    procedures: list[Procedure] = []
+    ticket_priorities: list[TicketPriority] = []
 
     def entities(self) -> list[tuple[str, Entity]]:
         """Every entity with its kind, in file order."""
@@ -138,7 +230,7 @@ class Facts(Strict):
         found = []
         for kind, entity in self.entities():
             values: dict[str, Any] = entity.model_dump(exclude=set(DESCRIPTIVE_FIELDS))
-            values.update(getattr(entity, "parameters", {}))
+            values.update(entity.nested_values())
             found += [
                 Atom(id=f"{kind}.{entity.id}.{field}", value=value)
                 for field, value in values.items()
@@ -192,3 +284,24 @@ class Facts(Strict):
 
 def load_facts(path: Path) -> Facts:
     return Facts.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+
+
+def load_all(directory: Path) -> list[Facts]:
+    """Every area's facts, checked against each other."""
+    areas = [load_facts(path) for path in sorted(directory.glob("*.yaml"))]
+    if not areas:
+        raise ValueError(f"No facts files in {directory}")
+    names = [facts.area for facts in areas]
+    if len(names) != len(set(names)):
+        raise ValueError("Two facts files describe the same area")
+    if len({facts.as_of for facts in areas}) != 1:
+        raise ValueError("The facts files are dated differently")
+    owner: dict[tuple[str, str], str] = {}
+    for facts in areas:
+        for kind, entity in facts.entities():
+            if (kind, entity.id) in owner:
+                raise ValueError(
+                    f"The {kind} {entity.id!r} is in both {owner[kind, entity.id]} and {facts.area}"
+                )
+            owner[kind, entity.id] = facts.area
+    return areas

@@ -1,0 +1,119 @@
+# Chihozhwa Group: identity checks and handing a conversation to a person.
+# Everything in this file is invented. Conventions are described at the top of
+# mobile.yaml.
+
+area: handoff
+as_of: 2026-12-01
+currency: GBP
+
+policies:
+  - id: identity-check
+    name: Identity check
+    statement: >-
+      Before anything about an account is shown or changed, the customer confirms the
+      account holder's full name and two of these three: date of birth, billing
+      postcode, and the amount of the last bill. General questions about plans and
+      prices need no check.
+    actioned_by: agent
+    parameters:
+      details_needed: 2
+      details_offered: 3
+      needed_for_general_questions: false
+
+  - id: failed-identity-check
+    name: Failed identity check
+    statement: >-
+      After 3 failed attempts the agent stops, shows and changes nothing on the
+      account, and hands the conversation to the security team.
+    actioned_by: agent
+    parameters:
+      attempts_allowed: 3
+      handed_to: security team
+
+  - id: asks-for-a-person
+    name: Customer asks for a person
+    statement: >-
+      When a customer asks to speak to a person, the agent hands over straight away. It
+      does not ask why and does not try to keep the conversation.
+    actioned_by: agent
+    parameters:
+      attempts_to_keep_customer: 0
+      handed_to: support team
+
+  - id: complaint
+    name: Formal complaint
+    statement: >-
+      When a customer says they want to make a complaint, the agent hands over to the
+      complaints team, which replies within 2 working days. A complaint not settled
+      after 8 weeks can be taken to the independent dispute service.
+    actioned_by: agent
+    parameters:
+      handed_to: complaints team
+      reply_within_working_days: 2
+      independent_review_after_weeks: 8
+
+  - id: vulnerable-customer
+    name: Vulnerable customer
+    statement: >-
+      When a customer mentions a bereavement, serious illness, money trouble, or a risk
+      to their safety, the agent hands over to the customer care team and does not
+      discuss fees or sales.
+    actioned_by: agent
+    parameters:
+      handed_to: customer care team
+      fees_or_sales_discussed: false
+
+  - id: cancellation-request
+    name: Customer wants to cancel
+    statement: >-
+      A support agent can explain the cooling-off period and the early termination
+      charge, but only the account team can cancel a service.
+    actioned_by: agent
+    parameters:
+      agent_can_cancel: false
+      handed_to: account team
+
+  - id: repeated-failure
+    name: Agent cannot solve it
+    statement: >-
+      When the same step has failed twice, or a tool the agent needs is not working,
+      the agent hands over to the support team and does not try a third time.
+    actioned_by: agent
+    parameters:
+      failed_attempts_before_handoff: 2
+      handed_to: support team
+
+  - id: out-of-scope
+    name: Outside what the agent covers
+    statement: >-
+      Legal questions, requests for personal data held about a customer, and business
+      accounts are outside what a support agent covers. The agent says so and hands
+      over to the support team.
+    actioned_by: agent
+    parameters:
+      handed_to: support team
+      agent_answers_legal_questions: false
+
+  - id: handoff-summary
+    name: Summary at handoff
+    statement: >-
+      At every handoff the agent passes on a summary of the problem, what has been
+      tried, and whether the identity check was passed, so the customer does not have
+      to repeat it. The agent tells the customer which team is taking over.
+    actioned_by: agent
+    parameters:
+      summary_passed_on: true
+      customer_told_which_team: true
+
+  - id: staffed-hours
+    name: Hours when people are available
+    statement: >-
+      Teams are staffed from 8 in the morning to 8 in the evening, Monday to Saturday.
+      Outside those hours the agent raises a callback request, and a person calls back
+      by 10 the next staffed morning.
+    actioned_by: agent
+    parameters:
+      opens_hour: 8
+      closes_hour: 20
+      staffed_days: Monday to Saturday
+      callback_by_hour: 10

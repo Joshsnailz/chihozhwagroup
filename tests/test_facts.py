@@ -1,4 +1,4 @@
-"""The facts schema rejects bad facts, and the mobile facts file is consistent."""
+"""The facts schema rejects bad facts, and the facts files are consistent."""
 
 import copy
 import itertools
@@ -8,9 +8,10 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from chihozhwagroup.facts import Facts, load_facts
+from chihozhwagroup.facts import Facts, load_all, load_facts
 
-MOBILE = Path(__file__).parent.parent / "facts" / "mobile.yaml"
+FACTS = Path(__file__).parent.parent / "facts"
+MOBILE = FACTS / "mobile.yaml"
 
 
 @pytest.fixture(scope="module")
@@ -135,3 +136,157 @@ def test_fee_named_in_a_policy_exists(mobile):
 
 def test_each_kind_of_actor_appears(mobile):
     assert {policy.actioned_by for policy in mobile.policies} == {"agent", "customer", "automatic"}
+
+
+# The schema, for the kinds outside mobile
+
+
+@pytest.fixture(scope="module")
+def raw_broadband() -> dict:
+    return yaml.safe_load((FACTS / "broadband.yaml").read_text(encoding="utf-8"))
+
+
+def test_guaranteed_speed_must_be_below_the_headline_speed(raw_broadband):
+    rejected(
+        raw_broadband,
+        lambda f: f["broadband_plans"][0].update(guaranteed_download_mbps=50),
+        "below the headline speed",
+    )
+
+
+def test_customer_step_cannot_use_an_agent_tool(raw_broadband):
+    rejected(
+        raw_broadband,
+        lambda f: f["procedures"][0]["steps"][1].update(tool="run_line_test"),
+        "cannot use an agent's tool",
+    )
+
+
+def test_procedure_steps_need_distinct_ids(raw_broadband):
+    rejected(
+        raw_broadband,
+        lambda f: f["procedures"][0]["steps"].append(f["procedures"][0]["steps"][0]),
+        "two steps share an id",
+    )
+
+
+def test_ticket_response_must_come_before_resolution():
+    raw_tickets = yaml.safe_load((FACTS / "tickets.yaml").read_text(encoding="utf-8"))
+    rejected(
+        raw_tickets,
+        lambda f: f["ticket_priorities"][0].update(first_response_hours=24),
+        "before the resolution",
+    )
+
+
+def test_same_entity_in_two_files_is_rejected(tmp_path, raw):
+    (tmp_path / "mobile.yaml").write_text(yaml.safe_dump(raw))
+    (tmp_path / "copy.yaml").write_text(yaml.safe_dump({**raw, "area": "copy"}))
+    with pytest.raises(ValueError, match="is in both"):
+        load_all(tmp_path)
+
+
+# All areas together
+
+ATOM_COUNTS = {
+    "mobile": 76,
+    "broadband": 84,
+    "billing": 35,
+    "outages": 25,
+    "tickets": 25,
+    "handoff": 34,
+}
+
+TEAMS = {
+    "support team",
+    "security team",
+    "complaints team",
+    "customer care team",
+    "account team",
+}
+# The tools a procedure may name. The mock API has to provide each of them.
+AGENT_TOOLS = {"check_outage", "run_line_test", "create_ticket", "book_engineer"}
+
+
+@pytest.fixture(scope="module")
+def areas() -> dict[str, Facts]:
+    return {facts.area: facts for facts in load_all(FACTS)}
+
+
+def test_every_area_loads(areas):
+    assert set(areas) == {"mobile", "broadband", "billing", "outages", "tickets", "handoff"}
+
+
+def test_atom_ids_are_unique_across_areas(areas):
+    ids = [atom.id for facts in areas.values() for atom in facts.atoms()]
+    assert len(ids) == len(set(ids))
+
+
+def test_atom_count_by_area(areas):
+    # Changing the number of facts is deliberate, so it has to be changed here too.
+    assert {name: len(facts.atoms()) for name, facts in areas.items()} == ATOM_COUNTS
+
+
+def test_every_plan_price_change_matches_the_annual_rise(areas):
+    rise = next(p for p in areas["mobile"].policies if p.id == "annual-price-rise").parameters
+    for plan in [*areas["mobile"].plans, *areas["broadband"].broadband_plans]:
+        for change in plan.changes:
+            if change.field == "monthly_price_pence":
+                assert plan.monthly_price_pence - change.previous_value == rise["increase_pence"]
+
+
+def test_faster_broadband_never_costs_less(areas):
+    plans = sorted(areas["broadband"].broadband_plans, key=lambda plan: plan.download_mbps)
+    for slower, faster in itertools.pairwise(plans):
+        assert faster.monthly_price_pence > slower.monthly_price_pence
+        assert faster.guaranteed_download_mbps > slower.guaranteed_download_mbps
+
+
+def test_procedures_check_for_an_outage_before_asking_the_customer_to_act(areas):
+    # The outage policy says no troubleshooting during an outage, so any procedure
+    # that checks for one has to do it first.
+    for procedure in areas["broadband"].procedures:
+        tools = [step.tool for step in procedure.steps]
+        if "check_outage" in tools:
+            assert tools[0] == "check_outage"
+
+
+def test_procedures_only_name_known_tools(areas):
+    named = {
+        step.tool
+        for facts in areas.values()
+        for procedure in facts.procedures
+        for step in procedure.steps
+        if step.tool
+    }
+    assert named <= AGENT_TOOLS
+
+
+def test_handoffs_go_to_known_teams(areas):
+    targets = {
+        policy.parameters["handed_to"]
+        for policy in areas["handoff"].policies
+        if "handed_to" in policy.parameters
+    }
+    assert targets <= TEAMS
+
+
+def test_more_urgent_tickets_have_shorter_targets(areas):
+    for urgent, less_urgent in itertools.pairwise(areas["tickets"].ticket_priorities):
+        assert urgent.first_response_hours < less_urgent.first_response_hours
+        assert urgent.resolution_hours < less_urgent.resolution_hours
+
+
+def test_visit_notice_is_the_same_for_customer_and_company(areas):
+    customer = next(p for p in areas["broadband"].policies if p.id == "engineer-visit-changes")
+    company = next(p for p in areas["outages"].policies if p.id == "missed-appointment-by-company")
+    assert (
+        customer.parameters["free_change_until_hours_before"]
+        == company.parameters["short_notice_hours"]
+    )
+
+
+def test_agent_refund_limit_covers_every_fee(areas):
+    limit = next(p for p in areas["billing"].policies if p.id == "refunds").parameters
+    fees = [fee for facts in areas.values() for fee in facts.fees]
+    assert all(fee.amount_pence <= limit["agent_approval_limit_pence"] for fee in fees)

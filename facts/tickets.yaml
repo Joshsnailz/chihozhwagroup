@@ -1,0 +1,99 @@
+# Chihozhwa Group: support ticket facts. Everything in this file is invented.
+# Conventions are described at the top of mobile.yaml.
+
+area: tickets
+as_of: 2026-12-01
+currency: GBP
+
+ticket_priorities:
+  - id: p1
+    name: Priority 1, urgent
+    used_for: >-
+      A customer with no service at all who is registered as vulnerable, or who depends
+      on the service for a medical or safety device.
+    first_response_hours: 1
+    resolution_hours: 24
+
+  - id: p2
+    name: Priority 2, high
+    used_for: A customer with no service at all.
+    first_response_hours: 4
+    resolution_hours: 48
+
+  - id: p3
+    name: Priority 3, normal
+    used_for: A service that works but is degraded, such as slow broadband or dropped calls.
+    first_response_hours: 24
+    resolution_hours: 120
+    changes:
+      - field: resolution_hours
+        previous_value: 168
+        changed_on: 2026-07-01
+        reason: Target shortened from 7 days to 5
+
+  - id: p4
+    name: Priority 4, low
+    used_for: A question or an account change with no effect on the service.
+    first_response_hours: 48
+    resolution_hours: 240
+
+policies:
+  - id: ticket-creation
+    name: Raising a ticket
+    statement: >-
+      A ticket is raised only after the customer has passed identity checks. It records
+      the service affected, what the customer reported, and what has been tried. A
+      customer has at most one open ticket for the same problem.
+    actioned_by: agent
+    parameters:
+      identity_check_required: true
+      one_open_ticket_per_problem: true
+
+  - id: ticket-reference
+    name: Ticket reference
+    statement: >-
+      Every ticket has a reference of two letters and six digits, which the agent gives
+      to the customer when the ticket is raised.
+    actioned_by: agent
+    parameters:
+      reference_letters: 2
+      reference_digits: 6
+      given_to_customer: true
+
+  - id: ticket-updates
+    name: Updates on a ticket
+    statement: >-
+      The customer gets a text each time the status of a ticket changes, and can see
+      the ticket in the app.
+    actioned_by: automatic
+    parameters:
+      update_channel: text
+      visible_in_app: true
+
+  - id: ticket-escalation
+    name: Missed target
+    statement: >-
+      A ticket that passes its resolution target is escalated to a team leader
+      automatically, and the customer is told.
+    actioned_by: automatic
+    parameters:
+      escalated_to: team leader
+      customer_told: true
+
+  - id: ticket-reopen
+    name: Reopening a ticket
+    statement: >-
+      A closed ticket can be reopened within 14 days if the problem comes back. After
+      that a new ticket is raised and linked to the old one.
+    actioned_by: agent
+    parameters:
+      reopen_within_days: 14
+
+  - id: ticket-closure
+    name: Closing a ticket
+    statement: >-
+      A ticket is closed when the customer confirms the problem is fixed, or 3 days
+      after a fix if the customer does not reply.
+    actioned_by: automatic
+    parameters:
+      closed_after_days_without_reply: 3
