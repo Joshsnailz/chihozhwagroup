@@ -39,4 +39,8 @@ uv run pytest -m "not live"
 | `scripts/measure_prefix_cache.py` | How prompt layout changes the time to first token. |
 | `scripts/repro_dropped_tool_call.py` | Shows Ollama discarding a call to an undeclared tool. |
 | `scripts/compare_tool_paths.py` | Smoke comparison of Ollama's tool handling against the client's. |
-| `scripts/run_tau2.py` | Runs τ²-bench with the client as the agent. |
+| `facts/` | The invented facts about the company, one YAML file per area. The source of truth that documents, mock customers and answer keys are generated from. |
+| `src/chihozhwagroup/facts.py` | Schema and loader for the facts. Each checkable value has a stable id. |
+| `src/chihozhwagroup/mockdata.py` | Builds the mock customer database from the facts and a seed: `uv run python -m chihozhwagroup.mockdata --out data/mock`. |
+| `scripts/run_tau2.py` | Runs τ²-bench with the client as the agent and as the simulated customer. |
+| `scripts/measure_judge_headroom.py` | Memory and speed of candidate judge models on this machine. |

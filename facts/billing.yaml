@@ -33,10 +33,12 @@ policies:
     name: First bill
     statement: >-
       The first bill is larger than later ones. It covers the days from the start date
-      to the first bill date, the next full month in advance, and any setup fee.
+      to the first bill date, the next full month in advance, and any setup fee. Each
+      day of the part month costs one thirtieth of the monthly price.
     actioned_by: automatic
     parameters:
       includes_part_month: true
+      part_month_days_in_month: 30
       includes_month_in_advance: true
       includes_setup_fee: true
 

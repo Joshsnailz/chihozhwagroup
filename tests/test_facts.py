@@ -270,7 +270,7 @@ def test_same_entity_in_two_files_is_rejected(tmp_path, raw):
 ATOM_COUNTS = {
     "mobile": 125,
     "broadband": 108,
-    "billing": 35,
+    "billing": 36,
     "outages": 25,
     "tickets": 25,
     "handoff": 34,
@@ -314,7 +314,7 @@ def test_every_area_loads(areas):
 
 
 def test_total_number_of_atoms(areas):
-    assert sum(len(facts.atoms()) for facts in areas.values()) == 1198
+    assert sum(len(facts.atoms()) for facts in areas.values()) == 1199
 
 
 def test_atom_ids_are_unique_across_areas(areas):
