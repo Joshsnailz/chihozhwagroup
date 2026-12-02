@@ -106,3 +106,17 @@ def test_prompt_longer_than_the_context_is_rejected():
     with pytest.raises(ContextOverflowError):
         small.chat([{"role": "user", "content": long_prompt}], max_tokens=5)
     small.close()
+
+
+def test_conversation_longer_than_the_context_is_rejected():
+    # Ollama's default here is to drop the oldest turns and report a token count below
+    # the limit, so a check on the count alone would miss it.
+    small = OllamaClient(MODEL, num_ctx=2048, seed=7)
+    turn = "\n".join(f"Note {i}: plan {i} costs {i + 5} pounds a month." for i in range(30))
+    messages = [{"role": "system", "content": "Answer briefly."}]
+    for _ in range(12):
+        messages += [{"role": "user", "content": turn}, {"role": "assistant", "content": "Noted."}]
+    messages.append({"role": "user", "content": "How many notes did I send?"})
+    with pytest.raises(ContextOverflowError):
+        small.chat(messages, max_tokens=5)
+    small.close()

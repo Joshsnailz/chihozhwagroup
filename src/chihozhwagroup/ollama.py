@@ -2,9 +2,10 @@
 
 It does three things the bare API does not:
 
-1. Every request states its context length. Ollama's default is 4,096 tokens, and a
-   longer prompt is cut from the start without an error. Here a prompt that fills the
-   context raises `ContextOverflowError`.
+1. Every request states its context length and asks Ollama not to truncate. Ollama's
+   default is 4,096 tokens, and by default a longer prompt is cut without an error: a
+   single long message loses its start, and a long conversation loses its oldest turns.
+   Here a prompt that does not fit raises `ContextOverflowError`.
 2. Tool calls are rendered and parsed in the client (see `tools.py`), so a call to a
    function that does not exist is returned and classified instead of being lost.
 3. Replies are streamed, so the time to the first token is measured from the client's
@@ -28,12 +29,14 @@ class OllamaError(RuntimeError):
 
 
 class ContextOverflowError(OllamaError):
-    """The prompt filled the context, so Ollama has cut it and the reply is unreliable."""
+    """The prompt does not fit in the context. `prompt_tokens` is None when Ollama refused
+    the request before counting."""
 
-    def __init__(self, prompt_tokens: int, num_ctx: int) -> None:
+    def __init__(self, prompt_tokens: int | None, num_ctx: int) -> None:
+        used = "is longer than" if prompt_tokens is None else f"used {prompt_tokens} tokens of"
         super().__init__(
-            f"The prompt used {prompt_tokens} tokens of a {num_ctx}-token context. "
-            "Ollama truncates silently at this point, so the reply is rejected."
+            f"The prompt {used} a {num_ctx}-token context. A truncated prompt gives an "
+            "unreliable reply, so the request is rejected."
         )
         self.prompt_tokens = prompt_tokens
         self.num_ctx = num_ctx
@@ -111,6 +114,10 @@ class OllamaClient:
             "messages": add_tools_to_messages(messages, tools),
             "think": think,
             "stream": True,
+            # Without these Ollama drops the oldest turns of a long conversation, or shifts
+            # the context during generation, and reports a token count below the limit.
+            "truncate": False,
+            "shift": False,
             "keep_alive": self.keep_alive,
             "options": options,
         }
@@ -126,6 +133,8 @@ class OllamaClient:
         with self._http.stream("POST", "/api/chat", json=body) as response:
             if response.status_code != httpx.codes.OK:
                 response.read()
+                if "exceeds the context length" in response.text:
+                    raise ContextOverflowError(None, self.num_ctx)
                 raise OllamaError(f"Ollama returned {response.status_code}: {response.text}")
             for line in response.iter_lines():
                 if not line:

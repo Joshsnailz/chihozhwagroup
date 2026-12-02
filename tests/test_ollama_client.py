@@ -94,6 +94,23 @@ def test_prompt_that_fills_the_context_is_rejected():
     assert raised.value.num_ctx == 4096
 
 
+def test_request_asks_ollama_not_to_truncate():
+    seen: list[dict] = []
+    client = OllamaClient("qwen3:8b", num_ctx=4096, transport=server([done()], seen))
+    client.chat([{"role": "user", "content": "Hi"}])
+    assert seen[0]["truncate"] is False
+    assert seen[0]["shift"] is False
+
+
+def test_refusal_of_a_prompt_that_does_not_fit_is_a_context_overflow():
+    refusal = [{"error": "the input length exceeds the context length"}]
+    client = OllamaClient("qwen3:8b", num_ctx=4096, transport=server(refusal, status=400))
+    with pytest.raises(ContextOverflowError) as raised:
+        client.chat([{"role": "user", "content": "a very long prompt"}])
+    assert raised.value.prompt_tokens is None
+    assert raised.value.num_ctx == 4096
+
+
 def test_reply_with_no_text_and_no_call_is_flagged_empty():
     client = OllamaClient("qwen3:8b", num_ctx=4096, transport=server([done(output_tokens=3)]))
     assert client.chat([{"role": "user", "content": "Hi"}]).is_empty
