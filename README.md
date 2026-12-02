@@ -43,5 +43,6 @@ uv run pytest -m "not live"
 | `src/chihozhwagroup/facts.py` | Schema and loader for the facts. Each checkable value has a stable id. |
 | `src/chihozhwagroup/mockdata.py` | Builds the mock customer database from the facts and a seed: `uv run python -m chihozhwagroup.mockdata --out data/mock`. |
 | `src/chihozhwagroup/api.py` | The mock customer API over that database: the agent's 16 tools, with the identity check, ownership and confirmation rules enforced in the API. |
+| `src/chihozhwagroup/kb.py` | Builds the knowledge base from the facts: 3,228 documents in HTML, Markdown, plain text and PDF, with stale copies written from the recorded changes, and a manifest of the facts each document states. `uv run python -m chihozhwagroup.kb --out data/kb` |
 | `scripts/run_tau2.py` | Runs τ²-bench with the client as the agent and as the simulated customer. |
 | `scripts/measure_judge_headroom.py` | Memory and speed of candidate judge models on this machine. |
