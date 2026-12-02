@@ -1,0 +1,61 @@
+[project]
+name = "chihozhwagroup"
+version = "0.1.0"
+description = "Evaluation-led case study: an 8B open model as a telecom customer support agent on a 16 GB laptop."
+readme = "README.md"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "bm25s>=0.3",
+    "fastapi>=0.165",
+    "httpx>=0.29",
+    "jinja2>=3.1",
+    "numpy>=2.5",
+    "onnxruntime>=1.32",
+    "opentelemetry-sdk>=1.45",
+    "pydantic>=2.14",
+    "pydantic-settings>=2.16",
+    "pystemmer>=3.1",
+    "pyyaml>=6.0",
+    "uvicorn>=0.55",
+]
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.170",
+    "mypy>=2.4",
+    "pytest>=9.2",
+    "ruff>=0.17",
+    "schemathesis>=4.34",
+]
+data = [
+    "faker",
+    "pdfplumber>=0.11",
+    "reportlab>=5.1",
+]
+eval = [
+    "duckdb>=2.0",
+    "inspect-ai>=0.3.294",
+    "ir-measures>=0.4",
+    "scikit-learn>=1.9",
+    "scipy>=1.18",
+    "statsmodels>=0.15",
+]
+voice = [
+    "jiwer>=4.0",
+    "piper-tts>=1.8",
+    "sounddevice>=0.5",
+]
+ops = [
+    "arize-phoenix>=22.1",
+    "locust>=2.48",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
