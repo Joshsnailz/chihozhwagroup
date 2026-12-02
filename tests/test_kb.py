@@ -81,7 +81,7 @@ def test_every_fact_is_stated_by_a_current_document(records, truth):
         for record in records
         if record["status"] == "current"
         for s in record["states"]
-        if s["true_today"] and not s["partial"]
+        if s["true_today"] and s["part"] is None
     }
     assert stated == set(truth)
 
@@ -145,7 +145,7 @@ def test_every_stated_value_appears_in_the_text(built, records, areas):
             kind, entity_id, name = s["atom"].split(".", 2)
             entity = entities[f"{kind}.{entity_id}"]
             # A page that lists a plan as on sale says so in words, not as a yes or no.
-            if s["partial"] or name in ("step_order", "open_to_new_customers"):
+            if s["part"] is not None or name in ("step_order", "open_to_new_customers"):
                 continue
             if isinstance(s["value"], list):
                 shown = [site.names.get(item, item) for item in s["value"]]

@@ -106,8 +106,10 @@ class Doc:
     title: str
     audience: str = "customer"
     blocks: list[tuple] = field(default_factory=list)
-    # atom id -> (value stated, whether only part of a list value is stated)
-    stated: dict[str, tuple[Any, bool]] = field(default_factory=dict)
+    # atom id -> (value stated, and for a list value the items covered when not all are)
+    stated: dict[str, tuple[Any, list[str] | None]] = field(default_factory=dict)
+    # Earlier values the document mentions while saying they no longer hold.
+    mentions: list[tuple[str, Any]] = field(default_factory=list)
 
     def h(self, text: str) -> None:
         self.blocks.append(("h", text))
@@ -310,10 +312,12 @@ class Site:
             return value
         return self.names.get(value, value).replace("_", " ")
 
-    def say(self, doc: Doc, kind: str, entity: Entity, name: str, partial: bool = False) -> str:
+    def say(
+        self, doc: Doc, kind: str, entity: Entity, name: str, part: list[str] | None = None
+    ) -> str:
         """Show one fact in a document, and record that the document states it."""
         value = self.value(entity, name)
-        doc.stated[f"{kind}.{entity.id}.{name}"] = (value, partial)
+        doc.stated[f"{kind}.{entity.id}.{name}"] = (value, part)
         return self.show(name, value, entity)
 
     def all_pairs(
@@ -495,7 +499,7 @@ class Site:
                     continue
                 title = f"Using your phone in {country}"
                 doc = Doc(f"roaming-{slug}", "countries", "markdown", title)
-                self.say(doc, "roaming-zone", zone, "countries", partial=True)
+                self.say(doc, "roaming-zone", zone, "countries", part=[country])
                 doc.p(
                     f"{country} is in roaming {zone.name}. Using your phone there costs "
                     f"{self.say(doc, 'roaming-zone', zone, 'daily_rate_pence')} a day, and the "
@@ -506,7 +510,7 @@ class Site:
                 rows = []
                 for plan in self.on_sale("plan", doc):
                     included = self.value(plan, "included_roaming_zones")
-                    self.say(doc, "plan", plan, "included_roaming_zones", partial=True)
+                    self.say(doc, "plan", plan, "included_roaming_zones", part=[zone.id])
                     rows.append([plan.name, "included" if zone.id in included else "daily rate"])
                 doc.table(["Plan", f"Roaming in {country}"], rows)
                 passes = [
@@ -524,7 +528,7 @@ class Site:
                 if country not in rate.countries:  # type: ignore[attr-defined]
                     continue
                 doc = Doc(f"calling-{slug}", "countries", "html", f"Calling {country} from the UK")
-                self.say(doc, "call-rate", rate, "countries", partial=True)
+                self.say(doc, "call-rate", rate, "countries", part=[country])
                 doc.p(
                     f"{country} is in the {rate.name} group for international calls. A call from "
                     f"the UK costs {self.say(doc, 'call-rate', rate, 'pence_per_minute')} a "
@@ -583,7 +587,7 @@ class Site:
                 kind, plan = plans[plan_id]
                 title = f"{promotion.name}: {plan.name}"
                 doc = Doc(f"{promotion.id}-{plan.id}", "offers", "html", title)
-                self.say(doc, "promotion", promotion, "applies_to", partial=True)
+                self.say(doc, "promotion", promotion, "applies_to", part=[plan_id])
                 price = self.value(plan, "monthly_price_pence")
                 discount = self.value(promotion, "monthly_discount_pence")
                 doc.p(
@@ -601,7 +605,7 @@ class Site:
                     plan_kind, plan = plans[plan_id]
                     title = f"{item.name} with {plan.name}"
                     doc = Doc(f"{item.id}-with-{plan.id}", "offers", "markdown", title)
-                    self.say(doc, kind, item, name, partial=True)
+                    self.say(doc, kind, item, name, part=[plan_id])
                     doc.p(
                         f"You can add {item.name} to {plan.name}, which costs "
                         f"{self.say(doc, plan_kind, plan, 'monthly_price_pence')} a month."
@@ -687,7 +691,8 @@ class Site:
                     f"{entity.name} changes from {self.show(change.field, change.previous_value)} "
                     f"to {self.show(change.field, new)}. {change.reason}."
                 )
-                doc.stated[f"{kind}.{entity.id}.{change.field}"] = (new, False)
+                doc.stated[f"{kind}.{entity.id}.{change.field}"] = (new, None)
+                doc.mentions.append((f"{kind}.{entity.id}.{change.field}", change.previous_value))
                 yield doc
 
     def docs(self) -> dict[str, Doc]:
@@ -783,10 +788,11 @@ def build(facts_dir: Path, out_dir: Path, seed: int = DEFAULT_SEED) -> dict:
                         "atom": atom,
                         "value": value,
                         "true_today": value == truth[atom],
-                        "partial": partial,
+                        "part": part,
                     }
-                    for atom, (value, partial) in sorted(doc.stated.items())
+                    for atom, (value, part) in sorted(doc.stated.items())
                 ],
+                "mentions_earlier": [{"atom": a, "value": v} for a, v in doc.mentions],
                 "sha256": file_hash(path),
             }
         )
