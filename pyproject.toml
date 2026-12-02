@@ -9,6 +9,7 @@ dependencies = [
     "fastapi>=0.165",
     "httpx>=0.29",
     "jinja2>=3.1",
+    "jsonschema>=4.23",
     "numpy>=2.5",
     "onnxruntime>=1.32",
     "opentelemetry-sdk>=1.45",
@@ -26,6 +27,7 @@ dev = [
     "pytest>=9.2",
     "ruff>=0.17",
     "schemathesis>=4.34",
+    "types-jsonschema>=4.26.0.20261006",
 ]
 data = [
     "faker",
@@ -50,11 +52,13 @@ ops = [
     "locust>=2.48",
 ]
 
-[tool.uv]
-package = false
+[build-system]
+requires = ["uv_build>=0.13.12,<0.14"]
+build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["live: needs a running Ollama server with the chat model pulled"]
 
 [tool.ruff]
 line-length = 100
