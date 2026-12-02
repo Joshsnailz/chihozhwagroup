@@ -25,20 +25,29 @@ one slot, 8.9 with two, 2.3 with three. Three slots at a 12,288-token context lo
 10.8 GB.
 
 Both roles must ask for the same context length, or Ollama reloads the model on every
-turn. The agent's client refuses a prompt that does not fit. The simulated customer goes
-through LiteLLM, where `"extra_body": {"truncate": false}` does the same. Without it
-Ollama drops the oldest turns of a long conversation without an error.
+turn. Three slots at 16,384 tokens need 12.6 GB, which this machine does not have, so
+12,288 is the limit here.
+
+The simulated customer is the same model, so it has the same two problems as the agent:
+Ollama discards a call to a tool it was not given, and drops the oldest turns of a
+conversation that no longer fits. `--user ollama_client_user` runs the benchmark's own
+customer simulator through the client as well.
+
+A conversation that outgrows the context is ended, not truncated: the side whose prompt
+no longer fits stops the conversation, the benchmark scores what was done up to then,
+and the message carries `context_overflow` in its raw data so these tasks can be
+counted. Stopping a run at the limit is a property of this machine, and a score from
+this script has to be reported with that count beside it.
 
 It runs inside τ²-bench's environment, not this project's, so it stays compatible with
 Python 3.12. From the τ²-bench checkout:
 
-    PYTHONPATH=/path/to/chihozhwagroup/src uv run python \
-        /path/to/chihozhwagroup/scripts/run_tau2.py run --agent ollama_client \
-        --domain telecom --agent-llm qwen3:8b \
-        --agent-llm-args '{"num_ctx": 12288, "base_url": "http://localhost:11435"}' \
-        --user-llm ollama_chat/qwen3:8b \
-        --user-llm-args '{"num_ctx": 12288, "think": false,
-            "api_base": "http://localhost:11435", "extra_body": {"truncate": false}}'
+    PYTHONPATH=/path/to/chihozhwagroup/src uv run python \\
+        /path/to/chihozhwagroup/scripts/run_tau2.py run --domain telecom \\
+        --agent ollama_client --agent-llm qwen3:8b \\
+        --agent-llm-args '{"num_ctx": 12288, "base_url": "http://localhost:11435"}' \\
+        --user ollama_client_user --user-llm qwen3:8b \\
+        --user-llm-args '{"num_ctx": 12288, "base_url": "http://localhost:11435"}'
 
 `--agent ollama_client_gt` runs the benchmark's ground-truth agent the same way. All
 other arguments are τ²-bench's own.
@@ -57,15 +66,61 @@ from tau2.data_model.message import (
     UserMessage,
 )
 from tau2.registry import registry
+from tau2.user.user_simulator import UserSimulator
+from tau2.user.user_simulator_base import STOP
 
-from chihozhwagroup.ollama import DEFAULT_BASE_URL, OllamaClient
+from chihozhwagroup.ollama import DEFAULT_BASE_URL, ChatResult, ContextOverflowError, OllamaClient
 from chihozhwagroup.tools import CallStatus, ToolSpec
 
 AGENT_NAME = "ollama_client"
 GT_AGENT_NAME = "ollama_client_gt"
+USER_NAME = "ollama_client_user"
 # Shown to the simulated customer when the model stops without writing anything. The
 # benchmark cannot carry an empty message, and the turn must still count.
 NO_REPLY = "(no reply)"
+# The agent's last message when its prompt no longer fits in the context.
+OUT_OF_CONTEXT = "I am not able to continue this conversation."
+
+
+def make_client(llm: str, llm_args: dict | None) -> tuple[OllamaClient, bool]:
+    settings = dict(llm_args or {})
+    client = OllamaClient(
+        llm.removeprefix("ollama_chat/").removeprefix("ollama/"),
+        num_ctx=settings["num_ctx"],
+        base_url=settings.get("base_url", DEFAULT_BASE_URL),
+        temperature=settings.get("temperature", 0.0),
+        seed=settings.get("seed", 0),
+    )
+    return client, bool(settings.get("think", False))
+
+
+def split_reply(result: ChatResult) -> tuple[str, list]:
+    """The reply's text and the calls that can be passed on.
+
+    A call needs a function name to be passed on. Malformed calls have none, so their
+    raw text goes to the other side as the model wrote it.
+    """
+    calls = [call for call in result.tool_calls if call.name is not None]
+    unusable = [call for call in result.tool_calls if call.name is None]
+    text = "\n".join([result.text, *(call.raw for call in unusable)]).strip()
+    if not text and not calls:
+        text = NO_REPLY
+    return text, calls
+
+
+def raw_data(result: ChatResult) -> dict:
+    return {
+        "content": result.content,
+        # "length" means the reply ran until the context was full.
+        "done_reason": result.done_reason,
+        "first_token_s": result.first_token_s,
+        "prompt_s": result.prompt_s,
+        "rejected_calls": [
+            {"name": call.name, "status": call.status.value, "problem": call.problem}
+            for call in result.tool_calls
+            if call.status is not CallStatus.VALID
+        ],
+    }
 
 
 def to_ollama_message(message) -> dict[str, str]:
@@ -93,15 +148,7 @@ class ClientReplies:
 
     def _client_reply(self, message, state) -> AssistantMessage:
         if not hasattr(self, "_client"):
-            settings = dict(self.llm_args or {})
-            self._think = bool(settings.get("think", False))
-            self._client = OllamaClient(
-                self.llm.removeprefix("ollama_chat/").removeprefix("ollama/"),
-                num_ctx=settings["num_ctx"],
-                base_url=settings.get("base_url", DEFAULT_BASE_URL),
-                temperature=settings.get("temperature", 0.0),
-                seed=settings.get("seed", 0),
-            )
+            self._client, self._think = make_client(self.llm, self.llm_args)
             self._specs = [ToolSpec.from_openai(tool.openai_schema) for tool in self.tools]
 
         if isinstance(message, MultiToolMessage):
@@ -109,16 +156,14 @@ class ClientReplies:
         else:
             state.messages.append(message)
         history = [to_ollama_message(m) for m in state.system_messages + state.messages]
-        result = self._client.chat(history, tools=self._specs, think=self._think)
+        try:
+            result = self._client.chat(history, tools=self._specs, think=self._think)
+        except ContextOverflowError:
+            return AssistantMessage(
+                role="assistant", content=OUT_OF_CONTEXT, raw_data={"context_overflow": True}
+            )
 
-        # A call needs a function name to be passed on. Malformed calls have none, so
-        # their raw text goes to the customer as the model wrote it.
-        calls = [call for call in result.tool_calls if call.name is not None]
-        unusable = [call for call in result.tool_calls if call.name is None]
-        text = "\n".join([result.text, *(call.raw for call in unusable)]).strip()
-        if not text and not calls:
-            text = NO_REPLY
-
+        text, calls = split_reply(result)
         return AssistantMessage(
             role="assistant",
             content=text or None,
@@ -134,17 +179,13 @@ class ClientReplies:
                 "completion_tokens": result.output_tokens,
             },
             generation_time_seconds=result.total_s,
-            raw_data={
-                "content": result.content,
-                "first_token_s": result.first_token_s,
-                "prompt_s": result.prompt_s,
-                "rejected_calls": [
-                    {"name": call.name, "status": call.status.value, "problem": call.problem}
-                    for call in result.tool_calls
-                    if call.status is not CallStatus.VALID
-                ],
-            },
+            raw_data=raw_data(result),
         )
+
+    def is_stop(self, message: AssistantMessage) -> bool:
+        if (message.raw_data or {}).get("context_overflow"):
+            return True
+        return super().is_stop(message)
 
 
 class OllamaClientAgent(ClientReplies, LLMAgent):
@@ -165,6 +206,49 @@ class OllamaClientGTAgent(ClientReplies, LLMGTAgent):
         reply = self._client_reply(message, state)
         state.messages.append(reply)
         return reply, state
+
+
+class OllamaClientUser(UserSimulator):
+    """The benchmark's customer simulator, with the model called through the client.
+
+    Its prompt, its tools and its view of the conversation are the benchmark's own.
+    """
+
+    def _generate_next_message(self, message, state) -> UserMessage:
+        if not hasattr(self, "_client"):
+            self._client, self._think = make_client(self.llm, self.llm_args)
+            self._specs = [ToolSpec.from_openai(tool.openai_schema) for tool in self.tools or []]
+
+        if isinstance(message, MultiToolMessage):
+            state.messages.extend(message.tool_messages)
+        elif isinstance(message, ToolMessage) or message.has_content() or message.is_tool_call():
+            state.messages.append(message)
+        history = [to_ollama_message(m) for m in state.system_messages + state.flip_roles()]
+        try:
+            result = self._client.chat(history, tools=self._specs, think=self._think)
+        except ContextOverflowError:
+            return UserMessage(role="user", content=STOP, raw_data={"context_overflow": True})
+
+        text, calls = split_reply(result)
+        return UserMessage(
+            role="user",
+            content=text or None,
+            tool_calls=[
+                ToolCall(
+                    id=f"user_call_{len(state.messages)}_{i}",
+                    name=call.name,
+                    arguments=call.arguments,
+                    requestor="user",
+                )
+                for i, call in enumerate(calls)
+            ]
+            or None,
+            usage={
+                "prompt_tokens": result.prompt_tokens,
+                "completion_tokens": result.output_tokens,
+            },
+            raw_data=raw_data(result),
+        )
 
 
 def create_ollama_client_agent(tools, domain_policy, **kwargs):
@@ -194,4 +278,5 @@ if __name__ == "__main__":
         GT_AGENT_NAME,
         task_filter=OllamaClientGTAgent.check_valid_task,
     )
+    registry.register_user(OllamaClientUser, USER_NAME)
     main()
