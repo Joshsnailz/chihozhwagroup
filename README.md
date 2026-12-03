@@ -8,7 +8,9 @@ are invented for this project.
 
 ## Status
 
-The environment and a thin Ollama client are in place. The agent itself is not built yet.
+Work in progress. The data, the baseline, the agent with tools, the task and adversarial
+sets and the checks are built. The measured results, the design documents and the
+licence files are not in the repo yet.
 
 ## Setup
 
@@ -58,6 +60,9 @@ uv run pytest -m "not live"
 | `loadtest/locustfile.py` | Simulated customers asking the service questions, to measure reply time as the queue for the one model grows. |
 | `src/chihozhwagroup/tracing.py` | OpenTelemetry traces of the agent's turns, model calls and tool calls, written to a file or sent to a viewer. Every exporter sits behind a redactor that removes the customer's personal details, and a canary test proves it. |
 | `scripts/build_report.py` | Rebuilds the results tables from the run folders' `summary.json` files, as Markdown. |
+| `scripts/power_calculation.py` | Prints every figure of the power calculation: questions needed, what each tier of the question set can detect, the exact test's power, and the discordance and seconds per question measured from runs. |
+| `src/chihozhwagroup/config.py` | Where data lives: one folder set by `CHIHOZHWA_DATA_DIR`, with a check that its drive is mounted. |
+| `src/chihozhwagroup/provenance.py` | Records what produced a run (model digests, input hashes, settings, commit) and stops a resumed run when any of them has changed. |
 | `scripts/check_gate.py` | Fails when a run's summary is worse than a reference run's by more than an allowed margin. The slow tier of the checks. |
 | `.github/workflows/checks.yml` | The fast tier of the checks: lint, types, the tests that need no model, and a rebuild of the data from the facts. |
 | `scripts/compare_retrievers.py` | Compares keyword, dense and fused search on the same questions against the answer key, with no chat model: coverage of the needed facts in the top results, and how often an out-of-date document is ranked. |
