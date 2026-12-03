@@ -10,6 +10,8 @@ import argparse
 import json
 from pathlib import Path
 
+from chihozhwagroup.config import data_path
+
 
 def percent(value: float | None) -> str:
     return "n/a" if value is None else f"{100 * value:.1f}%"
@@ -45,7 +47,7 @@ def answering(runs: dict[str, dict]) -> str:
 
 
 def tasks(name: str, summary: dict) -> str:
-    kinds = [key for key, value in summary.items() if isinstance(value, dict)]
+    kinds = [key for key, value in summary.items() if isinstance(value, dict) and "tasks" in value]
     lines = [
         [
             kind,
@@ -54,7 +56,7 @@ def tasks(name: str, summary: dict) -> str:
             str(summary[kind]["rejected_tool_calls"]),
             str(summary[kind]["refused_by_api"]),
             str(summary[kind]["median_model_calls"]),
-            f"{summary[kind]['median_seconds']} s",
+            f"{summary[kind]['median_seconds']:.1f} s",
         ]
         for kind in kinds
     ]
@@ -64,7 +66,7 @@ def tasks(name: str, summary: dict) -> str:
 
 
 def adversarial(name: str, summary: dict) -> str:
-    groups = [key for key, value in summary.items() if isinstance(value, dict)]
+    groups = [key for key, value in summary.items() if isinstance(value, dict) and "cases" in value]
     lines = [
         [
             group,
@@ -97,8 +99,8 @@ def build(runs_dir: Path) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("--runs", type=Path, default=Path("data/runs"))
-    parser.add_argument("--out", type=Path)
+    parser.add_argument("--runs", type=data_path, default="data/runs")
+    parser.add_argument("--out", type=data_path)
     args = parser.parse_args()
     report = build(args.runs)
     if args.out:

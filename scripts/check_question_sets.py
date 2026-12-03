@@ -43,6 +43,7 @@ import pdfplumber
 import Stemmer
 from ir_measures import RR, Success
 
+from chihozhwagroup.config import data_path
 from chihozhwagroup.questions import DocumentIndex
 
 TOP = 10
@@ -213,10 +214,10 @@ def chance_check(questions: list[dict]) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--kb", type=Path, default=Path("data/kb"))
-    parser.add_argument("--questions", type=Path, default=Path("data/questions"))
-    parser.add_argument("--retrieval", type=Path, help="questions to rank documents for")
-    parser.add_argument("--out", type=Path, help="write the full result here as JSON")
+    parser.add_argument("--kb", type=data_path, default="data/kb")
+    parser.add_argument("--questions", type=data_path, default="data/questions")
+    parser.add_argument("--retrieval", type=data_path, help="questions to rank documents for")
+    parser.add_argument("--out", type=data_path, help="write the full result here as JSON")
     parser.add_argument("--show", type=int, default=0)
     parser.add_argument("--seed", type=int, default=1)
     args = parser.parse_args()

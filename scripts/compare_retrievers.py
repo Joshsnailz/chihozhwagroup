@@ -13,6 +13,7 @@ import json
 import time
 from pathlib import Path
 
+from chihozhwagroup.config import data_path
 from chihozhwagroup.questions import DocumentIndex
 from chihozhwagroup.retrieval import RETRIEVERS, make_retriever
 
@@ -54,10 +55,10 @@ def measure(retriever, questions: list[dict], relevance: DocumentIndex, depths: 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("--kb", type=Path, default=Path("data/kb"))
-    parser.add_argument("--questions", type=Path, required=True)
+    parser.add_argument("--kb", type=data_path, default="data/kb")
+    parser.add_argument("--questions", type=data_path, required=True)
     parser.add_argument("--depths", type=int, nargs="+", default=[5, 10])
-    parser.add_argument("--out", type=Path)
+    parser.add_argument("--out", type=data_path)
     args = parser.parse_args()
     questions = [q for q in rows(args.questions) if q["needs"]]
     manifest = rows(args.kb / "manifest.jsonl")

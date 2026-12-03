@@ -18,9 +18,10 @@ import json
 import re
 import subprocess
 import time
-from pathlib import Path
 
 import httpx
+
+from chihozhwagroup.config import data_path
 
 OLLAMA = "http://localhost:11434"
 CHAT_MODEL = "qwen3:8b"
@@ -105,7 +106,7 @@ def speeds(data: dict) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", type=Path, default=Path("runtime-measurements.json"))
+    parser.add_argument("--out", type=data_path, default="runtime-measurements.json")
     args = parser.parse_args()
 
     results: dict = {"ollama_version": client.get("/api/version").json()["version"]}

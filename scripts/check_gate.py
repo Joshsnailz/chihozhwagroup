@@ -14,7 +14,8 @@ two runs question by question with `scripts/compare_runs.py`.
 import argparse
 import json
 import sys
-from pathlib import Path
+
+from chihozhwagroup.config import data_path
 
 
 def failures(reference: dict, run: dict, points: float, slower: float) -> list[str]:
@@ -41,8 +42,8 @@ def failures(reference: dict, run: dict, points: float, slower: float) -> list[s
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("reference", type=Path)
-    parser.add_argument("run", type=Path)
+    parser.add_argument("reference", type=data_path)
+    parser.add_argument("run", type=data_path)
     parser.add_argument("--points", type=float, default=3.0, help="allowed drop, in points")
     parser.add_argument("--slower", type=float, default=0.25, help="allowed slow-down, as a share")
     args = parser.parse_args()
