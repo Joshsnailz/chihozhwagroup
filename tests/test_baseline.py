@@ -220,10 +220,18 @@ def test_two_runs_are_compared_on_their_discordant_pairs():
             for i, c in enumerate(correct)
         }
 
-    a = run([True] * 10 + [False] * 10 + [None])
-    b = run([True] * 8 + [False] * 2 + [True] * 9 + [False] + [True])
+    # The last two questions are each unscored in one run, and are left out of both sides.
+    a = run([True] * 10 + [False] * 10 + [None, True])
+    b = run([True] * 8 + [False] * 2 + [True] * 9 + [False] + [True, None])
     result = module.compare(a, b, draws=2000)
     assert result["questions"] == 20
+    assert result["discordant_share"] == 0.55
+    assert result["groups_resampled"] == 20
+    # Questions that share a key are resampled together.
+    keys = {str(i): f"key-{i // 2}" for i in range(22)}
+    grouped = module.compare(a, b, keys, draws=2000)
+    assert grouped["groups_resampled"] == 10
+    assert grouped["difference_b_minus_a"] == 0.35
     assert (result["right_in_a_only"], result["right_in_b_only"]) == (2, 9)
     assert result["difference_b_minus_a"] == 0.35
     assert result["difference_95_interval"][0] < 0.35 < result["difference_95_interval"][1]

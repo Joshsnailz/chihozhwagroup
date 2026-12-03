@@ -29,6 +29,7 @@ from typing import Any
 
 from faker import Faker
 
+from chihozhwagroup.config import data_path
 from chihozhwagroup.facts import CoverageArea, Entity, Facts, load_all
 
 DEFAULT_SEED = 20261201
@@ -769,8 +770,8 @@ def build(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--facts", type=Path, default=Path("facts"))
-    parser.add_argument("--out", type=Path, default=Path("data/mock"))
+    parser.add_argument("--facts", type=data_path, default="facts")
+    parser.add_argument("--out", type=data_path, default="data/mock")
     parser.add_argument("--customers", type=int, default=DEFAULT_CUSTOMERS)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     args = parser.parse_args()

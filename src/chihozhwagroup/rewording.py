@@ -37,6 +37,8 @@ from typing import Any
 
 import httpx
 
+from chihozhwagroup import provenance
+from chihozhwagroup.config import data_path
 from chihozhwagroup.facts import load_all
 from chihozhwagroup.ollama import OllamaClient
 from chihozhwagroup.questions import Bank, Question, family, small
@@ -430,6 +432,21 @@ def write(args: argparse.Namespace) -> None:
         "writer_digest": digest_of(args.writer, args.base_url),
         "prompt": prompt_hash(),
     }
+    provenance.record(
+        args.out,
+        models={args.writer: stamp["writer_digest"]},
+        inputs={"questions": args.questions / args.set},
+        settings={
+            "subset": args.subset,
+            "sample": args.sample,
+            "seed": args.seed,
+            "prompt": stamp["prompt"],
+            "num_ctx": NUM_CTX,
+            "temperature": TEMPERATURE,
+        },
+        rows_already=len(done),
+        name="write.json",
+    )
     client = OllamaClient(
         args.writer, num_ctx=NUM_CTX, temperature=TEMPERATURE, base_url=args.base_url
     )
@@ -450,6 +467,14 @@ def check(args: argparse.Namespace) -> None:
     out = args.out / "checks.jsonl"
     done = {r["id"] for r in read_rows(out)}
     stamp = {"checker": args.checker, "checker_digest": digest_of(args.checker, args.base_url)}
+    provenance.record(
+        args.out,
+        models={args.checker: stamp["checker_digest"]},
+        inputs={"questions": args.questions / args.set},
+        settings={"num_ctx": NUM_CTX},
+        rows_already=len(done),
+        name="check.json",
+    )
     client = OllamaClient(args.checker, num_ctx=NUM_CTX, base_url=args.base_url)
     with out.open("a", encoding="utf-8") as handle:
         for record in read_rows(args.out / "rewordings.jsonl"):
@@ -531,10 +556,10 @@ def apply(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("step", choices=("write", "check", "apply"))
-    parser.add_argument("--facts", type=Path, default=Path("facts"))
-    parser.add_argument("--questions", type=Path, default=Path("data/questions"))
+    parser.add_argument("--facts", type=data_path, default="facts")
+    parser.add_argument("--questions", type=data_path, default="data/questions")
     parser.add_argument("--set", default="retrieval.jsonl")
-    parser.add_argument("--out", type=Path, default=Path("data/rewording"))
+    parser.add_argument("--out", type=data_path, default="data/rewording")
     parser.add_argument("--sample", type=int, default=0, help="reword only a pilot sample")
     parser.add_argument("--subset", help="reword only this subset of the generation set")
     parser.add_argument("--seed", type=int, default=1)

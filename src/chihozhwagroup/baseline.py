@@ -19,9 +19,11 @@ import statistics
 from pathlib import Path
 from typing import Any
 
+from chihozhwagroup import provenance
+from chihozhwagroup.config import data_path
 from chihozhwagroup.ollama import ContextOverflowError, OllamaClient
 from chihozhwagroup.questions import DocumentIndex
-from chihozhwagroup.retrieval import RETRIEVERS, Hit, Retriever, make_retriever
+from chihozhwagroup.retrieval import EMBEDDING_MODEL, RETRIEVERS, Hit, Retriever, make_retriever
 from chihozhwagroup.scoring import ACTIONS, score
 
 MODEL = "qwen3:8b"
@@ -233,6 +235,16 @@ def run(args: argparse.Namespace) -> dict:
         if results.exists()
         else set()
     )
+    models = [args.model] + ([EMBEDDING_MODEL] if args.retriever != "keyword" else [])
+    made = provenance.record(
+        args.out,
+        models=provenance.model_digests(models, args.base_url),
+        inputs={"questions": args.questions}
+        | provenance.kb_inputs(args.kb)
+        | ({"wording": args.wording} if args.wording else {}),
+        rows_already=len(done),
+        settings=settings(args) | {"subset": args.subset, "limit": args.limit, "seed": 0},
+    )
     index = make_retriever(args.retriever, args.kb, args.base_url)
     # The answer key is opened only here, after retrieval, to score what was retrieved.
     manifest = [
@@ -240,7 +252,7 @@ def run(args: argparse.Namespace) -> dict:
         for line in (args.kb / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     relevance = DocumentIndex([record | {"doc_id": record["path"]} for record in manifest])
-    client = OllamaClient(args.model, num_ctx=NUM_CTX, base_url=args.base_url)
+    client = OllamaClient(args.model, num_ctx=NUM_CTX, base_url=args.base_url, seed=0)
     with results.open("a", encoding="utf-8") as handle:
         for position, question in enumerate(questions, 1):
             if question["id"] in done:
@@ -252,18 +264,20 @@ def run(args: argparse.Namespace) -> dict:
             print(f"{position}/{len(questions)} {row['correct']!s:5} [{row['type']}]", flush=True)
     client.close()
     rows = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
-    summary = settings(args) | summarise(rows)
+    summary = settings(args) | {"produced_by": made} | summarise(rows)
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("--kb", type=Path, default=Path("data/kb"))
-    parser.add_argument("--questions", type=Path, default=Path("data/questions/generation.jsonl"))
+    parser.add_argument("--kb", type=data_path, default="data/kb")
+    parser.add_argument("--questions", type=data_path, default="data/questions/generation.jsonl")
     parser.add_argument("--subset", help="smoke, nightly, gold or gold_blind")
-    parser.add_argument("--wording", type=Path, help="reworded.jsonl from chihozhwagroup.rewording")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--wording", type=data_path, help="reworded.jsonl from chihozhwagroup.rewording"
+    )
+    parser.add_argument("--out", type=data_path, required=True)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--prompt", choices=sorted(PROMPTS), default="baseline")
     parser.add_argument("--retriever", choices=RETRIEVERS, default="keyword")

@@ -25,6 +25,8 @@ from typing import Any
 
 import httpx
 
+from chihozhwagroup import provenance
+from chihozhwagroup.config import data_path
 from chihozhwagroup.ollama import ContextOverflowError, OllamaClient
 from chihozhwagroup.retrieval import read_document
 
@@ -186,6 +188,15 @@ def run(args: argparse.Namespace) -> dict:
         "judge": args.judge,
         "judge_digest": next(m["digest"] for m in tags if m["name"] == args.judge),
     }
+    provenance.record(
+        args.run,
+        models={args.judge: stamp["judge_digest"]},
+        inputs={"results": args.run / "results.jsonl", "questions": args.questions}
+        | provenance.kb_inputs(args.kb),
+        settings={"num_ctx": NUM_CTX},
+        rows_already=len(done),
+        name="judge.json",
+    )
     client = OllamaClient(args.judge, num_ctx=NUM_CTX, base_url=args.base_url)
     texts: dict[str, str] = {}
     with out.open("a", encoding="utf-8") as handle:
@@ -210,10 +221,10 @@ def run(args: argparse.Namespace) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("--run", type=Path, required=True, help="a folder with results.jsonl")
-    parser.add_argument("--kb", type=Path, default=Path("data/kb"))
-    parser.add_argument("--questions", type=Path, default=Path("data/questions/generation.jsonl"))
-    parser.add_argument("--labels", type=Path, help="human labels: id, correct, grounded")
+    parser.add_argument("--run", type=data_path, required=True, help="a folder with results.jsonl")
+    parser.add_argument("--kb", type=data_path, default="data/kb")
+    parser.add_argument("--questions", type=data_path, default="data/questions/generation.jsonl")
+    parser.add_argument("--labels", type=data_path, help="human labels: id, correct, grounded")
     parser.add_argument("--judge", default=JUDGE)
     parser.add_argument("--base-url", default="http://localhost:11434")
     print(json.dumps(run(parser.parse_args()), indent=2))

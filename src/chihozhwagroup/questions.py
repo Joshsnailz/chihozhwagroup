@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from chihozhwagroup.config import data_path
 from chihozhwagroup.facts import Entity, Facts, load_all
 from chihozhwagroup.kb import Site, label, long_date, money
 from chihozhwagroup.mockdata import facts_hash
@@ -1397,8 +1398,8 @@ def build(facts_dir: Path, out_dir: Path, seed: int = DEFAULT_SEED) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--facts", type=Path, default=Path("facts"))
-    parser.add_argument("--out", type=Path, default=Path("data/questions"))
+    parser.add_argument("--facts", type=data_path, default="facts")
+    parser.add_argument("--out", type=data_path, default="data/questions")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     args = parser.parse_args()
     print(json.dumps(build(args.facts, args.out, args.seed), indent=2))

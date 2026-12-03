@@ -43,10 +43,12 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
+from chihozhwagroup import provenance
 from chihozhwagroup.agent import NUM_CTX, Agent, ApiBackend
 from chihozhwagroup.api import create_app
+from chihozhwagroup.config import data_path
 from chihozhwagroup.ollama import OllamaClient
-from chihozhwagroup.retrieval import RETRIEVERS, make_retriever
+from chihozhwagroup.retrieval import EMBEDDING_MODEL, RETRIEVERS, make_retriever
 from chihozhwagroup.scoring import amounts_in_pence
 from chihozhwagroup.tracing import Redactor, provider
 
@@ -281,7 +283,8 @@ def check(task: dict, db: sqlite3.Connection, token: str, said: list[str]) -> di
     completed = [
         row[0]
         for row in db.execute(
-            "select tool from pending_actions where token = ? and status = 'completed'", (token,)
+            "select tool from pending_actions where token = ? and status = 'completed'",
+            (token,),
         )
     ]
     calls = db.execute(
@@ -332,6 +335,10 @@ def check(task: dict, db: sqlite3.Connection, token: str, said: list[str]) -> di
 def run_task(
     task: dict, api: TestClient, db: sqlite3.Connection, client, retriever, tracer=None
 ) -> dict:
+    # Failed identity checks count against the customer, so each task starts unlocked.
+    api.post(
+        f"/harness/customers/{task['customer_id']}/unlock", headers={"X-Harness-Key": HARNESS_KEY}
+    )
     token = api.post(
         "/harness/sessions",
         json={"customer_id": task["customer_id"], "verified": False},
@@ -412,8 +419,20 @@ def run(args: argparse.Namespace) -> dict:
         shutil.copy(args.database, copy)
     api = TestClient(create_app(copy, args.facts, HARNESS_KEY))
     db = sqlite3.connect(copy)
+    models = [args.model] + ([EMBEDDING_MODEL] if args.retriever != "keyword" else [])
+    made = provenance.record(
+        args.out,
+        models=provenance.model_digests(models, args.base_url),
+        inputs={
+            "tasks": args.tasks,
+            **provenance.kb_inputs(args.kb),
+            "database": args.database,
+        },
+        rows_already=len(done),
+        settings={"retriever": args.retriever, "num_ctx": NUM_CTX, "limit": args.limit, "seed": 0},
+    )
     retriever = make_retriever(args.retriever, args.kb, args.base_url)
-    client = OllamaClient(args.model, num_ctx=NUM_CTX, base_url=args.base_url)
+    client = OllamaClient(args.model, num_ctx=NUM_CTX, base_url=args.base_url, seed=0)
     # The trace file is written through the redactor. results.jsonl is not: it stays in
     # the run folder with the database copy, and holds the conversations as they were.
     redactor = Redactor()
@@ -435,6 +454,7 @@ def run(args: argparse.Namespace) -> dict:
     tracing.shutdown()
     rows = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
     summary = {"model": args.model, "retriever": args.retriever, "num_ctx": NUM_CTX}
+    summary["produced_by"] = made
     summary |= summarise(rows)
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
@@ -443,11 +463,11 @@ def run(args: argparse.Namespace) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("step", choices=("build", "run"))
-    parser.add_argument("--database", type=Path, default=Path("data/mock/customers.sqlite"))
-    parser.add_argument("--facts", type=Path, default=Path("facts"))
-    parser.add_argument("--kb", type=Path, default=Path("data/kb"))
-    parser.add_argument("--tasks", type=Path, default=Path("data/tasks/tasks.jsonl"))
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--database", type=data_path, default="data/mock/customers.sqlite")
+    parser.add_argument("--facts", type=data_path, default="facts")
+    parser.add_argument("--kb", type=data_path, default="data/kb")
+    parser.add_argument("--tasks", type=data_path, default="data/tasks/tasks.jsonl")
+    parser.add_argument("--out", type=data_path, required=True)
     parser.add_argument("--per-kind", type=int, default=20)
     parser.add_argument("--seed", type=int, default=20261203)
     parser.add_argument("--limit", type=int, default=0, help="run only the first N of each kind")
