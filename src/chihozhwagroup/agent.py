@@ -216,6 +216,11 @@ class Agent:
                         "outcome": body.get("error") or body.get("status") or "ok",
                     }
                 )
+                if body.get("status") == "confirmation_required":
+                    step.calls[-1]["confirmation"] = {
+                        "confirmation_id": body["confirmation_id"],
+                        "summary": body["summary"],
+                    }
                 self.messages.append(
                     {"role": "tool", "content": json.dumps(body, ensure_ascii=False)}
                 )
