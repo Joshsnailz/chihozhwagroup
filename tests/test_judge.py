@@ -48,9 +48,11 @@ def test_an_answer_gets_two_separate_judgements():
     judged = judge.judge_row(client, ROW, QUESTION, ["Mobile Core costs £16 a month."])
     assert judged["correct"] is True
     assert judged["grounded"] is False
+    assert judged["correct_seconds"] >= 0 and judged["grounded_seconds"] >= 0
     assert "Answer in the key: £16" in seen[0]["messages"][1]["content"]
-    # The groundedness judge sees the documents and the reply, and never the key.
+    # The groundedness judge sees the documents, the question and the reply, never the key.
     assert "Mobile Core costs £16 a month." in seen[1]["messages"][1]["content"]
+    assert f"Customer's message: {ROW['text']}" in seen[1]["messages"][1]["content"]
     assert "key" not in seen[1]["messages"][1]["content"].lower()
     assert list(seen[0]["format"]["properties"]) == ["reasoning", "verdict"]
 
@@ -102,3 +104,14 @@ def test_the_summary_compares_the_judge_with_the_rule_and_with_people():
     assert result["judge_against_human_on_correct"]["items"] == 2
     assert result["judge_against_human_on_correct"]["agreement"] == 0.5
     assert result["judge_against_human_on_grounded"]["items"] == 1
+    assert result["hand_labelled_items"] == {"correct": 2, "grounded": 1}
+    assert judge.summarise(rows, judged, [])["hand_labelled_items"] == {
+        "correct": 0,
+        "grounded": 0,
+    }
+
+
+def test_the_prompts_hash_changes_with_any_prompt(monkeypatch):
+    before = judge.prompts_hash()
+    monkeypatch.setattr(judge, "GROUNDED_USER", judge.GROUNDED_USER + " ")
+    assert judge.prompts_hash() != before
