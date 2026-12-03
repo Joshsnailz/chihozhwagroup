@@ -12,9 +12,15 @@ those files, or a folder of them, and applies the rule:
 - The change must be an improvement.
 
 It stops if a comparison is not on the whole development set and nothing else, if the
-comparisons do not share one baseline, or if a change appears twice.
+comparisons do not share one baseline (the same folder name and the same run record), if
+a run has no record of what produced it, or if a change appears twice.
 
-    uv run python scripts/decide_changes.py data/runs --planned 8
+The planned changes are the six that can raise the score on the generation questions:
+dense retrieval, hybrid retrieval, reranking, chunking, thinking on, and the strict
+hand-off prompt. Each is compared with the first baseline (keyword search, the baseline
+prompt) on the share of answers correct by rule.
+
+    uv run python scripts/decide_changes.py data/runs
 """
 
 import argparse
@@ -26,9 +32,20 @@ from statsmodels.stats.multitest import multipletests
 from chihozhwagroup.config import data_path
 
 ALPHA = 0.05
+PLANNED = 6
+NEEDED = ("runs", "run_records", "covers", "questions", "grouped_sign_flip_p")
 
 
 def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
+    if not comparisons:
+        raise SystemExit("No comparison was given, so there is nothing to decide.")
+    for comparison in comparisons:
+        missing = [key for key in NEEDED if key not in comparison]
+        if missing:
+            raise SystemExit(
+                f"A comparison lacks {', '.join(missing)}. Write it again with the current "
+                "compare_runs.py --out."
+            )
     names = [comparison["runs"]["b"] for comparison in comparisons]
     if len(set(names)) != len(names):
         raise SystemExit("A change appears in more than one comparison. Each is tested once.")
@@ -37,6 +54,11 @@ def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
     baselines = {comparison["runs"]["a"] for comparison in comparisons}
     if len(baselines) > 1:
         raise SystemExit(f"The comparisons use different baselines: {sorted(baselines)}.")
+    records = [comparison["run_records"] for comparison in comparisons]
+    if any(record["a"] is None or record["b"] is None for record in records):
+        raise SystemExit("A run has no run.json, so what produced it is not known. Run it again.")
+    if any(record["a"] != records[0]["a"] for record in records):
+        raise SystemExit("The baseline's run record differs between comparisons.")
     for name, comparison in zip(names, comparisons, strict=True):
         covers = comparison["covers"]
         if covers["development_questions"] != covers["of"] or covers["other_questions"]:
@@ -52,6 +74,7 @@ def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
     for name, comparison, p_adjusted in zip(names, comparisons, adjusted, strict=False):
         decided[name] = {
             "baseline": comparison["runs"]["a"],
+            "questions_scored_in_both": comparison["questions"],
             "difference_b_minus_a": comparison["difference_b_minus_a"],
             "difference_95_interval": comparison["difference_95_interval"],
             "grouped_sign_flip_p": comparison["grouped_sign_flip_p"],
@@ -65,13 +88,15 @@ def files(given: list[Path]) -> list[Path]:
     found: list[Path] = []
     for path in given:
         found += sorted(path.glob("compare-*.json")) if path.is_dir() else [path]
+    if not found:
+        raise SystemExit("No compare-*.json file was found there.")
     return found
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("comparisons", type=data_path, nargs="+", help="files, or a folder")
-    parser.add_argument("--planned", type=int, default=8)
+    parser.add_argument("--planned", type=int, default=PLANNED)
     args = parser.parse_args()
     loaded = [json.loads(file.read_text(encoding="utf-8")) for file in files(args.comparisons)]
     print(json.dumps(decide(loaded, args.planned), indent=2))

@@ -23,7 +23,7 @@ from statsmodels.stats.contingency_tables import mcnemar
 
 from chihozhwagroup.config import data_path
 
-# Random sign flips for the grouped test. The smallest p-value it can give is 1 in this.
+# Random sign flips for the grouped test. The smallest p-value it can give is 2 in this.
 FLIPS = 100_000
 
 

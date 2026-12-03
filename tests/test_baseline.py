@@ -312,6 +312,8 @@ def comparison(change: str, p: float, difference: float, **other) -> dict:
     return {
         "runs": {"a": "baseline", "b": change},
         "covers": {"development_questions": 3500, "of": 3500, "other_questions": 0},
+        "run_records": {"a": {"commits": ["aaa"]}, "b": {"commits": ["bbb"]}},
+        "questions": 3400,
         "grouped_sign_flip_p": p,
         "difference_b_minus_a": difference,
         "difference_95_interval": [difference - 0.02, difference + 0.02],
@@ -350,6 +352,15 @@ def test_a_decision_stops_on_comparisons_the_rule_does_not_cover():
         decide([comparison("a", 0.5, 0.0), other], planned=8)
     with pytest.raises(SystemExit, match="more than one comparison"):
         decide([comparison("a", 0.5, 0.0), comparison("a", 0.4, 0.0)], planned=8)
+    with pytest.raises(SystemExit, match="record differs"):
+        other = comparison("b", 0.5, 0.0, run_records={"a": {"commits": ["zzz"]}, "b": {}})
+        decide([comparison("a", 0.5, 0.0), other], planned=8)
+    with pytest.raises(SystemExit, match="no run.json"):
+        decide([comparison("a", 0.5, 0.0, run_records={"a": None, "b": None})], planned=8)
+    with pytest.raises(SystemExit, match="Write it again"):
+        decide([{"questions": 1}], planned=8)
+    with pytest.raises(SystemExit, match="nothing to decide"):
+        decide([], planned=8)
     with pytest.raises(SystemExit, match="only 8 were planned"):
         decide([comparison(str(n), 0.5, 0.0) for n in range(9)], planned=8)
 
@@ -384,4 +395,22 @@ def test_the_grouped_test_is_weaker_than_mcnemar_when_repeats_move_together(tmp_
         "development_questions": 30,
         "of": 30,
         "other_questions": 10,
+    }
+
+
+def test_a_folder_of_comparisons_is_read_and_an_empty_one_stops(tmp_path):
+    module = script("decide_changes")
+    with pytest.raises(SystemExit, match="No compare"):
+        module.files([tmp_path])
+    for name in ("compare-b.json", "compare-a.json", "other.json"):
+        (tmp_path / name).write_text("{}")
+    assert [file.name for file in module.files([tmp_path])] == ["compare-a.json", "compare-b.json"]
+    assert module.decide([comparison("x", 0.0001, 0.03)], module.PLANNED)["x"] == {
+        "baseline": "baseline",
+        "questions_scored_in_both": 3400,
+        "difference_b_minus_a": 0.03,
+        "difference_95_interval": [pytest.approx(0.01), 0.05],
+        "grouped_sign_flip_p": 0.0001,
+        "holm_adjusted_p": pytest.approx(0.0006),
+        "accepted": True,
     }

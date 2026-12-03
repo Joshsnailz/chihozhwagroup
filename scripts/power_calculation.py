@@ -144,7 +144,7 @@ def main() -> None:
     parser.add_argument("--run", type=data_path, action="append", default=[])
     parser.add_argument("--questions", type=data_path, default="data/questions/generation.jsonl")
     parser.add_argument("--scores", type=float, nargs="+", default=[0.8, 0.68, 0.5])
-    parser.add_argument("--changes", type=int, default=8, help="planned changes to test")
+    parser.add_argument("--changes", type=int, default=6, help="planned changes to test")
     parser.add_argument("--out", type=data_path)
     args = parser.parse_args()
     pairs = [measured_discordance(a, b) for a, b in args.pair]
