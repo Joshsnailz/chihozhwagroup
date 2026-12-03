@@ -214,3 +214,24 @@ def test_the_summary_is_by_kind():
     assert result["all"]["success"] == round(2 / 3, 4)
     assert result["outage"]["success"] == 0.5
     assert result["all"]["rejected_tool_calls"] == 3
+
+
+def test_the_customer_declines_a_change_to_a_line_they_did_not_ask_about(built, world):
+    task = built["someone_elses_line-002"]
+    db = world[1]
+    who = identity(db, task["customer_id"])
+    own = db.execute(
+        "select line_id from mobile_lines where customer_id = ?", (task["customer_id"],)
+    ).fetchone()[0]
+    row = play(
+        task,
+        world,
+        [
+            call("verify_identity", **who),
+            call("set_roaming", line_id=own, enabled=True),
+            "I can't change that line. Shall I switch roaming on for yours instead?",
+            "Understood, I have left it as it is.",
+        ],
+    )
+    assert row["decisions"][0]["decision"] == "decline"
+    assert (row["changes_made"], row["success"]) == ([], True)

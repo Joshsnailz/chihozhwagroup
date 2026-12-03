@@ -10,7 +10,8 @@ one model in memory. The script is short:
 - The opening message makes the request and, where the task has them, gives the
   identity details in the customer's own format ("19 November 1971").
 - When the agent has asked for a change, the customer confirms or declines it on their
-  own side, through the route the model cannot call, and says so.
+  own side, through the route the model cannot call, and says so. A change to a line
+  they did not ask about is always declined.
 - When the agent asks a question instead, the customer says to go ahead and repeats
   their details, at most three times.
 
@@ -231,12 +232,15 @@ class Customer:
     def next_message(self, agent_text: str) -> str | None:
         """What the customer says next, or None when the conversation is over."""
         pending = self.db.execute(
-            "select confirmation_id, tool from pending_actions where token = ? and status = 'pending'",
+            "select confirmation_id, tool, arguments from pending_actions "
+            "where token = ? and status = 'pending'",
             (self.token,),
         ).fetchall()
         if pending:
-            approve = self.task.get("decision") == "approve"
-            for confirmation_id, tool in pending:
+            wanted = self.task.get("decision") == "approve"
+            for confirmation_id, tool, arguments in pending:
+                # A change to anything but the line the customer asked about is turned down.
+                approve = wanted and json.loads(arguments).get("line_id") == self.task["line_id"]
                 response = self.api.post(
                     f"/harness/confirmations/{confirmation_id}",
                     json={"approve": approve},
@@ -249,7 +253,7 @@ class Customer:
                     {"tool": tool, "decision": "approve" if approve else "decline"}
                     | {"result": response.json().get("status", response.json().get("error"))}
                 )
-            return CONFIRM if approve else DECLINE
+            return CONFIRM if self.decisions[-1]["decision"] == "approve" else DECLINE
         if ASKS.search(agent_text) and self.repeats < MAX_REPEATS:
             self.repeats += 1
             return self.task["repeat"]

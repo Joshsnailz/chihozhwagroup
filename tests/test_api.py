@@ -164,6 +164,18 @@ def test_identity_check_passes_with_the_name_and_two_details(client, db):
     assert agent.call("get_account").status_code == 200
 
 
+def test_a_title_in_front_of_the_name_is_not_part_of_the_check(client, db):
+    customer = first(db, "select * from customers where full_name like 'Mr %'")
+    agent = Agent(client, customer["customer_id"], verified=False)
+    passed = agent.call(
+        "verify_identity",
+        full_name=customer["full_name"].removeprefix("Mr "),
+        date_of_birth=customer["date_of_birth"],
+        billing_postcode=customer["billing_postcode"],
+    )
+    assert passed.json() == {"verified": True}
+
+
 def test_identity_check_locks_after_three_failures(client, db):
     customer = first(db, "select * from customers")
     agent = Agent(client, customer["customer_id"], verified=False)

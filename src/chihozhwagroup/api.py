@@ -269,6 +269,17 @@ class Service:
 # Tools that read
 
 
+TITLES = {"mr", "mrs", "ms", "miss", "mx", "dr"}
+
+
+def untitled(name: str) -> str:
+    """A name for comparing: lower case, without a title in front. "Mr" is not a detail."""
+    parts = name.casefold().split()
+    if parts and parts[0].strip(".") in TITLES:
+        parts = parts[1:]
+    return " ".join(parts)
+
+
 def verify_identity(ctx: Context, args: VerifyIdentity) -> dict:
     session = ctx.one("select * from sessions where token = ?", ctx.token)
     assert session is not None
@@ -298,7 +309,7 @@ def verify_identity(ctx: Context, args: VerifyIdentity) -> dict:
         ),
     }
     correct = sum(1 for answer, truth in given.values() if answer is not None and answer == truth)
-    name_matches = args.full_name.strip().casefold() == customer["full_name"].casefold()
+    name_matches = untitled(args.full_name) == untitled(customer["full_name"])
     needed = ctx.service.number("identity-check", "details_needed")
     if name_matches and correct >= needed:
         ctx.db.execute("update sessions set verified = 1 where token = ?", (ctx.token,))
