@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from chihozhwagroup import mockdata
-from chihozhwagroup.agent import SEARCH, Agent, ApiBackend
+from chihozhwagroup.agent import GAVE_UP, SEARCH, Agent, ApiBackend
 from chihozhwagroup.api import create_app
 from chihozhwagroup.ollama import OllamaClient
 from chihozhwagroup.retrieval import Hit
@@ -126,7 +126,7 @@ def test_a_call_to_a_tool_that_does_not_exist_is_answered_with_an_error_and_coun
 def test_a_model_that_never_stops_calling_tools_is_stopped_at_the_step_limit(api):
     replies = [call("search_knowledge_base", query="x")] * 3
     turn = agent(api, replies, max_steps=3).reply("loop")
-    assert (turn.ended, turn.text, len(turn.steps)) == ("step_limit", "", 3)
+    assert (turn.ended, turn.text, len(turn.steps)) == ("step_limit", GAVE_UP, 3)
 
 
 def test_an_empty_reply_and_a_full_context_each_end_the_turn_with_their_own_reason(api):

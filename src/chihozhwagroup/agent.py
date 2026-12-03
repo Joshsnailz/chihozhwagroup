@@ -67,6 +67,7 @@ information. Never guess.
 - Give money as pounds and pence. Keep replies to one to three sentences.
 """
 
+GAVE_UP = "I'm sorry, I couldn't work that out. Would you like me to pass you to the support team?"
 OUT_OF_ROOM = (
     "I'm sorry, this conversation has become too long for me to continue. "
     "Please start a new chat or ask to speak to the support team."
@@ -201,6 +202,7 @@ class Agent:
             if not result.tool_calls:
                 turn.text = result.text.strip()
                 turn.ended = "replied" if turn.text else "empty_reply"
+                turn.text = turn.text or GAVE_UP
                 break
             for call in result.tool_calls:
                 if call.status is CallStatus.VALID and call.name is not None:
@@ -225,5 +227,6 @@ class Agent:
                     {"role": "tool", "content": json.dumps(body, ensure_ascii=False)}
                 )
         if turn.ended == "step_limit":
-            turn.text = ""
+            # Never an empty reply: the customer is told, and the reason is in `ended`.
+            turn.text = GAVE_UP
         return turn

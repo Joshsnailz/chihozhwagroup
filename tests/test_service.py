@@ -10,10 +10,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from chihozhwagroup import mockdata
+from chihozhwagroup import service as service_module
 from chihozhwagroup.api import create_app
 from chihozhwagroup.ollama import OllamaClient
 from chihozhwagroup.retrieval import Hit
-from chihozhwagroup.service import create_service
+from chihozhwagroup.service import UNAVAILABLE, create_service
 
 FACTS = Path(__file__).parent.parent / "facts"
 KEY = "test-harness-key-0123456789"
@@ -125,3 +126,87 @@ def test_unknown_customers_and_conversations_are_refused(world):
     assert app.post("/conversations", json={"customer_id": "C999999"}).status_code == 404
     assert app.post("/conversations/nope/messages", json={"text": "hi"}).status_code == 404
     assert app.post("/conversations/nope/messages", json={"text": ""}).status_code == 422
+
+
+def test_a_model_failure_is_a_503_and_leaves_the_history_as_it_was(world):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="the runner crashed")
+
+    broken = OllamaClient("subject", num_ctx=12288, transport=httpx.MockTransport(handler))
+    made = create_service(broken, NoDocuments(), world[0], KEY)
+    app = TestClient(made)
+    conversation = app.post("/conversations", json={"customer_id": world[2]}).json()[
+        "conversation_id"
+    ]
+    response = app.post(f"/conversations/{conversation}/messages", json={"text": "hi"})
+    assert response.status_code == 503
+    assert response.json() == {"error": "model_unavailable", "reply": UNAVAILABLE}
+    again = app.post(f"/conversations/{conversation}/messages", json={"text": "hi"})
+    assert again.status_code == 503
+
+
+def test_the_oldest_conversation_is_dropped_when_too_many_are_open(world, monkeypatch):
+    monkeypatch.setattr(service_module, "MAX_CONVERSATIONS", 2)
+    app = service(world, [])
+    ids = [
+        app.post("/conversations", json={"customer_id": world[2]}).json()["conversation_id"]
+        for _ in range(3)
+    ]
+    assert app.get("/health").json()["conversations"] == 2
+    assert app.post(f"/conversations/{ids[0]}/messages", json={"text": "hi"}).status_code == 404
+
+
+def test_a_conversation_in_use_outlives_an_idle_one(world, monkeypatch):
+    monkeypatch.setattr(service_module, "MAX_CONVERSATIONS", 2)
+    app = service(world, ["Hello."])
+
+    def open_one() -> str:
+        return app.post("/conversations", json={"customer_id": world[2]}).json()["conversation_id"]
+
+    older, idle = open_one(), open_one()
+    assert app.post(f"/conversations/{older}/messages", json={"text": "hi"}).status_code == 200
+    open_one()
+    assert app.post(f"/conversations/{idle}/messages", json={"text": "hi"}).status_code == 404
+    assert (
+        app.post(f"/conversations/{older}/confirmations/none", json={"approve": True}).json()[
+            "error"
+        ]
+        == "confirmation_not_found"
+    )
+
+
+def test_a_customer_api_that_cannot_be_reached_is_a_503_too(world):
+    class Unreachable:
+        def __init__(self, inner):
+            self.inner, self.down = inner, False
+
+        def get(self, url):
+            return self.inner.get(url)
+
+        def post(self, url, *, json, headers):
+            if self.down:
+                raise httpx.ConnectError("refused")
+            return self.inner.post(url, json=json, headers=headers)
+
+    api = Unreachable(world[0])
+    app = TestClient(create_service(model([call("get_account"), "x"]), NoDocuments(), api, KEY))
+    conversation = app.post("/conversations", json={"customer_id": world[2]}).json()[
+        "conversation_id"
+    ]
+    api.down = True
+    response = app.post(f"/conversations/{conversation}/messages", json={"text": "my account"})
+    assert response.status_code == 503
+
+
+def test_a_customer_api_that_is_down_when_a_conversation_opens_is_a_503(world):
+    class Down:
+        def get(self, url):
+            raise httpx.ConnectError("refused")
+
+        def post(self, url, *, json, headers):
+            raise httpx.ConnectError("refused")
+
+    app = TestClient(create_service(model(["x"]), NoDocuments(), Down(), KEY))
+    response = app.post("/conversations", json={"customer_id": world[2]})
+    assert response.status_code == 503
+    assert response.json()["error"] == "service_unavailable"
