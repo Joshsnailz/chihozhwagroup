@@ -18,10 +18,13 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
-from scipy.stats import bootstrap
+from scipy.stats import bootstrap, permutation_test
 from statsmodels.stats.contingency_tables import mcnemar
 
 from chihozhwagroup.config import data_path
+
+# Random sign flips for the grouped test. The smallest p-value it can give is 1 in this.
+FLIPS = 100_000
 
 
 def load(run: Path) -> dict[str, dict]:
@@ -73,8 +76,24 @@ def compare(
             rng=np.random.default_rng(seed),
         ).confidence_interval
         low, high = float(interval.low), float(interval.high)
+        # McNemar's test treats every question as independent. This one does not: under
+        # no real difference, each group of questions with one key is as likely to have
+        # gained as lost, so the sign of each group's sum is flipped at random.
+        grouped_p = float(
+            permutation_test(
+                (gained,),
+                lambda x, axis: x.sum(axis=axis),
+                permutation_type="samples",
+                vectorized=True,
+                n_resamples=FLIPS,
+                batch=2000,
+                alternative="two-sided",
+                rng=np.random.default_rng(seed),
+            ).pvalue
+        )
     else:
         low = high = 0.0
+        grouped_p = 1.0
     return {
         "questions": len(pairs),
         "groups_resampled": len(groups),
@@ -85,10 +104,32 @@ def compare(
         "discordant_share": round((only_a + only_b) / len(pairs), 4),
         "difference_b_minus_a": round((only_b - only_a) / len(pairs), 4),
         "difference_95_interval": [round(low, 4), round(high, 4)],
-        "mcnemar_exact_p": round(mcnemar_exact(only_a, only_b), 4),
+        # Not rounded: a correction for several tests multiplies these.
+        "mcnemar_exact_p": mcnemar_exact(only_a, only_b),
+        "grouped_sign_flip_p": grouped_p,
         "actions_a": dict(Counter(f"{a[i]['expected']}>{a[i]['action']}" for i in shared)),
         "actions_b": dict(Counter(f"{b[i]['expected']}>{b[i]['action']}" for i in shared)),
     }
+
+
+def coverage(a: dict[str, dict], b: dict[str, dict], questions: Path) -> dict[str, int]:
+    """How much of the development set both runs hold, and how much else."""
+    development = {
+        q["id"]
+        for q in map(json.loads, questions.read_text(encoding="utf-8").splitlines())
+        if q["split"] == "development"
+    }
+    both = set(a) & set(b)
+    return {
+        "development_questions": len(both & development),
+        "of": len(development),
+        "other_questions": len(both - development),
+    }
+
+
+def produced_by(run: Path) -> dict | None:
+    record = run / "run.json"
+    return json.loads(record.read_text(encoding="utf-8")) if record.exists() else None
 
 
 def main() -> None:
@@ -98,7 +139,12 @@ def main() -> None:
     parser.add_argument("--questions", type=data_path, default="data/questions/generation.jsonl")
     parser.add_argument("--out", type=data_path)
     args = parser.parse_args()
-    result = compare(load(args.a), load(args.b), question_keys(args.questions))
+    a, b = load(args.a), load(args.b)
+    result = {
+        "runs": {"a": args.a.name, "b": args.b.name},
+        "run_records": {"a": produced_by(args.a), "b": produced_by(args.b)},
+        "covers": coverage(a, b, args.questions),
+    } | compare(a, b, question_keys(args.questions))
     text = json.dumps(result, indent=2) + "\n"
     if args.out:
         args.out.write_text(text, encoding="utf-8")

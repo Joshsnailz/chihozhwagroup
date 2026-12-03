@@ -283,3 +283,105 @@ def test_fusion_ranks_a_document_found_by_both_above_one_found_by_either(index, 
     assert in_both
     assert fused[0].path in in_both
     assert fused[0].score <= 2 / 61
+
+
+def script(name: str):
+    import importlib.util
+
+    path = Path(__file__).parent.parent / "scripts" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_power_calculation_reproduces_known_figures():
+    power = script("power_calculation")
+    assert power.needed(0.20, 0.02) == 3923
+    assert power.unpaired(0.80, 0.02) == 6039
+    assert round(100 * power.detectable(0.20, 3500), 1) == 2.1
+    assert 0.75 < power.exact_power(0.20, power.detectable(0.20, 3500), 3500) < 0.80
+    # A stricter level needs a bigger change, and fewer real questions do too.
+    assert power.detectable(0.20, 3500, 0.05 / 8) > power.detectable(0.20, 3500)
+    assert power.detectable(0.20, 3500 / 2.5) > power.detectable(0.20, 3500)
+    assert round(power.goal_met_below(3500, 0.02), 2) == 0.18
+
+
+def comparison(change: str, p: float, difference: float, **other) -> dict:
+    return {
+        "runs": {"a": "baseline", "b": change},
+        "covers": {"development_questions": 3500, "of": 3500, "other_questions": 0},
+        "grouped_sign_flip_p": p,
+        "difference_b_minus_a": difference,
+        "difference_95_interval": [difference - 0.02, difference + 0.02],
+    } | other
+
+
+def test_changes_are_decided_with_holm_on_the_grouped_test():
+    decide = script("decide_changes").decide
+    decided = decide(
+        [
+            comparison("clear", 0.0001, 0.03),
+            comparison("passes_alone_only", 0.02, 0.02),
+            comparison("worse", 0.0001, -0.03),
+        ],
+        planned=8,
+    )
+    assert decided["clear"]["accepted"] is True
+    assert decided["clear"]["holm_adjusted_p"] == pytest.approx(0.0008)
+    assert decided["passes_alone_only"]["accepted"] is False
+    assert decided["worse"]["accepted"] is False
+    # Just over Holm's second level: 0.007145 * 7 is above 5%, and is not rounded under it.
+    close = decide([comparison("x", 0.0001, 0.03), comparison("y", 0.007145, 0.03)], planned=8)
+    assert close["y"]["accepted"] is False
+
+
+def test_a_decision_stops_on_comparisons_the_rule_does_not_cover():
+    decide = script("decide_changes").decide
+    smoke = {"development_questions": 300, "of": 3500, "other_questions": 0}
+    mixed = {"development_questions": 3500, "of": 3500, "other_questions": 12}
+    with pytest.raises(SystemExit, match="whole development set"):
+        decide([comparison("a", 0.5, 0.0, covers=smoke)], planned=8)
+    with pytest.raises(SystemExit, match="whole development set"):
+        decide([comparison("a", 0.5, 0.0, covers=mixed)], planned=8)
+    with pytest.raises(SystemExit, match="different baselines"):
+        other = comparison("b", 0.5, 0.0, runs={"a": "another", "b": "b"})
+        decide([comparison("a", 0.5, 0.0), other], planned=8)
+    with pytest.raises(SystemExit, match="more than one comparison"):
+        decide([comparison("a", 0.5, 0.0), comparison("a", 0.4, 0.0)], planned=8)
+    with pytest.raises(SystemExit, match="only 8 were planned"):
+        decide([comparison(str(n), 0.5, 0.0) for n in range(9)], planned=8)
+
+
+def test_the_grouped_test_is_weaker_than_mcnemar_when_repeats_move_together(tmp_path):
+    module = script("compare_runs")
+    module.FLIPS = 5000
+
+    def run(correct: list) -> dict:
+        return {
+            str(i): {"correct": c, "expected": "answer", "action": "answer"}
+            for i, c in enumerate(correct)
+        }
+
+    # Forty questions in ten groups of four; three whole groups gain and nothing else moves.
+    a, b = run([False] * 40), run([True] * 12 + [False] * 28)
+    keys = {str(i): f"key-{i // 4}" for i in range(40)}
+    alone, grouped = module.compare(a, b), module.compare(a, b, keys)
+    assert alone["mcnemar_exact_p"] == grouped["mcnemar_exact_p"] < 0.001
+    assert alone["grouped_sign_flip_p"] < 0.01
+    assert grouped["grouped_sign_flip_p"] > 0.2
+    same = module.compare(a, a)
+    assert same["grouped_sign_flip_p"] == 1.0
+    questions = tmp_path / "q.jsonl"
+    questions.write_text(
+        "".join(
+            json.dumps({"id": str(i), "split": "development" if i < 30 else "held_out"}) + "\n"
+            for i in range(50)
+        )
+    )
+    assert module.coverage(a, b, questions) == {
+        "development_questions": 30,
+        "of": 30,
+        "other_questions": 10,
+    }

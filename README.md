@@ -60,13 +60,14 @@ uv run pytest -m "not live"
 | `loadtest/locustfile.py` | Simulated customers asking the service questions, to measure reply time as the queue for the one model grows. |
 | `src/chihozhwagroup/tracing.py` | OpenTelemetry traces of the agent's turns, model calls and tool calls, written to a file or sent to a viewer. Every exporter sits behind a redactor that removes the customer's personal details, and a canary test proves it. |
 | `scripts/build_report.py` | Rebuilds the results tables from the run folders' `summary.json` files, as Markdown. |
-| `scripts/power_calculation.py` | Prints every figure of the power calculation: questions needed, what each tier of the question set can detect, the exact test's power, and the discordance and seconds per question measured from runs. |
+| `scripts/power_calculation.py` | Prints every figure of the power calculation: questions needed, what each tier of the question set can detect, the exact test's power, the discordance and seconds per question measured from runs, what the acceptance rule costs, and the worst case for repeated questions. |
+| `scripts/decide_changes.py` | Applies the acceptance rule to the comparisons of the planned changes: Holm's correction on a test that groups repeated questions, on the whole development set only. |
 | `src/chihozhwagroup/config.py` | Where data lives: one folder set by `CHIHOZHWA_DATA_DIR`, with a check that its drive is mounted. |
 | `src/chihozhwagroup/provenance.py` | Records what produced a run (model digests, input hashes, settings, commit) and stops a resumed run when any of them has changed. |
 | `scripts/check_gate.py` | Fails when a run's summary is worse than a reference run's by more than an allowed margin. The slow tier of the checks. |
 | `.github/workflows/checks.yml` | The fast tier of the checks: lint, types, the tests that need no model, and a rebuild of the data from the facts. |
 | `scripts/compare_retrievers.py` | Compares keyword, dense and fused search on the same questions against the answer key, with no chat model: coverage of the needed facts in the top results, and how often an out-of-date document is ranked. |
-| `scripts/compare_runs.py` | Compares two runs question by question: the questions only one of them got right, an exact McNemar test, and a bootstrap interval on the difference. |
+| `scripts/compare_runs.py` | Compares two runs question by question: the questions only one of them got right, an exact McNemar test, a test and a bootstrap interval that group repeated questions, and which runs and how much of the development set were compared. |
 | `scripts/check_question_sets.py` | Checks the question sets before anything is measured on them: how often keyword search alone finds a relevant document, how often a stale document outranks a current one, whether the two splits are equally hard, and what always giving the same answer would score. `uv run python scripts/check_question_sets.py` |
 | `scripts/run_tau2.py` | Runs τ²-bench with the client as the agent and as the simulated customer. |
 | `scripts/measure_judge_headroom.py` | Memory and speed of candidate judge models on this machine. |

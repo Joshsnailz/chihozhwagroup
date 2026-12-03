@@ -1,0 +1,81 @@
+"""Decide which of the planned changes are accepted, from their comparisons.
+
+Each change is compared with the baseline once, on the full development set, with
+`compare_runs.py BASELINE CHANGE --out data/runs/compare-NAME.json`. This script takes
+those files, or a folder of them, and applies the rule:
+
+- The p-value is the grouped one (`grouped_sign_flip_p`), which resamples questions that
+  share a key together. McNemar's test treats questions as independent, and they are not.
+- Holm's correction across all the planned changes, so the chance of any false win
+  stays at 5%. A planned change with no comparison yet counts as a p-value of 1, which
+  keeps the correction as strict as if all had been run.
+- The change must be an improvement.
+
+It stops if a comparison is not on the whole development set and nothing else, if the
+comparisons do not share one baseline, or if a change appears twice.
+
+    uv run python scripts/decide_changes.py data/runs --planned 8
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+from statsmodels.stats.multitest import multipletests
+
+from chihozhwagroup.config import data_path
+
+ALPHA = 0.05
+
+
+def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
+    names = [comparison["runs"]["b"] for comparison in comparisons]
+    if len(set(names)) != len(names):
+        raise SystemExit("A change appears in more than one comparison. Each is tested once.")
+    if len(comparisons) > planned:
+        raise SystemExit(f"{len(comparisons)} comparisons, but only {planned} were planned.")
+    baselines = {comparison["runs"]["a"] for comparison in comparisons}
+    if len(baselines) > 1:
+        raise SystemExit(f"The comparisons use different baselines: {sorted(baselines)}.")
+    for name, comparison in zip(names, comparisons, strict=True):
+        covers = comparison["covers"]
+        if covers["development_questions"] != covers["of"] or covers["other_questions"]:
+            raise SystemExit(
+                f"{name} covers {covers['development_questions']} of {covers['of']} development "
+                f"questions and {covers['other_questions']} others. The rule is decided on the "
+                "whole development set and nothing else."
+            )
+    p_values = [comparison["grouped_sign_flip_p"] for comparison in comparisons]
+    padded = p_values + [1.0] * (planned - len(names))
+    adjusted = multipletests(padded, alpha=ALPHA, method="holm")[1]
+    decided = {}
+    for name, comparison, p_adjusted in zip(names, comparisons, adjusted, strict=False):
+        decided[name] = {
+            "baseline": comparison["runs"]["a"],
+            "difference_b_minus_a": comparison["difference_b_minus_a"],
+            "difference_95_interval": comparison["difference_95_interval"],
+            "grouped_sign_flip_p": comparison["grouped_sign_flip_p"],
+            "holm_adjusted_p": float(p_adjusted),
+            "accepted": bool(p_adjusted <= ALPHA and comparison["difference_b_minus_a"] > 0),
+        }
+    return decided
+
+
+def files(given: list[Path]) -> list[Path]:
+    found: list[Path] = []
+    for path in given:
+        found += sorted(path.glob("compare-*.json")) if path.is_dir() else [path]
+    return found
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    parser.add_argument("comparisons", type=data_path, nargs="+", help="files, or a folder")
+    parser.add_argument("--planned", type=int, default=8)
+    args = parser.parse_args()
+    loaded = [json.loads(file.read_text(encoding="utf-8")) for file in files(args.comparisons)]
+    print(json.dumps(decide(loaded, args.planned), indent=2))
+
+
+if __name__ == "__main__":
+    main()
