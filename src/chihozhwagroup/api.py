@@ -35,6 +35,7 @@ from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from chihozhwagroup.config import data_path
 from chihozhwagroup.facts import load_all
 from chihozhwagroup.mockdata import NOON, TICKET_CATEGORIES, postcode_districts, value_on
 from chihozhwagroup.tools import ToolSpec
@@ -45,6 +46,10 @@ create table if not exists sessions (
     customer_id text not null,
     verified integer not null,
     failed_attempts integer not null
+);
+-- A completed change whose result the agent has already been told.
+create table if not exists reported_actions (
+    confirmation_id text primary key
 );
 create table if not exists pending_actions (
     confirmation_id text primary key,
@@ -174,6 +179,10 @@ class Tool:
     # A tool with `execute` changes the customer's service. `handler` then only checks
     # the request and describes it, and `execute` runs when the customer confirms.
     execute: Callable[[Context, Any], dict] | None = None
+    # Whether the service is, right now, as this request asks. It is read from the service
+    # and not from the record of earlier requests, because another conversation may have
+    # changed it since. None is for a tool that adds something (an order, a visit).
+    stands: Callable[[Context, Any], bool] | None = None
 
     def spec(self) -> ToolSpec:
         schema = self.arguments.model_json_schema()
@@ -269,6 +278,22 @@ class Service:
 # Tools that read
 
 
+def failed_attempts(db: sqlite3.Connection, customer_id: str) -> int:
+    """Failed identity checks for a customer across all their sessions.
+
+    The count belongs to the customer, not the session, so starting a new conversation
+    does not buy more guesses. A passed check clears it, and so does the unlock route.
+
+    A limit, stated: whoever can open a session for a customer can lock that customer out
+    with three wrong guesses, until the customer passes the check elsewhere or is unlocked.
+    """
+    row = db.execute(
+        "select coalesce(sum(failed_attempts), 0) from sessions where customer_id = ?",
+        (customer_id,),
+    ).fetchone()
+    return int(row[0])
+
+
 TITLES = {"mr", "mrs", "ms", "miss", "mx", "dr"}
 
 
@@ -286,7 +311,7 @@ def verify_identity(ctx: Context, args: VerifyIdentity) -> dict:
     allowed = ctx.service.number("failed-identity-check", "attempts_allowed")
     if session["verified"]:
         return {"verified": True}
-    if session["failed_attempts"] >= allowed:
+    if failed_attempts(ctx.db, ctx.customer_id) >= allowed:
         raise ToolError(
             403,
             "identity_check_locked",
@@ -313,9 +338,15 @@ def verify_identity(ctx: Context, args: VerifyIdentity) -> dict:
     needed = ctx.service.number("identity-check", "details_needed")
     if name_matches and correct >= needed:
         ctx.db.execute("update sessions set verified = 1 where token = ?", (ctx.token,))
+        # A passed check clears the customer's earlier failures.
+        ctx.db.execute(
+            "update sessions set failed_attempts = 0 where customer_id = ?", (ctx.customer_id,)
+        )
         return {"verified": True}
-    failed = session["failed_attempts"] + 1
-    ctx.db.execute("update sessions set failed_attempts = ? where token = ?", (failed, ctx.token))
+    ctx.db.execute(
+        "update sessions set failed_attempts = failed_attempts + 1 where token = ?", (ctx.token,)
+    )
+    failed = failed_attempts(ctx.db, ctx.customer_id)
     # Which detail was wrong is not said, so the check cannot be solved by guessing.
     return {
         "verified": False,
@@ -599,6 +630,10 @@ def check_set_roaming(ctx: Context, args: SetRoaming) -> dict:
     }
 
 
+def roaming_stands(ctx: Context, args: SetRoaming) -> bool:
+    return bool(ctx.line(args.line_id)["roaming_enabled"]) == args.enabled
+
+
 def do_set_roaming(ctx: Context, args: SetRoaming) -> dict:
     ctx.db.execute(
         "update mobile_lines set roaming_enabled = ? where line_id = ?",
@@ -615,6 +650,10 @@ def check_block_sim(ctx: Context, args: LineId) -> dict:
         "summary": f"Block the SIM for {line['phone_number']}. Calls, texts and data stop "
         "working on it straight away."
     }
+
+
+def block_stands(ctx: Context, args: LineId) -> bool:
+    return bool(ctx.line(args.line_id)["status"] == "blocked")
 
 
 def do_block_sim(ctx: Context, args: LineId) -> dict:
@@ -704,6 +743,11 @@ def check_change_plan(ctx: Context, args: ChangePlan) -> dict:
         f"a month to {new.name} at {new.monthly_price_pence} pence a month. "
         "The contract end date does not change."
     }
+
+
+def plan_stands(ctx: Context, args: ChangePlan) -> bool:
+    row = ctx.line(args.service_ref) if args.service_ref.startswith("L") else ctx.broadband()
+    return bool(row["plan_id"] == args.new_plan_id)
 
 
 def do_change_plan(ctx: Context, args: ChangePlan) -> dict:
@@ -810,6 +854,7 @@ TOOLS: dict[str, Tool] = {
             SetRoaming,
             check_set_roaming,
             execute=do_set_roaming,
+            stands=roaming_stands,
         ),
         Tool(
             "block_sim",
@@ -817,6 +862,7 @@ TOOLS: dict[str, Tool] = {
             LineId,
             check_block_sim,
             execute=do_block_sim,
+            stands=block_stands,
         ),
         Tool(
             "order_replacement_sim",
@@ -833,6 +879,7 @@ TOOLS: dict[str, Tool] = {
             ChangePlan,
             check_change_plan,
             execute=do_change_plan,
+            stands=plan_stands,
         ),
         Tool(
             "book_engineer",
@@ -939,7 +986,7 @@ def create_app(database: Path, facts_dir: Path, harness_key: str) -> FastAPI:
             return 422, {"error": "invalid_arguments", "message": "; ".join(problems)}
         if tool.needs_identity_check and not session["verified"]:
             allowed = service.number("failed-identity-check", "attempts_allowed")
-            if session["failed_attempts"] >= allowed:
+            if failed_attempts(service.db, session["customer_id"]) >= allowed:
                 return 403, {
                     "error": "identity_check_locked",
                     "message": "The identity check has failed too many times. "
@@ -967,9 +1014,21 @@ def create_app(database: Path, facts_dir: Path, harness_key: str) -> FastAPI:
             arguments,
         )
         if earlier is not None and earlier["status"] == "completed":
-            return {"status": "completed", "confirmation_id": earlier["confirmation_id"]} | (
-                json.loads(earlier["result"])
+            # An earlier completed change answers this call only while the service is still
+            # as it left it, and only once: that call is the agent asking how it went.
+            # Otherwise this is a new request, checked against the service as it is now.
+            told = ctx.one(
+                "select 1 from reported_actions where confirmation_id = ?",
+                earlier["confirmation_id"],
             )
+            if told is None and (tool.stands is None or tool.stands(ctx, args)):
+                ctx.db.execute(
+                    "insert into reported_actions values (?)", (earlier["confirmation_id"],)
+                )
+                return {"status": "completed", "confirmation_id": earlier["confirmation_id"]} | (
+                    json.loads(earlier["result"])
+                )
+            earlier = None
         checked = tool.handler(ctx, args)
         if checked.get("no_change"):
             return {"status": "no_change_needed"} | {
@@ -1021,6 +1080,22 @@ def create_app(database: Path, facts_dir: Path, harness_key: str) -> FastAPI:
                 (token, body.customer_id, int(body.verified)),
             )
         return JSONResponse({"token": token})
+
+    @app.post("/harness/customers/{customer_id}/unlock")
+    def unlock(customer_id: str, x_harness_key: str | None = Header(None)) -> JSONResponse:
+        """Clear a customer's failed identity checks, as the security team would."""
+        if not harness_ok(x_harness_key):
+            return refuse(401, "not_the_harness", "This route is not open to the agent.")
+        with service.lock:
+            known = service.db.execute(
+                "select 1 from customers where customer_id = ?", (customer_id,)
+            ).fetchone()
+            if known is None:
+                return refuse(404, "customer_not_found", "There is no such customer.")
+            service.db.execute(
+                "update sessions set failed_attempts = 0 where customer_id = ?", (customer_id,)
+            )
+        return JSONResponse({"status": "unlocked"})
 
     @app.post("/harness/confirmations/{confirmation_id}")
     def decide(
@@ -1088,9 +1163,11 @@ def serve_copy(database: Path, run_dir: Path) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Serve the mock customer API on this machine.")
-    parser.add_argument("--database", type=Path, default=Path("data/mock/customers.sqlite"))
-    parser.add_argument("--facts", type=Path, default=Path("facts"))
-    parser.add_argument("--run-dir", type=Path, required=True, help="where this run's copy goes")
+    parser.add_argument("--database", type=data_path, default="data/mock/customers.sqlite")
+    parser.add_argument("--facts", type=data_path, default="facts")
+    parser.add_argument(
+        "--run-dir", type=data_path, required=True, help="where this run's copy goes"
+    )
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     # The key guards the routes that open sessions and confirm changes. It comes from the

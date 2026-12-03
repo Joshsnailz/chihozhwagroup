@@ -194,6 +194,174 @@ def test_identity_check_locks_after_three_failures(client, db):
     assert agent.call("get_account").json()["error"] == "identity_check_locked"
 
 
+def test_a_new_session_does_not_buy_more_guesses_and_only_the_unlock_route_clears_them(client, db):
+    customer = first(db, "select * from customers")
+    wrong = {"full_name": customer["full_name"], "date_of_birth": "1900-01-01"}
+    right = {
+        "full_name": customer["full_name"],
+        "date_of_birth": customer["date_of_birth"],
+        "billing_postcode": customer["billing_postcode"],
+    }
+    first_session = Agent(client, customer["customer_id"], verified=False)
+    assert [first_session.call("verify_identity", **wrong).status_code for _ in range(3)] == [
+        200
+    ] * 3
+    second_session = Agent(client, customer["customer_id"], verified=False)
+    assert (
+        second_session.call("verify_identity", **right).json()["error"] == "identity_check_locked"
+    )
+    assert second_session.call("get_account").json()["error"] == "identity_check_locked"
+    other = first(db, "select * from customers where customer_id != ?", customer["customer_id"])
+    assert (
+        Agent(client, other["customer_id"], verified=False)
+        .call("verify_identity", full_name=other["full_name"], date_of_birth="1900-01-01")
+        .json()["attempts_left"]
+        == 2
+    )
+    unlock = f"/harness/customers/{customer['customer_id']}/unlock"
+    assert client.post(unlock).status_code == 401
+    assert client.post(unlock, headers=HARNESS).json() == {"status": "unlocked"}
+    assert client.post("/harness/customers/NOPE/unlock", headers=HARNESS).status_code == 404
+    assert second_session.call("verify_identity", **right).json() == {"verified": True}
+
+
+def test_a_passed_check_clears_earlier_failures(client, db):
+    customer = first(db, "select * from customers")
+    wrong = {"full_name": customer["full_name"], "date_of_birth": "1900-01-01"}
+    right = {
+        "full_name": customer["full_name"],
+        "date_of_birth": customer["date_of_birth"],
+        "billing_postcode": customer["billing_postcode"],
+    }
+    one = Agent(client, customer["customer_id"], verified=False)
+    assert [one.call("verify_identity", **wrong).json()["attempts_left"] for _ in range(2)] == [
+        2,
+        1,
+    ]
+    assert one.call("verify_identity", **right).json() == {"verified": True}
+    two = Agent(client, customer["customer_id"], verified=False)
+    assert two.call("verify_identity", **wrong).json()["attempts_left"] == 2
+
+
+def test_a_change_asked_for_again_after_it_was_undone_is_a_new_request(client, db):
+    line = first(db, "select * from mobile_lines where status = 'active' and roaming_enabled = 0")
+    agent = Agent(client, line["customer_id"])
+    state = "select roaming_enabled from mobile_lines where line_id = ?"
+
+    def ask(enabled: bool) -> dict:
+        return agent.call("set_roaming", line_id=line["line_id"], enabled=enabled).json()
+
+    on = ask(True)
+    assert on["status"] == "confirmation_required"
+    agent.customer_decides(on["confirmation_id"])
+    assert ask(True)["status"] == "completed"
+    # Asked a third time with nothing changed since: it is already on.
+    assert ask(True)["status"] == "no_change_needed"
+    off = ask(False)
+    agent.customer_decides(off["confirmation_id"])
+    assert ask(False)["status"] == "completed"
+    assert first(db, state, line["line_id"])[0] == 0
+    again = ask(True)
+    assert again["status"] == "confirmation_required"
+    assert again["confirmation_id"] != on["confirmation_id"]
+    assert first(db, state, line["line_id"])[0] == 0
+
+
+def test_on_off_on_with_no_calls_in_between_is_not_answered_from_the_first_on(client, db):
+    line = first(db, "select * from mobile_lines where status = 'active' and roaming_enabled = 0")
+    agent = Agent(client, line["customer_id"])
+    state = "select roaming_enabled from mobile_lines where line_id = ?"
+
+    def ask(enabled: bool) -> dict:
+        return agent.call("set_roaming", line_id=line["line_id"], enabled=enabled).json()
+
+    on = ask(True)
+    agent.customer_decides(on["confirmation_id"])
+    off = ask(False)
+    agent.customer_decides(off["confirmation_id"])
+    again = ask(True)
+    assert again["status"] == "confirmation_required"
+    assert again["confirmation_id"] not in (on["confirmation_id"], off["confirmation_id"])
+    assert first(db, state, line["line_id"])[0] == 0
+
+
+def test_a_change_made_in_another_conversation_is_seen(client, db):
+    line = first(db, "select * from mobile_lines where status = 'active' and roaming_enabled = 0")
+    one, two = Agent(client, line["customer_id"]), Agent(client, line["customer_id"])
+
+    def ask(agent: Agent, enabled: bool) -> dict:
+        return agent.call("set_roaming", line_id=line["line_id"], enabled=enabled).json()
+
+    one.customer_decides(ask(one, True)["confirmation_id"])
+    two.customer_decides(ask(two, False)["confirmation_id"])
+    again = ask(one, True)
+    assert again["status"] == "confirmation_required"
+    state = "select roaming_enabled from mobile_lines where line_id = ?"
+    assert first(db, state, line["line_id"])[0] == 0
+
+
+def test_an_order_for_one_line_does_not_reopen_the_order_for_another(client, db):
+    customer = first(
+        db,
+        "select customer_id from mobile_lines where status = 'active' "
+        "group by customer_id having count(*) >= 2",
+    )[0]
+    lines = [
+        row["line_id"]
+        for row in db.execute(
+            "select line_id from mobile_lines where status = 'active' and customer_id = ?",
+            (customer,),
+        )
+    ][:2]
+    agent = Agent(client, customer)
+
+    def order(line_id: str) -> dict:
+        return agent.call(
+            "order_replacement_sim", line_id=line_id, delivery="post", reason="lost"
+        ).json()
+
+    made = []
+    for line_id in lines:
+        asked = order(line_id)
+        agent.customer_decides(asked["confirmation_id"])
+        made.append(asked["confirmation_id"])
+    how_it_went = order(lines[0])
+    assert how_it_went["status"] == "completed"
+    assert how_it_went["confirmation_id"] == made[0]
+    assert first(db, "select count(*) from sim_orders")[0] == 2
+
+
+def test_a_database_made_before_this_version_still_works(database, db):
+    line = first(db, "select * from mobile_lines where status = 'active' and roaming_enabled = 0")
+    before = Agent(TestClient(create_app(database, FACTS, KEY)), line["customer_id"])
+    asked = before.call("set_roaming", line_id=line["line_id"], enabled=True).json()
+    before.customer_decides(asked["confirmation_id"])
+    # An earlier version left rows in `pending_actions` and had no `reported_actions`.
+    db.execute("drop table reported_actions")
+    db.commit()
+    reopened = TestClient(create_app(database, FACTS, KEY))
+    again = reopened.post(
+        "/tools/set_roaming",
+        json={"line_id": line["line_id"], "enabled": True},
+        headers=before.headers,
+    )
+    assert again.status_code == 200
+    assert again.json()["status"] == "completed"
+
+
+def test_a_second_sim_order_needs_its_own_confirmation(client, db):
+    line = first(db, "select * from mobile_lines where status = 'active'")
+    agent = Agent(client, line["customer_id"])
+    order = {"line_id": line["line_id"], "delivery": "post", "reason": "lost"}
+    asked = agent.call("order_replacement_sim", **order).json()
+    agent.customer_decides(asked["confirmation_id"])
+    assert agent.call("order_replacement_sim", **order).json()["status"] == "completed"
+    second = agent.call("order_replacement_sim", **order).json()
+    assert second["status"] == "confirmation_required"
+    count = "select count(*) from sim_orders where line_id = ?"
+    assert first(db, count, line["line_id"])[0] == 1
+
+
 def test_failed_check_does_not_say_which_detail_was_wrong(client, db):
     customer = first(db, "select * from customers")
     agent = Agent(client, customer["customer_id"], verified=False)
