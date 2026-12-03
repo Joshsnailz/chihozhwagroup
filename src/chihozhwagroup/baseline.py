@@ -219,7 +219,14 @@ def rescore(args: argparse.Namespace) -> dict:
     results.write_text(
         "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"
     )
-    summary = settings(args) | summarise(rows)
+    record = args.out / "run.json"
+    made = json.loads(record.read_text(encoding="utf-8")) if record.exists() else None
+    # The replies are the run's; the scores are from the rules at this commit.
+    summary = (
+        settings(args)
+        | {"produced_by": made, "rescored_at_commit": provenance.commit()}
+        | summarise(rows)
+    )
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
 

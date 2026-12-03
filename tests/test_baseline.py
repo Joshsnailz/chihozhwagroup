@@ -432,3 +432,43 @@ def test_a_folder_of_comparisons_is_read_and_an_empty_one_stops(tmp_path):
         "holm_adjusted_p": pytest.approx(0.0006),
         "accepted": True,
     }
+
+
+def test_rescoring_keeps_the_run_record_and_says_it_was_rescored(tmp_path, monkeypatch):
+    import argparse
+
+    monkeypatch.setattr(baseline.provenance, "commit", lambda: "abc")
+    questions = tmp_path / "questions.jsonl"
+    questions.write_text(json.dumps(question()) + "\n")
+    out = tmp_path / "run"
+    out.mkdir()
+    (out / "run.json").write_text(json.dumps({"models": {"m": "1"}, "commits": ["old"]}))
+    row = {
+        "id": "q-1",
+        "type": "lookup",
+        "expected": "answer",
+        "action": "answer",
+        "reply": "It is £16 a month.",
+        "correct": False,
+        "right_action": True,
+        "failure": None,
+        "first_token_s": 1.0,
+        "prompt_tokens": 800,
+        "all_needs_retrieved": True,
+        "wording": "template",
+    }
+    (out / "results.jsonl").write_text(json.dumps(row) + "\n")
+    args = argparse.Namespace(
+        questions=questions,
+        subset=None,
+        wording=None,
+        out=out,
+        model="m",
+        prompt="baseline",
+        retriever="keyword",
+        top_k=5,
+    )
+    summary = baseline.rescore(args)
+    assert summary["produced_by"] == {"models": {"m": "1"}, "commits": ["old"]}
+    assert summary["rescored_at_commit"] == "abc"
+    assert json.loads((out / "results.jsonl").read_text())["correct"] is True
