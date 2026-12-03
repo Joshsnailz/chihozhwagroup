@@ -653,3 +653,19 @@ def test_arbitrary_arguments_never_crash_a_tool(client, db, tool, arguments):
     response = agent.call(tool, **arguments)
     assert response.status_code in (200, 403, 404, 409, 422)
     assert isinstance(response.json(), dict)
+
+
+def test_serving_works_on_a_copy_and_refuses_to_start_without_a_key(
+    database, tmp_path, monkeypatch
+):
+    from chihozhwagroup import api
+
+    copy = api.serve_copy(database, tmp_path / "run")
+    assert copy != database
+    assert copy.read_bytes() == database.read_bytes()
+    monkeypatch.delenv("CHIHOZHWA_HARNESS_KEY", raising=False)
+    monkeypatch.setattr(
+        "sys.argv", ["api", "--database", str(database), "--run-dir", str(tmp_path)]
+    )
+    with pytest.raises(SystemExit, match="CHIHOZHWA_HARNESS_KEY"):
+        api.main()

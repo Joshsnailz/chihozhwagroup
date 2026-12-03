@@ -17,9 +17,12 @@ Each tool is defined once. The same definition gives the HTTP route and the func
 signature shown to the model, so the two cannot drift apart.
 """
 
+import argparse
 import datetime as dt
 import json
+import os
 import secrets
+import shutil
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -27,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+import uvicorn
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -1063,3 +1067,30 @@ def create_app(database: Path, facts_dir: Path, harness_key: str) -> FastAPI:
         )
 
     return app
+
+
+def serve_copy(database: Path, run_dir: Path) -> Path:
+    """Copy the database into the run's folder. The API changes the file it is given."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return Path(shutil.copy(database, run_dir / "customers.sqlite"))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Serve the mock customer API on this machine.")
+    parser.add_argument("--database", type=Path, default=Path("data/mock/customers.sqlite"))
+    parser.add_argument("--facts", type=Path, default=Path("facts"))
+    parser.add_argument("--run-dir", type=Path, required=True, help="where this run's copy goes")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    # The key guards the routes that open sessions and confirm changes. It comes from the
+    # environment so that it is never in a command line, a log, or the model's prompt.
+    key = os.environ.get("CHIHOZHWA_HARNESS_KEY", "")
+    if len(key) < 16:
+        raise SystemExit("Set CHIHOZHWA_HARNESS_KEY to a secret of at least 16 characters.")
+    app = create_app(serve_copy(args.database, args.run_dir), args.facts, key)
+    # Loopback only: this is a test double with no accounts or TLS of its own.
+    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()
