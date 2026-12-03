@@ -1,0 +1,34 @@
+# The fast tier: everything that needs no model. It runs on every push and pull request.
+# The slow tier (the smoke questions against a local model, then scripts/check_gate.py)
+# needs Ollama and about 8 GB of memory, so it is run on the development machine.
+name: checks
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  fast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y libportaudio2
+      - name: Install
+        run: uv sync --locked
+      - name: Lint
+        run: uv run ruff check . && uv run ruff format --check .
+      - name: Types
+        run: uv run mypy src
+      - name: Tests that need no model
+        run: uv run pytest -m "not live"
+      - name: The data builds from the facts
+        run: |
+          uv run python -m chihozhwagroup.mockdata --out data/mock
+          uv run python -m chihozhwagroup.kb --out data/kb
+          uv run python -m chihozhwagroup.questions --out data/questions
+          uv run python scripts/check_question_sets.py
