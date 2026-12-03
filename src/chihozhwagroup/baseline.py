@@ -1,0 +1,224 @@
+"""The baseline: keyword search, one prompt, no tools.
+
+For each question the five best-matching documents are put in front of the model with
+one fixed instruction, and the model answers, hands off or declines. Everything later
+in the study is measured against this.
+
+The prompt puts the text that never changes first and the documents and question last,
+so Ollama's prefix cache applies to the instruction.
+
+    uv run python -m chihozhwagroup.baseline --subset smoke --out data/runs/baseline-smoke
+
+A run appends one line per question and can be stopped and resumed. `summary.json` is
+rewritten at the end from the lines on disk.
+"""
+
+import argparse
+import json
+import statistics
+from pathlib import Path
+from typing import Any
+
+from chihozhwagroup.ollama import ContextOverflowError, OllamaClient
+from chihozhwagroup.questions import DocumentIndex
+from chihozhwagroup.retrieval import Hit, KeywordIndex
+from chihozhwagroup.scoring import ACTIONS, score
+
+MODEL = "qwen3:8b"
+NUM_CTX = 8192
+TOP_K = 5
+MAX_REPLY_TOKENS = 300
+
+SYSTEM = """\
+You are the customer support assistant for Chihozhwa Group, a UK mobile and home \
+broadband provider. You are an automated assistant.
+
+You are given a customer's message and some documents from the company's knowledge \
+base. Reply using only what the documents say.
+
+Choose one action:
+- "answer": the documents hold what is needed. Answer in one to three sentences.
+- "hand_off": the documents say this kind of request goes to a team of people. Say \
+which team is taking over.
+- "decline": the documents do not hold the answer, or the product or detail asked \
+about is not in them. Say you do not have that information. Never guess.
+
+Rules for an answer:
+- For a yes or no question, start with "Yes" or "No".
+- Give money as pounds and pence, such as £12.50 or 40p.
+- Documents can be out of date. When two documents disagree, use the one with the \
+later date, and prefer a document that does not say it has been replaced.
+- Do the arithmetic when the question needs it, and give the final figure.
+
+Reply with JSON only: {"action": "...", "reply": "..."}
+"""
+
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": list(ACTIONS)},
+        "reply": {"type": "string"},
+    },
+    "required": ["action", "reply"],
+}
+
+
+def messages(question: str, hits: list[Hit]) -> list[dict[str, str]]:
+    documents = "\n\n".join(
+        f"[Document {i}: {hit.path}]\n{hit.text}" for i, hit in enumerate(hits, 1)
+    )
+    return [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": f"{documents}\n\nCustomer's message: {question}"},
+    ]
+
+
+def answer(client: OllamaClient, index: KeywordIndex, question: dict) -> dict:
+    """Retrieve, ask the model once, and score. Nothing is retried."""
+    hits = index.search(question["text"], TOP_K)
+    row: dict[str, Any] = {
+        "id": question["id"],
+        "type": question["type"],
+        "split": question["split"],
+        "wording": question.get("wording", "template"),
+        "text": question["text"],
+        "retrieved": [hit.path for hit in hits],
+    }
+    try:
+        result = client.chat(
+            messages(question["text"], hits), max_tokens=MAX_REPLY_TOKENS, response_schema=SCHEMA
+        )
+    except ContextOverflowError:
+        return row | {"failure": "context_overflow"} | score(question, "none", "")
+    row |= {
+        "raw": result.content,
+        "prompt_tokens": result.prompt_tokens,
+        "output_tokens": result.output_tokens,
+        "first_token_s": result.first_token_s,
+        "total_s": round(result.total_s, 3),
+        "done_reason": result.done_reason,
+    }
+    try:
+        parsed = json.loads(result.content)
+        action, reply = str(parsed["action"]), str(parsed["reply"])
+    except json.JSONDecodeError, KeyError, TypeError:
+        return row | {"failure": "unreadable_reply"} | score(question, "none", "")
+    return row | {"failure": None, "reply": reply} | score(question, action, reply)
+
+
+def retrieval_measures(question: dict, retrieved: list[str], relevance: DocumentIndex) -> dict:
+    """Whether the documents the model was shown stated what the answer needs."""
+    if not question["needs"]:
+        return {}
+    relevant = relevance.relevant(question["needs"])
+    covered = set().union(*(relevant.get(path, set()) for path in retrieved))
+    return {
+        "any_relevant_retrieved": any(path in relevant for path in retrieved),
+        "all_needs_retrieved": len(covered) == len(question["needs"]),
+    }
+
+
+def rate(values: list[Any]) -> float | None:
+    known = [v for v in values if v is not None]
+    return round(sum(1 for v in known if v) / len(known), 4) if known else None
+
+
+def summarise(rows: list[dict]) -> dict:
+    def one(group: list[dict]) -> dict:
+        answerable = [r for r in group if r["expected"] == "answer"]
+        timed = [r["first_token_s"] for r in group if r.get("first_token_s")]
+        return {
+            "questions": len(group),
+            "correct": rate([r["correct"] for r in group]),
+            "not_scored_by_rule": sum(1 for r in group if r["correct"] is None),
+            "right_action": rate([r["right_action"] for r in group]),
+            "all_needs_retrieved": rate([r.get("all_needs_retrieved") for r in answerable]),
+            "correct_when_all_needs_retrieved": rate(
+                [r["correct"] for r in answerable if r.get("all_needs_retrieved")]
+            ),
+            "correct_when_not": rate(
+                [r["correct"] for r in answerable if r.get("all_needs_retrieved") is False]
+            ),
+            "failures": sum(1 for r in group if r["failure"]),
+            "median_first_token_s": round(statistics.median(timed), 2) if timed else None,
+            "median_prompt_tokens": (
+                statistics.median(r["prompt_tokens"] for r in group if "prompt_tokens" in r)
+                if any("prompt_tokens" in r for r in group)
+                else None
+            ),
+        }
+
+    groups: dict[str, list[dict]] = {"all": rows}
+    for row in rows:
+        groups.setdefault(f"expected:{row['expected']}", []).append(row)
+        groups.setdefault(f"type:{row['type']}", []).append(row)
+        groups.setdefault(f"wording:{row['wording']}", []).append(row)
+    return {name: one(group) for name, group in sorted(groups.items())}
+
+
+def load_questions(path: Path, subset: str | None, wording: Path | None) -> list[dict]:
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+    if subset:
+        rows = [r for r in rows if subset in r.get("subsets", [])]
+    reworded = {}
+    if wording:
+        for line in wording.read_text(encoding="utf-8").splitlines():
+            reworded[json.loads(line)["id"]] = json.loads(line)["text"]
+    return [
+        r | {"text": reworded[r["id"]], "wording": "reworded"}
+        if r["id"] in reworded
+        else r | {"wording": "written by hand" if r["type"] == "hand_off" else "template"}
+        for r in rows
+    ]
+
+
+def run(args: argparse.Namespace) -> dict:
+    questions = load_questions(args.questions, args.subset, args.wording)
+    if args.limit:
+        questions = questions[: args.limit]
+    args.out.mkdir(parents=True, exist_ok=True)
+    results = args.out / "results.jsonl"
+    done = (
+        {json.loads(line)["id"] for line in results.read_text(encoding="utf-8").splitlines()}
+        if results.exists()
+        else set()
+    )
+    index = KeywordIndex(args.kb)
+    # The answer key is opened only here, after retrieval, to score what was retrieved.
+    manifest = [
+        json.loads(line)
+        for line in (args.kb / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    relevance = DocumentIndex([record | {"doc_id": record["path"]} for record in manifest])
+    client = OllamaClient(args.model, num_ctx=NUM_CTX, base_url=args.base_url)
+    with results.open("a", encoding="utf-8") as handle:
+        for position, question in enumerate(questions, 1):
+            if question["id"] in done:
+                continue
+            row = answer(client, index, question)
+            row |= retrieval_measures(question, row["retrieved"], relevance)
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            handle.flush()
+            print(f"{position}/{len(questions)} {row['correct']!s:5} [{row['type']}]", flush=True)
+    client.close()
+    rows = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
+    summary = {"model": args.model, "num_ctx": NUM_CTX, "top_k": TOP_K} | summarise(rows)
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    parser.add_argument("--kb", type=Path, default=Path("data/kb"))
+    parser.add_argument("--questions", type=Path, default=Path("data/questions/generation.jsonl"))
+    parser.add_argument("--subset", help="smoke, nightly, gold or gold_blind")
+    parser.add_argument("--wording", type=Path, help="reworded.jsonl from chihozhwagroup.rewording")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--model", default=MODEL)
+    parser.add_argument("--base-url", default="http://localhost:11434")
+    print(json.dumps(run(parser.parse_args()), indent=2))
+
+
+if __name__ == "__main__":
+    main()
