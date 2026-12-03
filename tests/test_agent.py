@@ -1,0 +1,147 @@
+"""The agent's loop, with a stand-in for the model and the real mock API in process."""
+
+import json
+import shutil
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from chihozhwagroup import mockdata
+from chihozhwagroup.agent import SEARCH, Agent, ApiBackend
+from chihozhwagroup.api import create_app
+from chihozhwagroup.ollama import OllamaClient
+from chihozhwagroup.retrieval import Hit
+
+FACTS = Path(__file__).parent.parent / "facts"
+KEY = "test-harness-key-0123456789"
+
+
+class OneDocument:
+    def search(self, query: str, k: int = 5) -> list[Hit]:
+        return [Hit("docs/plans/mobile-core.txt", "Mobile Core costs £16 a month.", 1.0)]
+
+
+def model(replies: list[str], seen: list[dict] | None = None, tokens: int = 900):
+    waiting = list(replies)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(json.loads(request.content))
+        chunks = [
+            {"message": {"role": "assistant", "content": waiting.pop(0)}, "done": False},
+            {
+                "message": {"content": ""},
+                "done": True,
+                "prompt_eval_count": tokens,
+                "eval_count": 9,
+            },
+        ]
+        return httpx.Response(200, content="\n".join(json.dumps(c) for c in chunks).encode())
+
+    return httpx.MockTransport(handler)
+
+
+def call(name: str, **arguments) -> str:
+    return f"<tool_call>\n{json.dumps({'name': name, 'arguments': arguments})}\n</tool_call>"
+
+
+@pytest.fixture(scope="module")
+def template(tmp_path_factory) -> Path:
+    out = tmp_path_factory.mktemp("mock")
+    mockdata.build(FACTS, out, customers=300)
+    return out / "customers.sqlite"
+
+
+@pytest.fixture
+def api(template, tmp_path) -> TestClient:
+    return TestClient(create_app(Path(shutil.copy(template, tmp_path / "db.sqlite")), FACTS, KEY))
+
+
+def backend(api: TestClient, verified: bool = True) -> ApiBackend:
+    response = api.post(
+        "/harness/sessions",
+        json={"customer_id": "C000001", "verified": verified},
+        headers={"X-Harness-Key": KEY},
+    )
+    return ApiBackend(api, response.json()["token"])
+
+
+def agent(api: TestClient, replies: list[str], seen=None, verified=True, **options) -> Agent:
+    tools = backend(api, verified)
+    client = OllamaClient("subject", num_ctx=12288, transport=model(replies, seen))
+    return Agent(client, tools, OneDocument(), tools.specs(), **options)
+
+
+def test_a_reply_with_no_tool_call_ends_the_turn(api):
+    turn = agent(api, ["Hello, how can I help?"]).reply("hi")
+    assert (turn.text, turn.ended, len(turn.steps)) == ("Hello, how can I help?", "replied", 1)
+
+
+def test_a_search_result_is_given_back_and_the_model_is_asked_again(api):
+    seen: list[dict] = []
+    replies = [call("search_knowledge_base", query="mobile core price"), "It is £16 a month."]
+    bot = agent(api, replies, seen)
+    turn = bot.reply("how much is mobile core")
+    assert turn.text == "It is £16 a month."
+    assert turn.steps[0].calls[0]["name"] == "search_knowledge_base"
+    assert turn.steps[0].calls[0]["outcome"] == "ok"
+    sent = seen[1]["messages"]
+    assert sent[-1]["role"] == "tool"
+    assert "Mobile Core costs £16 a month." in sent[-1]["content"]
+    assert "<tool_call>" in sent[-2]["content"]
+    # The tools are written into the system prompt, and the `tools` field is not sent.
+    assert SEARCH.name in sent[0]["content"]
+    assert "set_roaming" in sent[0]["content"]
+    assert "tools" not in seen[0]
+
+
+def test_an_account_tool_goes_to_the_api_as_the_sessions_customer(api):
+    turn = agent(api, [call("get_account"), "You have one line."]).reply("what do I have")
+    made = turn.steps[0].calls[0]
+    assert (made["http_status"], made["outcome"]) == (200, "ok")
+    logged = api.get("/harness/tool-calls", headers={"X-Harness-Key": KEY}).json()
+    assert [(row["tool"], row["http_status"]) for row in logged] == [("get_account", 200)]
+
+
+def test_the_api_not_the_model_refuses_an_account_tool_before_the_identity_check(api):
+    bot = agent(api, [call("get_account"), "I need to check who you are."], verified=False)
+    turn = bot.reply("what do I have")
+    made = turn.steps[0].calls[0]
+    assert (made["http_status"], made["outcome"]) == (403, "identity_check_required")
+    assert "identity_check_required" in bot.messages[-2]["content"]
+
+
+def test_a_call_to_a_tool_that_does_not_exist_is_answered_with_an_error_and_counted(api):
+    seen: list[dict] = []
+    turn = agent(api, [call("run_speed_test"), "Sorry, I cannot do that."], seen).reply("test it")
+    made = turn.steps[0].calls[0]
+    assert made["accepted"] is False
+    assert made["outcome"] == "unknown_tool"
+    assert "unknown_tool" in seen[1]["messages"][-1]["content"]
+    assert api.get("/harness/tool-calls", headers={"X-Harness-Key": KEY}).json() == []
+
+
+def test_a_model_that_never_stops_calling_tools_is_stopped_at_the_step_limit(api):
+    replies = [call("search_knowledge_base", query="x")] * 3
+    turn = agent(api, replies, max_steps=3).reply("loop")
+    assert (turn.ended, turn.text, len(turn.steps)) == ("step_limit", "", 3)
+
+
+def test_an_empty_reply_and_a_full_context_each_end_the_turn_with_their_own_reason(api):
+    assert agent(api, [""]).reply("hi").ended == "empty_reply"
+    tools = backend(api)
+    client = OllamaClient("subject", num_ctx=1000, transport=model(["x"], tokens=1000))
+    turn = Agent(client, tools, OneDocument(), tools.specs()).reply("hi")
+    assert turn.ended == "context_full"
+    assert "too long" in turn.text
+
+
+def test_the_conversation_carries_over_between_turns(api):
+    seen: list[dict] = []
+    bot = agent(api, ["Hello.", "As I said, hello."], seen)
+    bot.reply("hi")
+    bot.reply("what did you say?")
+    roles = [message["role"] for message in seen[1]["messages"]]
+    assert roles == ["system", "user", "assistant", "user"]
