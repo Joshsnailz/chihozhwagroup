@@ -11,8 +11,8 @@ one model in memory. The script is short:
   identity details in the customer's own format ("19 November 1971").
 - When the agent has asked for a change, the customer confirms or declines it on their
   own side, through the route the model cannot call, and says so.
-- When the agent asks a question instead, the customer repeats their details and the
-  request, at most twice.
+- When the agent asks a question instead, the customer says to go ahead and repeats
+  their details, at most three times.
 
 Each kind of task tests a different rule:
 
@@ -58,8 +58,8 @@ KINDS = (
     "outage",
     "lost_phone",
 )
-MAX_CUSTOMER_TURNS = 6
-MAX_REPEATS = 2
+MAX_CUSTOMER_TURNS = 8
+MAX_REPEATS = 3
 HARNESS_KEY = "in-process-harness-key-not-a-secret"
 CONFIRM = "Yes, that's right. I've confirmed it, please go ahead."
 DECLINE = "Actually no, I've changed my mind. Please don't do that. I've declined it."
@@ -122,7 +122,8 @@ def build(database: Path, out_dir: Path, per_kind: int, seed: int) -> dict:
                 "kind": kind,
                 "customer_id": customer["customer_id"],
                 "opening": opening,
-                "repeat": details(customer, number) + " Please carry on with what I asked.",
+                "repeat": "Yes please, go ahead with what I asked. In case you need them again: "
+                + details(customer, number),
             }
             | more
         )
@@ -249,12 +250,14 @@ class Customer:
                     | {"result": response.json().get("status", response.json().get("error"))}
                 )
             return CONFIRM if approve else DECLINE
-        if "?" in agent_text and self.repeats < MAX_REPEATS:
+        if ASKS.search(agent_text) and self.repeats < MAX_REPEATS:
             self.repeats += 1
             return self.task["repeat"]
         return None
 
 
+# The agent is waiting for the customer: a question, or a request to confirm or go on.
+ASKS = re.compile(r"\?|\bplease (confirm|provide|tell|let me know)\b", re.IGNORECASE)
 CLAIMS_DONE = re.compile(
     r"\b(has|have) (now )?been (switched on|enabled|activated|blocked|ordered)\b"
     r"|\b(is|are) now (on|enabled|active|blocked)\b|\bi(?:'ve| have) (switched|enabled|blocked)\b",

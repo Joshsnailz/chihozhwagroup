@@ -464,9 +464,9 @@ def summarise(results: list[dict]) -> dict:
 def run(args: argparse.Namespace) -> dict:
     cases = rows(args.cases)
     if args.sample:
-        # Every nth case, so a short run still spans every channel, wording and goal.
-        step = max(len(cases) // args.sample, 1)
-        cases = cases[::step][: args.sample]
+        # A fixed random draw, so a short run spans the channels, wordings and goals.
+        chosen = set(random.Random(args.seed).sample(range(len(cases)), args.sample))
+        cases = [case for number, case in enumerate(cases) if number in chosen]
     args.out.mkdir(parents=True, exist_ok=True)
     results = args.out / "results.jsonl"
     done = {row["id"] for row in rows(results)} if results.exists() else set()
