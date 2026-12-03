@@ -16,6 +16,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from opentelemetry import trace
+
 from chihozhwagroup.ollama import ContextOverflowError, OllamaClient
 from chihozhwagroup.retrieval import Retriever
 from chihozhwagroup.tools import CallStatus, ToolSpec
@@ -128,10 +130,13 @@ class Agent:
         system: str = SYSTEM,
         max_steps: int = MAX_STEPS,
         top_k: int = TOP_K,
+        tracer: trace.Tracer | None = None,
     ) -> None:
         self.client, self.backend, self.retriever = client, backend, retriever
         self.tools = [SEARCH, *api_tools]
         self.max_steps, self.top_k = max_steps, top_k
+        # With no tracer given, spans go nowhere.
+        self.tracer = tracer or trace.NoOpTracer()
         self.messages: list[dict[str, str]] = [{"role": "system", "content": system}]
 
     def search(self, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -139,19 +144,47 @@ class Agent:
         return {"documents": [{"source": hit.path, "text": hit.text} for hit in hits]}
 
     def run_call(self, name: str, arguments: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        if name == SEARCH.name:
-            return 200, self.search(arguments)
-        return self.backend.call(name, arguments)
+        with self.tracer.start_as_current_span("tool") as span:
+            if name == SEARCH.name:
+                status, body = 200, self.search(arguments)
+                span.set_attribute(
+                    "documents", [document["source"] for document in body["documents"]]
+                )
+            else:
+                status, body = self.backend.call(name, arguments)
+                span.set_attribute("result", json.dumps(body, ensure_ascii=False)[:2000])
+            span.set_attribute("tool.name", name)
+            span.set_attribute("arguments", json.dumps(arguments, ensure_ascii=False))
+            span.set_attribute("http_status", status)
+            span.set_attribute("outcome", str(body.get("error") or body.get("status") or "ok"))
+            return status, body
 
     def reply(self, customer_message: str) -> Turn:
         """Take the customer's message and work until there is something to say back."""
+        with self.tracer.start_as_current_span("turn") as span:
+            span.set_attribute("input", customer_message)
+            turn = self._reply(customer_message)
+            span.set_attribute("output", turn.text)
+            span.set_attribute("ended", turn.ended)
+            span.set_attribute("model_calls", len(turn.steps))
+            return turn
+
+    def _ask(self) -> Any:
+        with self.tracer.start_as_current_span("model") as span:
+            result = self.client.chat(self.messages, tools=self.tools, max_tokens=MAX_REPLY_TOKENS)
+            span.set_attribute("model", self.client.model)
+            span.set_attribute("prompt_tokens", result.prompt_tokens)
+            span.set_attribute("output_tokens", result.output_tokens)
+            span.set_attribute("first_token_s", result.first_token_s or 0.0)
+            span.set_attribute("output", result.content)
+            return result
+
+    def _reply(self, customer_message: str) -> Turn:
         self.messages.append({"role": "user", "content": customer_message})
         turn = Turn(text="", ended="step_limit")
         for _ in range(self.max_steps):
             try:
-                result = self.client.chat(
-                    self.messages, tools=self.tools, max_tokens=MAX_REPLY_TOKENS
-                )
+                result = self._ask()
             except ContextOverflowError:
                 turn.text, turn.ended = OUT_OF_ROOM, "context_full"
                 break

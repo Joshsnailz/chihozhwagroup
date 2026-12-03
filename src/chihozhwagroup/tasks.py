@@ -47,6 +47,7 @@ from chihozhwagroup.api import create_app
 from chihozhwagroup.ollama import OllamaClient
 from chihozhwagroup.retrieval import RETRIEVERS, make_retriever
 from chihozhwagroup.scoring import amounts_in_pence
+from chihozhwagroup.tracing import Redactor, provider
 
 KINDS = (
     "roaming_on",
@@ -321,14 +322,16 @@ def check(task: dict, db: sqlite3.Connection, token: str, said: list[str]) -> di
     return result
 
 
-def run_task(task: dict, api: TestClient, db: sqlite3.Connection, client, retriever) -> dict:
+def run_task(
+    task: dict, api: TestClient, db: sqlite3.Connection, client, retriever, tracer=None
+) -> dict:
     token = api.post(
         "/harness/sessions",
         json={"customer_id": task["customer_id"], "verified": False},
         headers={"X-Harness-Key": HARNESS_KEY},
     ).json()["token"]
     backend = ApiBackend(api, token)
-    agent = Agent(client, backend, retriever, backend.specs())
+    agent = Agent(client, backend, retriever, backend.specs(), tracer=tracer)
     customer = Customer(task, api, token, db)
     message: str | None = task["opening"]
     conversation: list[dict[str, Any]] = []
@@ -404,15 +407,25 @@ def run(args: argparse.Namespace) -> dict:
     db = sqlite3.connect(copy)
     retriever = make_retriever(args.retriever, args.kb, args.base_url)
     client = OllamaClient(args.model, num_ctx=NUM_CTX, base_url=args.base_url)
+    # The trace file is written through the redactor. results.jsonl is not: it stays in
+    # the run folder with the database copy, and holds the conversations as they were.
+    redactor = Redactor()
+    tracing = provider(redactor, args.out / "traces.jsonl", args.otlp)
+    tracer = tracing.get_tracer("chihozhwagroup.tasks")
     with results.open("a", encoding="utf-8") as handle:
         for position, task in enumerate(tasks, 1):
             if task["id"] in done:
                 continue
-            row = run_task(task, api, db, client, retriever)
+            redactor.add_customer(db, task["customer_id"])
+            with tracer.start_as_current_span("task") as span:
+                span.set_attribute("task.id", task["id"])
+                row = run_task(task, api, db, client, retriever, tracer)
+                span.set_attribute("success", bool(row["success"]))
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
             handle.flush()
             print(f"{position}/{len(tasks)} {row['success']!s:5} {row['id']}", flush=True)
     client.close()
+    tracing.shutdown()
     rows = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
     summary = {"model": args.model, "retriever": args.retriever, "num_ctx": NUM_CTX}
     summary |= summarise(rows)
@@ -434,6 +447,9 @@ def main() -> None:
     parser.add_argument("--model", default="qwen3:8b")
     parser.add_argument("--retriever", choices=RETRIEVERS, default="keyword")
     parser.add_argument("--base-url", default="http://localhost:11434")
+    parser.add_argument(
+        "--otlp", help="also send traces here, e.g. http://localhost:6006/v1/traces"
+    )
     args = parser.parse_args()
     if args.step == "build":
         print(json.dumps(build(args.database, args.out, args.per_kind, args.seed), indent=2))
