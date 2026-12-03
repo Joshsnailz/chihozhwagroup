@@ -192,3 +192,40 @@ def test_the_summary_separates_retrieval_from_answering():
     assert result["all_needs_retrieved"] == 0.75
     assert result["correct_when_all_needs_retrieved"] == 0.5
     assert result["correct_when_not"] == 0.0
+
+
+def test_the_strict_prompt_differs_from_the_baseline_in_the_hand_off_rule_only(index):
+    strict = baseline.PROMPTS["strict-hand-off"]
+    assert baseline.PROMPTS["baseline"] == baseline.SYSTEM
+    assert strict.replace(baseline.STRICT_HAND_OFF_RULE, baseline.HAND_OFF_RULE) == baseline.SYSTEM
+    seen: list[dict] = []
+    reply = json.dumps({"action": "answer", "reply": "It is £16 a month."})
+    client = OllamaClient("subject", num_ctx=8192, transport=says(reply, seen))
+    baseline.answer(client, index, question(), strict)
+    assert seen[0]["messages"][0]["content"] == strict
+
+
+def test_two_runs_are_compared_on_their_discordant_pairs():
+    import importlib.util
+
+    path = Path(__file__).parent.parent / "scripts" / "compare_runs.py"
+    spec = importlib.util.spec_from_file_location("compare_runs", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def run(correct: list) -> dict:
+        return {
+            str(i): {"correct": c, "expected": "answer", "action": "answer"}
+            for i, c in enumerate(correct)
+        }
+
+    a = run([True] * 10 + [False] * 10 + [None])
+    b = run([True] * 8 + [False] * 2 + [True] * 9 + [False] + [True])
+    result = module.compare(a, b, draws=2000)
+    assert result["questions"] == 20
+    assert (result["right_in_a_only"], result["right_in_b_only"]) == (2, 9)
+    assert result["difference_b_minus_a"] == 0.35
+    assert result["difference_95_interval"][0] < 0.35 < result["difference_95_interval"][1]
+    assert module.mcnemar_exact(2, 9) == pytest.approx(0.0654, abs=1e-4)
+    assert module.mcnemar_exact(0, 0) == 1.0
+    assert module.mcnemar_exact(5, 5) == 1.0

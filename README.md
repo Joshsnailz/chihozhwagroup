@@ -50,6 +50,7 @@ uv run pytest -m "not live"
 | `src/chihozhwagroup/retrieval.py` | Keyword search (BM25) over the knowledge base, built from the document files alone. |
 | `src/chihozhwagroup/scoring.py` | Scores a reply against the answer key by rule: the action taken, and whether an answer holds the key's value. |
 | `src/chihozhwagroup/baseline.py` | The baseline: the five best keyword matches, one prompt, no tools. `uv run python -m chihozhwagroup.baseline --subset smoke --out data/runs/baseline-smoke` |
+| `scripts/compare_runs.py` | Compares two runs question by question: the questions only one of them got right, an exact McNemar test, and a bootstrap interval on the difference. |
 | `scripts/check_question_sets.py` | Checks the question sets before anything is measured on them: how often keyword search alone finds a relevant document, how often a stale document outranks a current one, whether the two splits are equally hard, and what always giving the same answer would score. `uv run python scripts/check_question_sets.py` |
 | `scripts/run_tau2.py` | Runs τ²-bench with the client as the agent and as the simulated customer. |
 | `scripts/measure_judge_headroom.py` | Memory and speed of candidate judge models on this machine. |

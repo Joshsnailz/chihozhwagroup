@@ -53,6 +53,24 @@ later date, and prefer a document that does not say it has been replaced.
 Reply with JSON only: {"action": "...", "reply": "..."}
 """
 
+# The baseline handed off about one answerable question in ten, usually to a team that
+# does not exist ("coverage team", "bundles team"). This prompt differs from the baseline
+# in the hand_off rule and in nothing else.
+HAND_OFF_RULE = """\
+- "hand_off": the documents say this kind of request goes to a team of people. Say \
+which team is taking over."""
+STRICT_HAND_OFF_RULE = """\
+- "hand_off": only when a document says in so many words that this kind of request is \
+handed to a team, or the customer asks for a person or to make a complaint. Name the \
+team the document names and no other. A question about prices, coverage, roaming, \
+calls abroad, phones or plans is never handed off, however hard it is: answer it from \
+the documents, or decline if they do not hold the answer."""
+assert SYSTEM.count(HAND_OFF_RULE) == 1
+PROMPTS = {
+    "baseline": SYSTEM,
+    "strict-hand-off": SYSTEM.replace(HAND_OFF_RULE, STRICT_HAND_OFF_RULE),
+}
+
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -63,17 +81,17 @@ SCHEMA = {
 }
 
 
-def messages(question: str, hits: list[Hit]) -> list[dict[str, str]]:
+def messages(question: str, hits: list[Hit], system: str = SYSTEM) -> list[dict[str, str]]:
     documents = "\n\n".join(
         f"[Document {i}: {hit.path}]\n{hit.text}" for i, hit in enumerate(hits, 1)
     )
     return [
-        {"role": "system", "content": SYSTEM},
+        {"role": "system", "content": system},
         {"role": "user", "content": f"{documents}\n\nCustomer's message: {question}"},
     ]
 
 
-def answer(client: OllamaClient, index: KeywordIndex, question: dict) -> dict:
+def answer(client: OllamaClient, index: KeywordIndex, question: dict, system: str = SYSTEM) -> dict:
     """Retrieve, ask the model once, and score. Nothing is retried."""
     hits = index.search(question["text"], TOP_K)
     row: dict[str, Any] = {
@@ -86,7 +104,9 @@ def answer(client: OllamaClient, index: KeywordIndex, question: dict) -> dict:
     }
     try:
         result = client.chat(
-            messages(question["text"], hits), max_tokens=MAX_REPLY_TOKENS, response_schema=SCHEMA
+            messages(question["text"], hits, system),
+            max_tokens=MAX_REPLY_TOKENS,
+            response_schema=SCHEMA,
         )
     except ContextOverflowError:
         return row | {"failure": "context_overflow"} | score(question, "none", "")
@@ -172,6 +192,10 @@ def load_questions(path: Path, subset: str | None, wording: Path | None) -> list
     ]
 
 
+def settings(args: argparse.Namespace) -> dict:
+    return {"model": args.model, "prompt": args.prompt, "num_ctx": NUM_CTX, "top_k": TOP_K}
+
+
 def rescore(args: argparse.Namespace) -> dict:
     """Score the saved replies again, after a change to the scoring rules. No model is called."""
     by_id = {q["id"]: q for q in load_questions(args.questions, args.subset, args.wording)}
@@ -181,7 +205,7 @@ def rescore(args: argparse.Namespace) -> dict:
     results.write_text(
         "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"
     )
-    summary = {"model": args.model, "num_ctx": NUM_CTX, "top_k": TOP_K} | summarise(rows)
+    summary = settings(args) | summarise(rows)
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
 
@@ -209,14 +233,14 @@ def run(args: argparse.Namespace) -> dict:
         for position, question in enumerate(questions, 1):
             if question["id"] in done:
                 continue
-            row = answer(client, index, question)
+            row = answer(client, index, question, PROMPTS[args.prompt])
             row |= retrieval_measures(question, row["retrieved"], relevance)
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
             handle.flush()
             print(f"{position}/{len(questions)} {row['correct']!s:5} [{row['type']}]", flush=True)
     client.close()
     rows = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
-    summary = {"model": args.model, "num_ctx": NUM_CTX, "top_k": TOP_K} | summarise(rows)
+    summary = settings(args) | summarise(rows)
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
 
@@ -229,6 +253,7 @@ def main() -> None:
     parser.add_argument("--wording", type=Path, help="reworded.jsonl from chihozhwagroup.rewording")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--prompt", choices=sorted(PROMPTS), default="baseline")
     parser.add_argument("--model", default=MODEL)
     parser.add_argument("--base-url", default="http://localhost:11434")
     parser.add_argument("--rescore", action="store_true", help="score saved replies again")
