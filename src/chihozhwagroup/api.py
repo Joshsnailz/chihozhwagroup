@@ -645,7 +645,7 @@ def do_set_roaming(ctx: Context, args: SetRoaming) -> dict:
 def check_block_sim(ctx: Context, args: LineId) -> dict:
     line = ctx.line(args.line_id)
     if line["status"] == "blocked":
-        return {"no_change": True, "status": "blocked"}
+        return {"no_change": True, "line_status": "blocked"}
     return {
         "summary": f"Block the SIM for {line['phone_number']}. Calls, texts and data stop "
         "working on it straight away."
@@ -658,7 +658,8 @@ def block_stands(ctx: Context, args: LineId) -> bool:
 
 def do_block_sim(ctx: Context, args: LineId) -> dict:
     ctx.db.execute("update mobile_lines set status = 'blocked' where line_id = ?", (args.line_id,))
-    return {"status": "blocked"}
+    # Not called `status`: that key carries "completed" in the reply to the agent.
+    return {"line_status": "blocked"}
 
 
 def sim_fee(ctx: Context, reason: str) -> int:

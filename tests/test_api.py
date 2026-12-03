@@ -582,6 +582,12 @@ def test_blocking_a_sim_stops_the_line(client, db):
         "select status from mobile_lines where line_id = ?", (line["line_id"],)
     ).fetchone()[0]
     assert status == "blocked"
+    # The agent is told "completed", then that nothing more is needed. The line's own
+    # state is under another key, so it cannot hide either word.
+    told = agent.call("block_sim", line_id=line["line_id"]).json()
+    assert (told["status"], told["line_status"]) == ("completed", "blocked")
+    after = agent.call("block_sim", line_id=line["line_id"]).json()
+    assert (after["status"], after["line_status"]) == ("no_change_needed", "blocked")
     refused = agent.call("refresh_network_connection", line_id=line["line_id"])
     assert refused.status_code == 409
     assert refused.json()["error"] == "line_blocked"
