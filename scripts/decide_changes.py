@@ -12,8 +12,10 @@ those files, or a folder of them, and applies the rule:
 - The change must be an improvement.
 
 It stops if a comparison is not on the whole development set and nothing else, if the
-comparisons do not share one baseline (the same folder name and the same run record), if
-a run has no record of what produced it, or if a change appears twice.
+comparisons do not share one baseline (the same folder name, and the same models, inputs
+and settings in its run record; the commits are not compared, since a resumed run gains
+one), if a run has no record of what produced it or a record that does not cover all its
+rows, or if a change appears twice.
 
 The planned changes are the six that can raise the score on the generation questions:
 dense retrieval, hybrid retrieval, reranking, chunking, thinking on, and the strict
@@ -33,6 +35,7 @@ from chihozhwagroup.config import data_path
 
 ALPHA = 0.05
 PLANNED = 6
+RECORDED = ("models", "inputs", "settings")
 NEEDED = ("runs", "run_records", "covers", "questions", "grouped_sign_flip_p")
 
 
@@ -56,16 +59,16 @@ def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
         raise SystemExit(f"The comparisons use different baselines: {sorted(baselines)}.")
     records = [comparison["run_records"] for comparison in comparisons]
     runs = [record[side] for record in records for side in ("a", "b")]
-    if any(run is None or "not_recorded" in run for run in runs):
+    if any(
+        run is None or "not_recorded" in run or any(part not in run for part in RECORDED)
+        for run in runs
+    ):
         raise SystemExit(
             "A run has no run.json, or one that does not cover all its rows, so what "
             "produced it is not known. Run it again in a new folder."
         )
     # The commits are left out: a run folder gains one each time it is resumed.
-    same = ("models", "inputs", "settings")
-    if any(
-        record["a"].get(part) != records[0]["a"].get(part) for record in records for part in same
-    ):
+    if any(record["a"][part] != records[0]["a"][part] for record in records for part in RECORDED):
         raise SystemExit("The baseline's models, inputs or settings differ between comparisons.")
     for name, comparison in zip(names, comparisons, strict=True):
         covers = comparison["covers"]

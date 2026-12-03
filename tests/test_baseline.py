@@ -357,16 +357,18 @@ def test_a_decision_stops_on_comparisons_the_rule_does_not_cover():
         decide([comparison("a", 0.5, 0.0), comparison("a", 0.4, 0.0)], planned=8)
     base = comparison("a", 0.5, 0.0)["run_records"]["a"]
     with pytest.raises(SystemExit, match="models, inputs or settings differ"):
-        changed = {"a": base | {"models": {"m": "2"}}, "b": {}}
+        changed = {"a": base | {"models": {"m": "2"}}, "b": base}
         decide([comparison("a", 0.5, 0.0), comparison("b", 0.5, 0.0, run_records=changed)], 8)
     # A baseline resumed between two comparisons has one more commit and is still the same.
-    resumed = {"a": base | {"commits": ["aaa", "ccc"]}, "b": {}}
+    resumed = {"a": base | {"commits": ["aaa", "ccc"]}, "b": base}
+    with pytest.raises(SystemExit, match="what produced it is not known"):
+        decide([comparison("a", 0.5, 0.0, run_records={"a": {"models": {}}, "b": base})], 8)
     assert (
         len(decide([comparison("a", 0.5, 0.0), comparison("b", 0.5, 0.0, run_records=resumed)], 8))
         == 2
     )
     with pytest.raises(SystemExit, match="does not cover all its rows"):
-        partly = {"a": base, "b": {"not_recorded": "The first 9 rows..."}}
+        partly = {"a": base, "b": base | {"not_recorded": "The first 9 rows..."}}
         decide([comparison("a", 0.5, 0.0, run_records=partly)], planned=8)
     with pytest.raises(SystemExit, match="no run.json"):
         decide([comparison("a", 0.5, 0.0, run_records={"a": None, "b": None})], planned=8)
