@@ -16,8 +16,6 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-import httpx
-
 from chihozhwagroup.ollama import ContextOverflowError, OllamaClient
 from chihozhwagroup.retrieval import Retriever
 from chihozhwagroup.tools import CallStatus, ToolSpec
@@ -77,10 +75,18 @@ class Backend(Protocol):
     def call(self, name: str, arguments: dict[str, Any]) -> tuple[int, dict[str, Any]]: ...
 
 
+class Http(Protocol):
+    """What the backend needs of an HTTP client: httpx's, or FastAPI's test client."""
+
+    def get(self, url: str) -> Any: ...
+
+    def post(self, url: str, *, json: Any, headers: dict[str, str]) -> Any: ...
+
+
 class ApiBackend:
     """Calls the mock customer API as one customer's session. The token stays in here."""
 
-    def __init__(self, http: httpx.Client, token: str) -> None:
+    def __init__(self, http: Http, token: str) -> None:
         self._http, self._token = http, token
 
     def specs(self) -> list[ToolSpec]:
