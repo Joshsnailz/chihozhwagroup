@@ -88,6 +88,23 @@ def test_money_is_read_in_the_forms_people_write_it():
         ({"answer": 30, "answer_text": "30 days"}, "You have 30 days to do it.", True),
         ({"answer": 3, "answer_text": "3"}, "Up to three times.", True),
         ({"answer": ["a", "b"], "answer_text": "a; then b"}, "First a, then b.", None),
+        ({"answer": 24, "answer_text": "24 months"}, "It has a 24-month warranty.", True),
+        ({"answer": "customer", "answer_text": "the customer"}, "You set it in the app.", True),
+        (
+            {"answer": "customer", "answer_text": "the customer"},
+            "It is set automatically by the system.",
+            False,
+        ),
+        (
+            {"type": "compare", "answer": "same", "answer_text": "they are the same"},
+            "Both Cardiff and London have 99% 4G coverage.",
+            True,
+        ),
+        (
+            {"type": "compare", "answer": "same", "answer_text": "they are the same"},
+            "Plymouth has better reception, though both are similar.",
+            False,
+        ),
         (
             {"type": "compare", "answer": "bath", "answer_text": "Bath"},
             "Bath has the better coverage.",

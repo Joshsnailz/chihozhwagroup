@@ -172,6 +172,20 @@ def load_questions(path: Path, subset: str | None, wording: Path | None) -> list
     ]
 
 
+def rescore(args: argparse.Namespace) -> dict:
+    """Score the saved replies again, after a change to the scoring rules. No model is called."""
+    by_id = {q["id"]: q for q in load_questions(args.questions, args.subset, args.wording)}
+    results = args.out / "results.jsonl"
+    rows = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
+    rows = [row | score(by_id[row["id"]], row["action"], row.get("reply", "")) for row in rows]
+    results.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"
+    )
+    summary = {"model": args.model, "num_ctx": NUM_CTX, "top_k": TOP_K} | summarise(rows)
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
 def run(args: argparse.Namespace) -> dict:
     questions = load_questions(args.questions, args.subset, args.wording)
     if args.limit:
@@ -217,7 +231,9 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--model", default=MODEL)
     parser.add_argument("--base-url", default="http://localhost:11434")
-    print(json.dumps(run(parser.parse_args()), indent=2))
+    parser.add_argument("--rescore", action="store_true", help="score saved replies again")
+    args = parser.parse_args()
+    print(json.dumps((rescore if args.rescore else run)(args), indent=2))
 
 
 if __name__ == "__main__":

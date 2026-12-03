@@ -54,8 +54,24 @@ def amounts_in_pence(text: str) -> set[int]:
 
 
 def words(text: str) -> list[str]:
+    """Lower-case words, numbers as digits, plurals as singulars: `24-month` is `24 months`."""
     tokens = re.findall(r"[a-z0-9]+(?:\.\d+)?", text.lower().replace(",", ""))
-    return [NUMBER_WORDS.get(token, token) for token in tokens]
+    tokens = [NUMBER_WORDS.get(token, token) for token in tokens]
+    return [
+        t[:-1] if len(t) > 3 and t.endswith("s") and not t.endswith("ss") else t for t in tokens
+    ]
+
+
+# Who carries something out, as the key puts it and as a reply to a customer puts it.
+ACTORS = {
+    "the customer": r"\byou(rself)? (need|have|do|can|are|must|should|pay|set|switch|send|make|"
+    r"change|enter|scan|call|download|request|get|turn)\b|\byourself\b|\bthe customer\b",
+    "a support agent": r"\b(an?|the|our|support) agents?\b|\bwe (can|will|do|need)\b|\bour team\b",
+    "the system, automatically": r"\bautomatic(ally)?\b|\bby itself\b|\bthe system\b",
+}
+COMPARATIVES = (
+    r"\b(better|more|bigger|larger|cheaper|faster|longer|shorter|lower|higher|stronger)\b"
+)
 
 
 def yes_or_no(reply: str) -> bool | None:
@@ -79,11 +95,15 @@ def matches(question: dict, reply: str) -> bool | None:
     lowered = reply.lower()
     if question["type"] == "compare":
         if answer == "same":
-            return bool(re.search(r"\b(same|equal|identical|no difference|neither)\b", lowered))
+            same = re.search(r"\b(same|equal|identical|no difference|neither|both)\b", lowered)
+            return bool(same) and not re.search(COMPARATIVES, lowered)
         return text.lower() in lowered and not re.search(r"\b(same|equal)\b", lowered)
     if "£" in text or re.fullmatch(r"\d+p", text) or text == "free":
         wanted = amounts_in_pence(text)
         return bool(wanted) and wanted <= amounts_in_pence(reply)
+    if text in ACTORS:
+        said_by = [actor for actor, pattern in ACTORS.items() if re.search(pattern, lowered)]
+        return said_by == [text]
     said = words(reply)
     return all(token in said for token in words(text) if token not in ("the", "a", "an"))
 
