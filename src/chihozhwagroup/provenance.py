@@ -7,7 +7,9 @@ commit is recorded and not compared, since code may be committed while a long ru
 """
 
 import hashlib
+import importlib.metadata
 import json
+import platform
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,77 @@ def model_digests(names: list[str], base_url: str) -> dict[str, str]:
     if missing:
         raise SystemExit(f"Ollama does not have: {', '.join(missing)}. Pull it first.")
     return {name: held[name] for name in names}
+
+
+def environment(base_url: str, models: dict[str, str]) -> dict[str, Any]:
+    """What the run ran on. Recorded, and not compared on a resume."""
+    tags = httpx.get(f"{base_url}/api/tags", timeout=30).json()["models"]
+    return {
+        "python": platform.python_version(),
+        "ollama": httpx.get(f"{base_url}/api/version", timeout=30).json().get("version"),
+        "quantisation": {
+            model["name"]: model.get("details", {}).get("quantization_level")
+            for model in tags
+            if model["name"] in models or model["name"].removesuffix(":latest") in models
+        },
+        "packages": {
+            name: importlib.metadata.version(name) for name in ("httpx", "bm25s", "numpy")
+        },
+    }
+
+
+def mark_rescored(out_dir: Path, name: str = "run.json") -> dict[str, Any] | None:
+    """Note in the run's record that its rows were scored again by the rules at this commit.
+
+    The rows are still the run's; the scores no longer come from the commit that made
+    them. The note lives in the record so that a comparison of two runs carries it.
+    """
+    file = out_dir / name
+    if not file.exists():
+        return None
+    made = json.loads(file.read_text(encoding="utf-8"))
+    # The last entry is the code the scores now come from, so a repeat moves to the end.
+    now = commit()
+    made["rescored_at"] = [mark for mark in made.get("rescored_at", []) if mark != now] + [now]
+    file.write_text(json.dumps(made, indent=2) + "\n", encoding="utf-8")
+    return made
+
+
+def subject_of(out_dir: Path) -> tuple[str, str]:
+    """The model and retriever a run was made with, from the run and not the command line.
+
+    A finished run has them in its summary. One that was cut off has only its record,
+    where the model under test is the first one listed.
+    """
+    for name in ("summary.json", "run.json"):
+        file = out_dir / name
+        if not file.exists():
+            continue
+        made = json.loads(file.read_text(encoding="utf-8"))
+        if name == "summary.json" and "model" in made and "retriever" in made:
+            return made["model"], made["retriever"]
+        if name == "run.json" and made.get("models") and "retriever" in made.get("settings", {}):
+            return next(iter(made["models"])), made["settings"]["retriever"]
+    raise SystemExit(f"{out_dir} has no summary or record that names its model and retriever.")
+
+
+def same_input(out_dir: Path, name: str, path: Path) -> None:
+    """Stop if a file differs from the one the run's record says it was made from."""
+    file = out_dir / "run.json"
+    if not file.exists():
+        return
+    recorded = json.loads(file.read_text(encoding="utf-8")).get("inputs", {}).get(name)
+    if recorded != file_hash(path):
+        raise SystemExit(f"{path} is not the {name} file this run was made from.")
+
+
+def replace_rows(path: Path, rows: list[dict[str, Any]]) -> None:
+    """Rewrite a rows file whole or not at all: it may be the only copy of a run."""
+    fresh = path.with_name(path.name + ".rewriting")
+    fresh.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"
+    )
+    fresh.replace(path)
 
 
 def commit() -> str | None:
@@ -67,6 +140,7 @@ def record(
     settings: dict[str, Any],
     rows_already: int = 0,
     name: str = "run.json",
+    base_url: str | None = None,
 ) -> dict[str, Any]:
     """Write the run's record, or check it against the one already there.
 
@@ -105,6 +179,17 @@ def record(
     if file.exists() and "not_recorded" in earlier:
         made["not_recorded"] = earlier["not_recorded"]
     made["commits"] = list(dict.fromkeys(commits))
+    # One entry for each distinct setup the run has seen, as with the commits: a run
+    # resumed after an upgrade shows both.
+    setups = list(earlier.get("environments", [])) if file.exists() else []
+    if base_url:
+        now = environment(base_url, models)
+        if now not in setups:
+            setups.append(now)
+    if setups:
+        made["environments"] = setups
+    if file.exists() and "rescored_at" in earlier:
+        made["rescored_at"] = earlier["rescored_at"]
     out_dir.mkdir(parents=True, exist_ok=True)
     file.write_text(json.dumps(made, indent=2) + "\n", encoding="utf-8")
     return made

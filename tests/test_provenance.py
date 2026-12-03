@@ -82,3 +82,54 @@ def test_two_records_can_share_a_folder_under_different_names(tmp_path):
     provenance.record(tmp_path, models={"a": "1"}, inputs={}, settings={})
     provenance.record(tmp_path, models={"b": "2"}, inputs={}, settings={}, name="judge.json")
     assert (tmp_path / "run.json").exists() and (tmp_path / "judge.json").exists()
+
+
+def test_a_rescore_is_noted_in_the_record_and_kept_when_the_run_resumes(tmp_path, monkeypatch):
+    assert provenance.mark_rescored(tmp_path) is None
+    monkeypatch.setattr(provenance, "commit", lambda: "aaa")
+    provenance.record(tmp_path, models={}, inputs={}, settings={})
+    monkeypatch.setattr(provenance, "commit", lambda: "bbb")
+    assert provenance.mark_rescored(tmp_path)["rescored_at"] == ["bbb"]
+    again = provenance.record(tmp_path, models={}, inputs={}, settings={})
+    assert again["rescored_at"] == ["bbb"]
+    assert json.loads((tmp_path / "run.json").read_text())["rescored_at"] == ["bbb"]
+    # The last entry is always the code the scores now come from.
+    monkeypatch.setattr(provenance, "commit", lambda: "ccc")
+    provenance.mark_rescored(tmp_path)
+    monkeypatch.setattr(provenance, "commit", lambda: "bbb")
+    assert provenance.mark_rescored(tmp_path)["rescored_at"] == ["ccc", "bbb"]
+
+
+def test_the_record_holds_what_the_run_ran_on(tmp_path, monkeypatch):
+    answers = {
+        "/api/tags": {
+            "models": [{"name": "subject:8b", "details": {"quantization_level": "Q4_K_M"}}]
+        },
+        "/api/version": {"version": "0.21.0"},
+    }
+
+    class Reply:
+        def __init__(self, body):
+            self.body = body
+
+        def json(self):
+            return self.body
+
+    monkeypatch.setattr(
+        provenance.httpx, "get", lambda url, timeout: Reply(answers[url.removeprefix("http://x")])
+    )
+    made = provenance.record(
+        tmp_path, models={"subject:8b": "1"}, inputs={}, settings={}, base_url="http://x"
+    )
+    assert made["environments"][0]["ollama"] == "0.21.0"
+    assert made["environments"][0]["quantisation"] == {"subject:8b": "Q4_K_M"}
+    assert made["environments"][0]["python"]
+    # A resume that does not ask Ollama again keeps what was recorded, and one on a
+    # different Ollama adds to it.
+    quiet = provenance.record(tmp_path, models={"subject:8b": "1"}, inputs={}, settings={})
+    assert quiet["environments"] == made["environments"]
+    answers["/api/version"] = {"version": "0.22.0"}
+    later = provenance.record(
+        tmp_path, models={"subject:8b": "1"}, inputs={}, settings={}, base_url="http://x"
+    )
+    assert [setup["ollama"] for setup in later["environments"]] == ["0.21.0", "0.22.0"]
