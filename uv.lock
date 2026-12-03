@@ -697,7 +697,9 @@ dependencies = [
     { name = "jsonschema" },
     { name = "numpy" },
     { name = "onnxruntime" },
+    { name = "opentelemetry-exporter-otlp-proto-http" },
     { name = "opentelemetry-sdk" },
+    { name = "pdfplumber" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "pystemmer" },
@@ -708,7 +710,6 @@ dependencies = [
 [package.dev-dependencies]
 data = [
     { name = "faker" },
-    { name = "pdfplumber" },
     { name = "reportlab" },
 ]
 dev = [
@@ -748,7 +749,9 @@ requires-dist = [
     { name = "jsonschema", specifier = ">=4.23" },
     { name = "numpy", specifier = ">=2.5" },
     { name = "onnxruntime", specifier = ">=1.32" },
+    { name = "opentelemetry-exporter-otlp-proto-http", specifier = ">=1.45" },
     { name = "opentelemetry-sdk", specifier = ">=1.45" },
+    { name = "pdfplumber", specifier = ">=0.11" },
     { name = "pydantic", specifier = ">=2.14" },
     { name = "pydantic-settings", specifier = ">=2.16" },
     { name = "pystemmer", specifier = ">=3.1" },
@@ -759,7 +762,6 @@ requires-dist = [
 [package.metadata.requires-dev]
 data = [
     { name = "faker" },
-    { name = "pdfplumber", specifier = ">=0.11" },
     { name = "reportlab", specifier = ">=5.1" },
 ]
 dev = [

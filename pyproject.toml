@@ -12,7 +12,9 @@ dependencies = [
     "jsonschema>=4.23",
     "numpy>=2.5",
     "onnxruntime>=1.32",
+    "opentelemetry-exporter-otlp-proto-http>=1.45",
     "opentelemetry-sdk>=1.45",
+    "pdfplumber>=0.11",
     "pydantic>=2.14",
     "pydantic-settings>=2.16",
     "pystemmer>=3.1",
@@ -33,7 +35,6 @@ dev = [
 ]
 data = [
     "faker",
-    "pdfplumber>=0.11",
     "reportlab>=5.1",
 ]
 eval = [

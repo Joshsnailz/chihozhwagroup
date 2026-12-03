@@ -19,7 +19,7 @@ jobs:
       - name: System libraries
         run: sudo apt-get update && sudo apt-get install -y libportaudio2
       - name: Install
-        run: uv sync --locked
+        run: uv sync --locked --all-groups
       - name: Lint
         run: uv run ruff check . && uv run ruff format --check .
       - name: Types
