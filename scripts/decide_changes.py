@@ -55,10 +55,18 @@ def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
     if len(baselines) > 1:
         raise SystemExit(f"The comparisons use different baselines: {sorted(baselines)}.")
     records = [comparison["run_records"] for comparison in comparisons]
-    if any(record["a"] is None or record["b"] is None for record in records):
-        raise SystemExit("A run has no run.json, so what produced it is not known. Run it again.")
-    if any(record["a"] != records[0]["a"] for record in records):
-        raise SystemExit("The baseline's run record differs between comparisons.")
+    runs = [record[side] for record in records for side in ("a", "b")]
+    if any(run is None or "not_recorded" in run for run in runs):
+        raise SystemExit(
+            "A run has no run.json, or one that does not cover all its rows, so what "
+            "produced it is not known. Run it again in a new folder."
+        )
+    # The commits are left out: a run folder gains one each time it is resumed.
+    same = ("models", "inputs", "settings")
+    if any(
+        record["a"].get(part) != records[0]["a"].get(part) for record in records for part in same
+    ):
+        raise SystemExit("The baseline's models, inputs or settings differ between comparisons.")
     for name, comparison in zip(names, comparisons, strict=True):
         covers = comparison["covers"]
         if covers["development_questions"] != covers["of"] or covers["other_questions"]:
@@ -87,9 +95,10 @@ def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
 def files(given: list[Path]) -> list[Path]:
     found: list[Path] = []
     for path in given:
-        found += sorted(path.glob("compare-*.json")) if path.is_dir() else [path]
-    if not found:
-        raise SystemExit("No compare-*.json file was found there.")
+        inside = sorted(path.glob("compare-*.json")) if path.is_dir() else [path]
+        if not inside:
+            raise SystemExit(f"No compare-*.json file was found in {path}.")
+        found += inside
     return found
 
 

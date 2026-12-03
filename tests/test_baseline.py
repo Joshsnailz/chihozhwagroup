@@ -312,7 +312,10 @@ def comparison(change: str, p: float, difference: float, **other) -> dict:
     return {
         "runs": {"a": "baseline", "b": change},
         "covers": {"development_questions": 3500, "of": 3500, "other_questions": 0},
-        "run_records": {"a": {"commits": ["aaa"]}, "b": {"commits": ["bbb"]}},
+        "run_records": {
+            "a": {"models": {"m": "1"}, "inputs": {}, "settings": {}, "commits": ["aaa"]},
+            "b": {"models": {"m": "1"}, "inputs": {}, "settings": {}, "commits": ["bbb"]},
+        },
         "questions": 3400,
         "grouped_sign_flip_p": p,
         "difference_b_minus_a": difference,
@@ -352,9 +355,19 @@ def test_a_decision_stops_on_comparisons_the_rule_does_not_cover():
         decide([comparison("a", 0.5, 0.0), other], planned=8)
     with pytest.raises(SystemExit, match="more than one comparison"):
         decide([comparison("a", 0.5, 0.0), comparison("a", 0.4, 0.0)], planned=8)
-    with pytest.raises(SystemExit, match="record differs"):
-        other = comparison("b", 0.5, 0.0, run_records={"a": {"commits": ["zzz"]}, "b": {}})
-        decide([comparison("a", 0.5, 0.0), other], planned=8)
+    base = comparison("a", 0.5, 0.0)["run_records"]["a"]
+    with pytest.raises(SystemExit, match="models, inputs or settings differ"):
+        changed = {"a": base | {"models": {"m": "2"}}, "b": {}}
+        decide([comparison("a", 0.5, 0.0), comparison("b", 0.5, 0.0, run_records=changed)], 8)
+    # A baseline resumed between two comparisons has one more commit and is still the same.
+    resumed = {"a": base | {"commits": ["aaa", "ccc"]}, "b": {}}
+    assert (
+        len(decide([comparison("a", 0.5, 0.0), comparison("b", 0.5, 0.0, run_records=resumed)], 8))
+        == 2
+    )
+    with pytest.raises(SystemExit, match="does not cover all its rows"):
+        partly = {"a": base, "b": {"not_recorded": "The first 9 rows..."}}
+        decide([comparison("a", 0.5, 0.0, run_records=partly)], planned=8)
     with pytest.raises(SystemExit, match="no run.json"):
         decide([comparison("a", 0.5, 0.0, run_records={"a": None, "b": None})], planned=8)
     with pytest.raises(SystemExit, match="Write it again"):
@@ -402,9 +415,12 @@ def test_a_folder_of_comparisons_is_read_and_an_empty_one_stops(tmp_path):
     module = script("decide_changes")
     with pytest.raises(SystemExit, match="No compare"):
         module.files([tmp_path])
+    (tmp_path / "empty").mkdir()
     for name in ("compare-b.json", "compare-a.json", "other.json"):
         (tmp_path / name).write_text("{}")
     assert [file.name for file in module.files([tmp_path])] == ["compare-a.json", "compare-b.json"]
+    with pytest.raises(SystemExit, match="empty"):
+        module.files([tmp_path / "compare-a.json", tmp_path / "empty"])
     assert module.decide([comparison("x", 0.0001, 0.03)], module.PLANNED)["x"] == {
         "baseline": "baseline",
         "questions_scored_in_both": 3400,
