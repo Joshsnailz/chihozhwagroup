@@ -446,6 +446,7 @@ def write(args: argparse.Namespace) -> None:
         },
         rows_already=len(done),
         name="write.json",
+        base_url=args.base_url,
     )
     client = OllamaClient(
         args.writer, num_ctx=NUM_CTX, temperature=TEMPERATURE, base_url=args.base_url
@@ -474,6 +475,7 @@ def check(args: argparse.Namespace) -> None:
         settings={"num_ctx": NUM_CTX},
         rows_already=len(done),
         name="check.json",
+        base_url=args.base_url,
     )
     client = OllamaClient(args.checker, num_ctx=NUM_CTX, base_url=args.base_url)
     with out.open("a", encoding="utf-8") as handle:

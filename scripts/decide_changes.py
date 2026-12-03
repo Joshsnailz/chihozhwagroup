@@ -14,8 +14,8 @@ those files, or a folder of them, and applies the rule:
 It stops if a comparison is not on the whole development set and nothing else, if the
 comparisons do not share one baseline (the same folder name, and the same models, inputs
 and settings in its run record; the commits are not compared, since a resumed run gains
-one), if a run has no record of what produced it or a record that does not cover all its
-rows, or if a change appears twice.
+one), if a run has no record of what produced it, a record that does not cover all its
+rows, or a record without its models, inputs or settings, or if a change appears twice.
 
 The planned changes are the six that can raise the score on the generation questions:
 dense retrieval, hybrid retrieval, reranking, chunking, thinking on, and the strict
@@ -64,8 +64,9 @@ def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
         for run in runs
     ):
         raise SystemExit(
-            "A run has no run.json, or one that does not cover all its rows, so what "
-            "produced it is not known. Run it again in a new folder."
+            "A run has no run.json, or one that does not cover all its rows, or one "
+            "without its models, inputs or settings, so what produced it is not known. "
+            "Run it again in a new folder."
         )
     # The commits are left out: a run folder gains one each time it is resumed.
     if any(record["a"][part] != records[0]["a"][part] for record in records for part in RECORDED):

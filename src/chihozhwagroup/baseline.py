@@ -216,12 +216,10 @@ def rescore(args: argparse.Namespace) -> dict:
     results = args.out / "results.jsonl"
     rows = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
     rows = [row | score(by_id[row["id"]], row["action"], row.get("reply", "")) for row in rows]
-    results.write_text(
-        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"
-    )
-    record = args.out / "run.json"
-    made = json.loads(record.read_text(encoding="utf-8")) if record.exists() else None
-    # The replies are the run's; the scores are from the rules at this commit.
+    provenance.replace_rows(results, rows)
+    # The replies are the run's; the scores are from the rules at this commit. The note
+    # goes in run.json, which is what a comparison of two runs reads.
+    made = provenance.mark_rescored(args.out)
     summary = (
         settings(args)
         | {"produced_by": made, "rescored_at_commit": provenance.commit()}
@@ -251,6 +249,7 @@ def run(args: argparse.Namespace) -> dict:
         | ({"wording": args.wording} if args.wording else {}),
         rows_already=len(done),
         settings=settings(args) | {"subset": args.subset, "limit": args.limit, "seed": 0},
+        base_url=args.base_url,
     )
     index = make_retriever(args.retriever, args.kb, args.base_url)
     # The answer key is opened only here, after retrieval, to score what was retrieved.

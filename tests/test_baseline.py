@@ -469,6 +469,8 @@ def test_rescoring_keeps_the_run_record_and_says_it_was_rescored(tmp_path, monke
         top_k=5,
     )
     summary = baseline.rescore(args)
-    assert summary["produced_by"] == {"models": {"m": "1"}, "commits": ["old"]}
+    made = {"models": {"m": "1"}, "commits": ["old"], "rescored_at": ["abc"]}
+    assert summary["produced_by"] == made
+    assert json.loads((out / "run.json").read_text()) == made
     assert summary["rescored_at_commit"] == "abc"
     assert json.loads((out / "results.jsonl").read_text())["correct"] is True
