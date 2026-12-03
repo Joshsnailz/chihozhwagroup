@@ -21,7 +21,7 @@ from typing import Any
 
 from chihozhwagroup.ollama import ContextOverflowError, OllamaClient
 from chihozhwagroup.questions import DocumentIndex
-from chihozhwagroup.retrieval import Hit, KeywordIndex
+from chihozhwagroup.retrieval import RETRIEVERS, Hit, Retriever, make_retriever
 from chihozhwagroup.scoring import ACTIONS, score
 
 MODEL = "qwen3:8b"
@@ -91,9 +91,15 @@ def messages(question: str, hits: list[Hit], system: str = SYSTEM) -> list[dict[
     ]
 
 
-def answer(client: OllamaClient, index: KeywordIndex, question: dict, system: str = SYSTEM) -> dict:
+def answer(
+    client: OllamaClient,
+    index: Retriever,
+    question: dict,
+    system: str = SYSTEM,
+    top_k: int = TOP_K,
+) -> dict:
     """Retrieve, ask the model once, and score. Nothing is retried."""
-    hits = index.search(question["text"], TOP_K)
+    hits = index.search(question["text"], top_k)
     row: dict[str, Any] = {
         "id": question["id"],
         "type": question["type"],
@@ -193,7 +199,13 @@ def load_questions(path: Path, subset: str | None, wording: Path | None) -> list
 
 
 def settings(args: argparse.Namespace) -> dict:
-    return {"model": args.model, "prompt": args.prompt, "num_ctx": NUM_CTX, "top_k": TOP_K}
+    return {
+        "model": args.model,
+        "prompt": args.prompt,
+        "retriever": args.retriever,
+        "num_ctx": NUM_CTX,
+        "top_k": args.top_k,
+    }
 
 
 def rescore(args: argparse.Namespace) -> dict:
@@ -221,7 +233,7 @@ def run(args: argparse.Namespace) -> dict:
         if results.exists()
         else set()
     )
-    index = KeywordIndex(args.kb)
+    index = make_retriever(args.retriever, args.kb, args.base_url)
     # The answer key is opened only here, after retrieval, to score what was retrieved.
     manifest = [
         json.loads(line)
@@ -233,7 +245,7 @@ def run(args: argparse.Namespace) -> dict:
         for position, question in enumerate(questions, 1):
             if question["id"] in done:
                 continue
-            row = answer(client, index, question, PROMPTS[args.prompt])
+            row = answer(client, index, question, PROMPTS[args.prompt], args.top_k)
             row |= retrieval_measures(question, row["retrieved"], relevance)
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
             handle.flush()
@@ -254,6 +266,8 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--prompt", choices=sorted(PROMPTS), default="baseline")
+    parser.add_argument("--retriever", choices=RETRIEVERS, default="keyword")
+    parser.add_argument("--top-k", type=int, default=TOP_K)
     parser.add_argument("--model", default=MODEL)
     parser.add_argument("--base-url", default="http://localhost:11434")
     parser.add_argument("--rescore", action="store_true", help="score saved replies again")

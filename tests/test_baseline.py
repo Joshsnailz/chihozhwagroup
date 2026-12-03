@@ -4,12 +4,13 @@ import json
 from pathlib import Path
 
 import httpx
+import numpy as np
 import pytest
 
 from chihozhwagroup import baseline, kb
 from chihozhwagroup.ollama import OllamaClient
 from chihozhwagroup.questions import DocumentIndex
-from chihozhwagroup.retrieval import KeywordIndex
+from chihozhwagroup.retrieval import DenseIndex, Embedder, HybridIndex, KeywordIndex
 from chihozhwagroup.scoring import amounts_in_pence, matches, score
 
 FACTS = Path(__file__).parent.parent / "facts"
@@ -229,3 +230,48 @@ def test_two_runs_are_compared_on_their_discordant_pairs():
     assert module.mcnemar_exact(2, 9) == pytest.approx(0.0654, abs=1e-4)
     assert module.mcnemar_exact(0, 0) == 1.0
     assert module.mcnemar_exact(5, 5) == 1.0
+
+
+def embeds_by_words(seen: list[dict]) -> httpx.MockTransport:
+    """A stand-in embedding model: one dimension per word of a small vocabulary."""
+    vocabulary = ["unlimited", "roaming", "fibre", "refund", "warranty", "voicemail"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        rows = [[text.lower().count(word) + 0.01 for word in vocabulary] for text in body["input"]]
+        return httpx.Response(200, json={"embeddings": rows})
+
+    return httpx.MockTransport(handler)
+
+
+def test_dense_search_is_exact_cosine_and_its_cache_is_reused(index, tmp_path):
+    seen: list[dict] = []
+    embedder = Embedder(transport=embeds_by_words(seen))
+    dense = DenseIndex(index, embedder, tmp_path)
+    assert dense.matrix.shape == (len(index.paths), 6)
+    assert np.allclose(np.linalg.norm(dense.matrix, axis=1), 1.0, atol=1e-5)
+    assert seen[0]["truncate"] is False
+    assert seen[0]["input"][0].startswith("search_document: ")
+    calls = len(seen)
+    hits = dense.search("voicemail", 5)
+    assert seen[-1]["input"] == ["search_query: voicemail"]
+    assert all("voicemail" in hit.text.lower() for hit in hits)
+    assert hits[0].score >= hits[-1].score
+    again = DenseIndex(index, embedder, tmp_path)
+    assert len(seen) == calls + 1
+    assert np.array_equal(again.matrix, dense.matrix)
+
+
+def test_fusion_ranks_a_document_found_by_both_above_one_found_by_either(index, tmp_path):
+    dense = DenseIndex(index, Embedder(transport=embeds_by_words([])), tmp_path)
+    hybrid = HybridIndex(index, dense, depth=20)
+    query = "How long are voicemail messages kept?"
+    by_keyword = [hit.path for hit in index.search(query, 20)]
+    by_dense = [hit.path for hit in dense.search(query, 20)]
+    fused = hybrid.search(query, 5)
+    assert len(fused) == 5
+    in_both = set(by_keyword) & set(by_dense)
+    assert in_both
+    assert fused[0].path in in_both
+    assert fused[0].score <= 2 / 61
