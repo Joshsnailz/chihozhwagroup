@@ -307,3 +307,19 @@ def test_the_index_gives_the_same_relevant_documents_as_the_plain_function(retri
     index = DocumentIndex(documents)
     for question in retrieval[::150]:
         assert index.relevant(question["needs"]) == relevant_documents(question["needs"], documents)
+
+
+def test_every_policy_fact_asked_about_has_its_own_question():
+    from chihozhwagroup.policy_questions import POLICY_ACTOR_QUESTIONS, POLICY_QUESTIONS
+    from chihozhwagroup.questions import TEAM_PARAMETERS
+
+    bank = Bank(load_all(FACTS))
+    wanted = {
+        f"{policy.id}.{name}"
+        for policy in bank.kinds["policy"]
+        for name in bank.site.fields(policy)
+        if name != "actioned_by" and name not in TEAM_PARAMETERS
+    }
+    assert set(POLICY_QUESTIONS) == wanted
+    assert all(text.endswith("?") for text in POLICY_QUESTIONS.values())
+    assert set(POLICY_ACTOR_QUESTIONS) == {policy.id for policy in bank.kinds["policy"]}

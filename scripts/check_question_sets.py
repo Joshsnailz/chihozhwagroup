@@ -24,6 +24,8 @@ Then:
     uv run python scripts/check_question_sets.py --out check.json --show 20
 
 `--show N` prints N questions with their top results, to be read by eye.
+`--retrieval FILE` measures another file of questions against the same documents, for
+example the reworded questions written by `chihozhwagroup.rewording`.
 """
 
 import argparse
@@ -213,6 +215,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--kb", type=Path, default=Path("data/kb"))
     parser.add_argument("--questions", type=Path, default=Path("data/questions"))
+    parser.add_argument("--retrieval", type=Path, help="questions to rank documents for")
     parser.add_argument("--out", type=Path, help="write the full result here as JSON")
     parser.add_argument("--show", type=int, default=0)
     parser.add_argument("--seed", type=int, default=1)
@@ -224,7 +227,10 @@ def main() -> None:
             "content_sha256"
         ],
         "retrieval": retrieval_check(
-            args.kb, rows(args.questions / "retrieval.jsonl"), args.show, args.seed
+            args.kb,
+            rows(args.retrieval or args.questions / "retrieval.jsonl"),
+            args.show,
+            args.seed,
         ),
         "chance": chance_check(rows(args.questions / "generation.jsonl")),
     }

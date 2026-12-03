@@ -301,7 +301,8 @@ class Site:
             if last.endswith("_hour"):
                 return "midnight" if value in (0, 24) else f"{value}:00"
             for suffix, unit in UNITS.items():
-                if last.endswith(suffix):
+                # `free_moves_per_12_months` is a count in a period, not a length of time.
+                if last.endswith(suffix) and "_per_" not in last:
                     return f"{value} {unit}{'' if value == 1 else 's'}"
             return str(value)
         if last in ("starts_on", "ends_on"):
@@ -385,22 +386,20 @@ class Site:
                 if "." in name:
                     steps = {step.id: step.instruction for step in entity.steps}  # type: ignore[attr-defined]
                     subject = f'{entity.name}, step "{steps[name.split(".")[0]]}"'
-                value = self.value(entity, name)
+                # A heading and the answer, not a question and the answer: a page whose
+                # heading repeats the customer's question is found by its wording alone.
                 if last == "step_order":
-                    question = f"What are the steps for {entity.name}, in order?"
-                elif isinstance(value, bool):
-                    question = f"{subject}: {label(name)}?"
+                    heading = f"{entity.name}: the steps in order"
                 elif last == "actioned_by":
-                    question = f"{subject}: who carries this out?"
+                    heading = f"{subject}: who carries this out"
                 elif last == "tool":
-                    question = f"{subject}: which tool does the agent use?"
+                    heading = f"{subject}: the agent's tool"
                 else:
-                    question = f"What is the {label(name)} for {subject}?"
-                doc = Doc(slug, "faqs", "text", question)
+                    heading = f"{subject}: {label(name)}"
+                doc = Doc(slug, "faqs", "text", heading)
                 doc.audience = "agent" if last == "tool" else "customer"
                 shown = self.say(doc, kind, entity, name)
-                doc.p(f"Q: {question}")
-                doc.p(f"A: {shown[0].upper() + shown[1:]}.")
+                doc.p(f"{shown[0].upper() + shown[1:]}.")
                 yield doc
 
     def available_in(self, town: Entity, doc: Doc | None = None) -> list[Entity]:

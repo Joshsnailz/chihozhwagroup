@@ -36,6 +36,11 @@ from typing import Any
 from chihozhwagroup.facts import Entity, Facts, load_all
 from chihozhwagroup.kb import Site, label, long_date, money
 from chihozhwagroup.mockdata import facts_hash
+from chihozhwagroup.policy_questions import (
+    ACTOR_CHOICE,
+    POLICY_ACTOR_QUESTIONS,
+    POLICY_QUESTIONS,
+)
 
 DEFAULT_SEED = 20261201
 HELD_OUT_PERCENT = 30
@@ -61,6 +66,8 @@ SHARES = {
 # These types pair things up, so they could supply any number of questions (every phone
 # against every other phone). They are held to their share so they do not swamp the set.
 CAPPED = ("eligibility", "compute", "compare")
+# Yes/no types where each answer is given equal room, so always saying yes scores half.
+BALANCED = ("eligibility",)
 STYLES = {"plain": 40, "casual": 20, "context": 20, "terse": 20}
 GREETINGS = ("Hi, ", "Hello. ", "Hey, quick question. ", "Morning! ", "Hi there, ")
 CONTEXTS = (
@@ -71,7 +78,7 @@ CONTEXTS = (
     "I couldn't find this in the app. ",
     "Before I decide anything: ",
 )
-MAX_WORDINGS_OF_ONE_QUESTION = 3
+MAX_WORDINGS_OF_ONE_QUESTION = 4
 # Words that lose their capital after "Hi, ". A product name at the start keeps its own.
 OPENING_WORDS = frozenset(
     [
@@ -318,20 +325,6 @@ WORDINGS: dict[tuple[str, str], tuple[str, ...]] = {
         "What's the resolution target for a {n} ticket?",
     ),
 }
-POLICY_VALUE = (
-    "{n}: what is the {l}?",
-    "What's the {l} for {nl}?",
-    "I have a question about {nl}. What is the {l}?",
-)
-POLICY_YES_NO = (
-    "{n}: {l}, yes or no?",
-    "About {nl}. Is this right: {l}?",
-    "Can you confirm, for {nl}: {l}?",
-)
-POLICY_ACTOR = (
-    "{n}: who carries this out?",
-    "Who deals with this, me, an agent, or is it automatic: {nl}?",
-)
 TEAM_PARAMETERS = ("handed_to", "set_up_by", "done_by")
 # What a customer says when the right response is to hand over to a team of people.
 HAND_OFF = {
@@ -567,11 +560,9 @@ class Bank:
                 if kind != "policy":
                     wordings = WORDINGS[(kind, name)]
                 elif name == "actioned_by":
-                    wordings = POLICY_ACTOR
-                elif isinstance(value, bool):
-                    wordings = POLICY_YES_NO
+                    wordings = (f"{POLICY_ACTOR_QUESTIONS[entity.id]}: {ACTOR_CHOICE}?",)
                 else:
-                    wordings = POLICY_VALUE
+                    wordings = (POLICY_QUESTIONS[f"{entity.id}.{name}"],)
                 for wording in wordings:
                     yield Question(
                         key=f"lookup:{kind}.{entity.id}.{name}",
@@ -1013,10 +1004,17 @@ class Bank:
                     )
                 latest = max(c.changed_on for c in entity.changes if c.field == change.field)
                 if change.changed_on == latest:
-                    for text in (
-                        f"When did the {label(change.field)} of {entity.name} last change?",
-                        f"On what date did {entity.name} last change its {label(change.field)}?",
-                    ):
+                    if change.field == "open_to_new_customers":
+                        dated: tuple[str, ...] = (
+                            f"On what date did {entity.name} last open or close to new customers?",
+                            f"When did {entity.name} last open or close to new customers?",
+                        )
+                    else:
+                        dated = (
+                            f"When did the {label(change.field)} of {entity.name} last change?",
+                            f"On what date did {entity.name} last change its {label(change.field)}?",
+                        )
+                    for text in dated:
                         yield Question(
                             f"changed-on:{atom}",
                             "history",
@@ -1119,11 +1117,47 @@ def styled(text: str, style: str, rng: random.Random) -> str:
     return text
 
 
-def choose(pool: list[Question], total: int, shares: dict[str, float], rng: random.Random) -> list:
-    """Pick `total` questions, as (question, style), spread over types and over facts."""
+def family(question: Question) -> str:
+    """The type and, within it, the kind of question: `eligibility/available`."""
+    return f"{question.type}/{question.key.split(':')[0]}"
+
+
+def balanced(pool: list[Question], rng: random.Random) -> list[Question]:
+    """Drop yes/no questions until each type in `BALANCED` has as many of one as the other."""
+    kept = [q for q in pool if q.type not in BALANCED]
+    by_answer: dict[tuple[str, Any], list[str]] = {}
+    for question in pool:
+        if question.type in BALANCED:
+            keys = by_answer.setdefault((question.type, question.answer), [])
+            if question.key not in keys:
+                keys.append(question.key)
+    allowed: set[str] = set()
+    for kind in BALANCED:
+        answers = [keys for (name, _), keys in sorted(by_answer.items()) if name == kind]
+        room = min(len(keys) for keys in answers) if len(answers) > 1 else 0
+        for keys in answers:
+            allowed |= set(rng.sample(sorted(keys), room))
+    return kept + [q for q in pool if q.type in BALANCED and q.key in allowed]
+
+
+def choose(
+    pool: list[Question],
+    total: int,
+    shares: dict[str, float],
+    rng: random.Random,
+    by_family: bool = False,
+) -> list:
+    """Pick `total` questions, as (question, style), spread over types and over facts.
+
+    `shares` is by type, or by family when `by_family` is set.
+    """
+
+    def group(question: Question) -> str:
+        return family(question) if by_family else question.type
+
     by_type: dict[str, list[Question]] = {}
     for question in sorted(pool, key=lambda q: (q.type, q.key, q.text)):
-        by_type.setdefault(question.type, []).append(question)
+        by_type.setdefault(group(question), []).append(question)
     queues: dict[str, list[Question]] = {}
     for kind, questions in by_type.items():
         rng.shuffle(questions)
@@ -1141,7 +1175,7 @@ def choose(pool: list[Question], total: int, shares: dict[str, float], rng: rand
         take = min(len(queue), round(total * shares.get(kind, 0)))
         chosen += queue[:take]
         queues[kind] = queue[take:]
-    open_types = [kind for kind in sorted(queues) if kind not in CAPPED]
+    open_types = [kind for kind in sorted(queues) if kind.split("/")[0] not in CAPPED]
     while len(chosen) < total and any(queues[kind] for kind in open_types):
         for kind in open_types:
             if queues[kind] and len(chosen) < total:
@@ -1243,6 +1277,8 @@ def build(facts_dir: Path, out_dir: Path, seed: int = DEFAULT_SEED) -> dict:
         return {
             "id": "q-" + hashlib.sha256(text.encode()).hexdigest()[:12],
             "text": text,
+            # The wording before any style was applied.
+            "plain": question.text,
             "type": question.type,
             "style": style,
             "split": split,
@@ -1275,12 +1311,20 @@ def build(facts_dir: Path, out_dir: Path, seed: int = DEFAULT_SEED) -> dict:
     answerable, to_decline = bank.answerable(), bank.to_decline()
     retrieval: list[dict] = []
     generation: list[dict] = []
+    mix: dict[str, float] = {}
     for split in ("development", "held_out"):
         rng = random.Random(f"{seed}:{split}")
-        pool = [q for q in answerable if split_of(q) == split]
+        pool = balanced([q for q in answerable if split_of(q) == split], rng)
         size = SIZES["retrieval"][split]
+        # A question that names several products is held out when any one of them is, so
+        # the held-out pool leans towards those questions. The held-out set is therefore
+        # drawn to the same mix of families as the development set came out with.
+        picked = choose(pool, size + 200, mix or SHARES, rng, by_family=bool(mix))
+        if not mix:
+            for question, _ in picked:
+                mix[family(question)] = mix.get(family(question), 0) + 1 / len(picked)
         # A few extra are drawn so that two wordings that came out the same can be dropped.
-        rows = unique([record(q, s, split, rng) for q, s in choose(pool, size + 200, SHARES, rng)])
+        rows = unique([record(q, s, split, rng) for q, s in picked])
         if len(rows) < size:
             raise ValueError(f"Only {len(rows)} distinct {split} retrieval questions")
         rows = rows[:size]

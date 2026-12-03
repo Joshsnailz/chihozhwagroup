@@ -99,12 +99,13 @@ class OllamaClient:
         think: bool = False,
         max_tokens: int | None = None,
         response_schema: dict[str, Any] | None = None,
+        seed: int | None = None,
     ) -> ChatResult:
         tools = tools or []
         options: dict[str, Any] = {
             "num_ctx": self.num_ctx,
             "temperature": self.temperature,
-            "seed": self.seed,
+            "seed": self.seed if seed is None else seed,
         }
         if max_tokens is not None:
             options["num_predict"] = max_tokens
