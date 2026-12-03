@@ -1189,6 +1189,34 @@ def relevant_documents(needs: list[dict], records: list[dict]) -> dict[str, set[
     return found
 
 
+class DocumentIndex:
+    """The same answer as `relevant_documents`, for many questions against one manifest."""
+
+    def __init__(self, records: list[dict]) -> None:
+        self.stated: dict[tuple[str, str], list[tuple[str, list[str] | None]]] = {}
+        self.mentioned: dict[tuple[str, str], list[str]] = {}
+        for record in records:
+            for s in record["states"]:
+                key = (s["atom"], json.dumps(s["value"]))
+                self.stated.setdefault(key, []).append((record["doc_id"], s["part"]))
+            for m in record.get("mentions_earlier", []):
+                key = (m["atom"], json.dumps(m["value"]))
+                self.mentioned.setdefault(key, []).append(record["doc_id"])
+
+    def relevant(self, needs: list[dict]) -> dict[str, set[int]]:
+        found: dict[str, set[int]] = {}
+        for index, need in enumerate(needs):
+            key = (need["atom"], json.dumps(need["value"]))
+            for doc_id in self.mentioned.get(key, []):
+                found.setdefault(doc_id, set()).add(index)
+            if need["announced"]:
+                continue
+            for doc_id, part in self.stated.get(key, []):
+                if part is None or need["item"] in part:
+                    found.setdefault(doc_id, set()).add(index)
+        return found
+
+
 def build(facts_dir: Path, out_dir: Path, seed: int = DEFAULT_SEED) -> dict:
     """Write retrieval.jsonl, generation.jsonl and manifest.json, and return the manifest."""
     areas = load_all(facts_dir)

@@ -13,6 +13,7 @@ from chihozhwagroup.questions import (
     TEAM_PARAMETERS,
     UNKNOWN,
     Bank,
+    DocumentIndex,
     bucket,
     build,
     relevant_documents,
@@ -300,3 +301,9 @@ def test_the_bank_has_more_distinct_questions_than_the_sets_use(areas, built):
     bank = Bank(areas)
     assert len({q.key for q in bank.answerable()}) > 7000
     assert built[1]["retrieval"]["distinct_question_keys"] > 4000
+
+
+def test_the_index_gives_the_same_relevant_documents_as_the_plain_function(retrieval, documents):
+    index = DocumentIndex(documents)
+    for question in retrieval[::150]:
+        assert index.relevant(question["needs"]) == relevant_documents(question["needs"], documents)

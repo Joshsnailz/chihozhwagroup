@@ -45,5 +45,6 @@ uv run pytest -m "not live"
 | `src/chihozhwagroup/api.py` | The mock customer API over that database: the agent's 16 tools, with the identity check, ownership and confirmation rules enforced in the API. |
 | `src/chihozhwagroup/kb.py` | Builds the knowledge base from the facts: 3,228 documents in HTML, Markdown, plain text and PDF, with stale copies written from the recorded changes, and a manifest of the facts each document states. `uv run python -m chihozhwagroup.kb --out data/kb` |
 | `src/chihozhwagroup/questions.py` | Builds the question sets from the facts: 10,000 retrieval questions and 5,000 generation questions, split by product and policy into development and held-out, each with the facts its answer rests on. `uv run python -m chihozhwagroup.questions --out data/questions` |
+| `scripts/check_question_sets.py` | Checks the question sets before anything is measured on them: how often keyword search alone finds a relevant document, how often a stale document outranks a current one, whether the two splits are equally hard, and what always giving the same answer would score. `uv run python scripts/check_question_sets.py` |
 | `scripts/run_tau2.py` | Runs τ²-bench with the client as the agent and as the simulated customer. |
 | `scripts/measure_judge_headroom.py` | Memory and speed of candidate judge models on this machine. |
