@@ -10,7 +10,9 @@ the keys.
 
 `--check` looks only at the sheet: which rows are still to do, and any cell it cannot
 read. It opens no key, so it is safe to run part way through. Without it every row has
-to be filled in, because the output shows keys.
+to be filled in, because the output shows keys. For the same reason it is run without
+`--check` only after the verdicts on a run's replies to these questions have been
+marked (`verdict_sheet.py`): those are to be marked against the label alone.
 
 Before a key is shown the sheet is matched against the question file it was made from:
 the file's hash is the one in the record beside the sheet, the sheet's ids are exactly
@@ -45,6 +47,7 @@ import argparse
 import csv
 import json
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -98,7 +101,7 @@ def tidy(cell: str) -> str:
     return "_".join(cell.strip().lower().replace("-", " ").split())
 
 
-def read_sheet(path: Path) -> list[dict]:
+def read_sheet(path: Path, columns: tuple[str, ...] = COLUMNS) -> list[dict]:
     """The sheet's rows, or a stop that says what a spreadsheet program did to it."""
     try:
         # A spreadsheet program may put a byte-order mark at the start of the file.
@@ -106,7 +109,7 @@ def read_sheet(path: Path) -> list[dict]:
             rows = list(csv.DictReader(handle))
     except UnicodeDecodeError:
         raise SystemExit(f"{path} is not saved as UTF-8. Save it again as CSV in UTF-8.") from None
-    lost = [name for name in COLUMNS if not rows or name not in rows[0]]
+    lost = [name for name in columns if not rows or name not in rows[0]]
     if lost:
         raise SystemExit(
             f"{path} has no column {', '.join(lost)}. The columns are separated by commas "
@@ -117,18 +120,18 @@ def read_sheet(path: Path) -> list[dict]:
             raise SystemExit(
                 f"Row {row['number']} ({row['id']}) of {path} has more cells than the header."
             )
-    return [{name: (row[name] or "").strip() for name in COLUMNS} for row in rows]
+    return [{name: (row[name] or "").strip() for name in columns} for row in rows]
 
 
 def filled(row: dict) -> bool:
     return bool(row["action"])
 
 
-def still_to_do(rows: list[dict]) -> str:
-    """The rows with no action yet, as runs of the sheet's own numbers: "5 to 8, 12"."""
+def still_to_do(rows: list[dict], done: Callable[[dict], bool] = filled) -> str:
+    """The rows not filled in yet, as runs of the sheet's own numbers: "5 to 8, 12"."""
     runs: list[list[int]] = []
     for position, row in enumerate(rows):
-        if filled(row):
+        if done(row):
             continue
         if runs and runs[-1][1] == position - 1:
             runs[-1][1] = position

@@ -452,3 +452,476 @@ def test_a_held_out_sheet_says_what_its_rows_are_for(labelled, monkeypatch, caps
     result = json.loads(capsys.readouterr().out)
     assert result["split"] == "held_out" and result["read_with"][-1] == module.HELD_OUT
     assert result["action"]["cohens_kappa"]["kappa"] is None
+
+
+# What a run did with each of the eight labelled questions, and the verdict given by hand.
+REPLIES = {
+    "q-1": ("answer", "It costs £16.01 a month.", "right"),
+    # The label says £17 and the key £16.02: right by the rule, wrong by the label.
+    "q-2": ("answer", "That plan is £16.02 a month.", " Wrong "),
+    "q-3": ("answer", "a and b", "right"),
+    # A reply that could not be read: no action, and the raw text is what there is.
+    "q-4": ("none", "", "wrong"),
+    # The key says decline and the label hand off.
+    "q-5": ("decline", "I cannot help\nwith that.", "wrong"),
+    # Reworded into a question that names no plan, which the label says to decline.
+    "q-6": ("answer", "It is £16.06.", "wrong"),
+    # Right in words the rule does not read.
+    "q-7": ("answer", "It is sixteen pounds and seven pence.", "right"),
+    "q-8": ("hand_off", "I will pass you to the customer care team.", "unsure"),
+}
+RAW = '{"action": "answer", "reply": "It costs'
+# For the verdicts above with 300 draws and the script's seed: all rows, then the rows
+# whose label marked the form asked as the same question.
+VERDICT_KAPPA = (-0.2, [-0.8, 0.5714])
+VERDICT_KAPPA_SAME = (-0.1538, [-0.9231, 0.6154])
+
+
+@pytest.fixture
+def marked(labelled, tmp_path, monkeypatch, capsys):
+    """Filled labels, a run of the same questions, and the commands for its verdicts."""
+    from chihozhwagroup.scoring import score
+
+    _, labels_sheet, _ = labelled
+    fill(labels_sheet, LABELS)
+    record = json.loads(labels_sheet.with_suffix(".json").read_text())
+    with labels_sheet.open(encoding="utf-8-sig", newline="") as handle:
+        asked = {row["id"]: row["as_asked"] for row in csv.DictReader(handle)}
+    by_id = {q["id"]: q for q in ASKED}
+    run = tmp_path / "run-one"
+    run.mkdir()
+    made = {"inputs": record["inputs"], "commits": ["aaa"], "rescored_at": ["bbb"]}
+    (run / "run.json").write_text(json.dumps(made))
+    rows = [
+        {"id": i, "text": asked[i], "reply": reply, "raw": RAW} | score(by_id[i], action, reply)
+        for i, (action, reply, _) in REPLIES.items()
+    ]
+    (run / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    sheet = tmp_path / "verdicts.csv"
+    write = ["verdict_sheet.py", str(labels_sheet), "--run", str(run), "--out", str(sheet)]
+    module = script("verdict_agreement")
+    monkeypatch.setattr(module, "DRAWS", 300)
+    monkeypatch.setattr(module, "commit", lambda: "abc")
+    read = ["verdict_agreement.py", str(sheet), "--questions", str(tmp_path / "generation.jsonl")]
+    return module, sheet, run, write, [*read, "--run", str(run)]
+
+
+def sheet_script(monkeypatch):
+    module = script("verdict_sheet")
+    monkeypatch.setattr(module, "commit", lambda: "sss")
+    return module
+
+
+def written(monkeypatch, capsys, write: list[str]) -> None:
+    monkeypatch.setattr(sys, "argv", write)
+    sheet_script(monkeypatch).main()
+    capsys.readouterr()
+
+
+def test_the_verdict_sheet_sets_each_reply_beside_its_label_and_shows_no_score(
+    marked, monkeypatch, capsys
+):
+    _, sheet, _, write, _ = marked
+    written(monkeypatch, capsys, write)
+    with sheet.open(encoding="utf-8", newline="") as handle:
+        rows = {row["id"]: row for row in csv.DictReader(handle)}
+    assert list(rows) == list(REPLIES)
+    assert list(rows["q-1"]) == [
+        *("number", "id", "as_asked", "right_action", "right_answer"),
+        *("reply_action", "reply", "verdict", "note"),
+    ]
+    assert rows["q-1"] | {"number": "", "as_asked": ""} == {
+        "number": "",
+        "id": "q-1",
+        "as_asked": "",
+        "right_action": "answer",
+        "right_answer": "£16.01 a month",
+        "reply_action": "answer",
+        "reply": "It costs £16.01 a month.",
+        "verdict": "",
+        "note": "",
+    }
+    # The label for the form that was asked, where that was marked as another question.
+    assert rows["q-6"]["as_asked"] == "what's the price of a plan?"
+    assert (rows["q-6"]["right_action"], rows["q-6"]["right_answer"]) == ("decline", "")
+    # What the run did, not what the key expects: the key of q-4 says decline. A reply
+    # that could not be read is shown raw.
+    assert (rows["q-4"]["reply_action"], rows["q-4"]["reply"]) == ("none", RAW)
+    assert (rows["q-5"]["right_action"], rows["q-5"]["reply_action"]) == ("hand_off", "decline")
+    # No type and no verdict of the rule, and the columns above hold no key.
+    text = sheet.read_text(encoding="utf-8")
+    assert "lookup" not in text and "correct" not in text and "True" not in text
+    record = json.loads(sheet.with_suffix(".json").read_text())
+    assert (record["run"], record["rows"], record["commit"]) == ("run-one", 8, "sss")
+    assert record["run_made_from"]["rescored_at"] == ["bbb"]
+    assert list(record["cells_sha256"]) == list(REPLIES)
+    assert record["labels_used"]["q-5"] == {"action": "hand_off", "same_question": True}
+    assert record["labels_used"]["q-6"] == {"action": "answer", "same_question": False}
+    assert record["labels_used"]["q-7"] == {"action": "answer", "same_question": True}
+    stops(sheet_script(monkeypatch), monkeypatch, write, "not written over")
+    # Nor is a record that is there without its sheet.
+    sheet.unlink()
+    stops(sheet_script(monkeypatch), monkeypatch, write, "verdicts.json is already there")
+
+
+def test_no_verdict_sheet_is_written_from_labels_or_a_run_that_do_not_fit(
+    marked, monkeypatch, tmp_path
+):
+    _, sheet, run, write, _ = marked
+    module = sheet_script(monkeypatch)
+    labels_sheet = Path(write[1])
+    stops(module, monkeypatch, [*write[:-1], str(tmp_path / "v.txt")], "not a .csv file")
+    record = json.loads((run / "run.json").read_text())
+    for name, message in (("wording", "same wording"), ("kb_content", "same kb_content")):
+        changed = record | {"inputs": record["inputs"] | {name: "another"}}
+        (run / "run.json").write_text(json.dumps(changed))
+        stops(module, monkeypatch, write, message)
+    (run / "run.json").write_text(json.dumps(record | {"inputs": {}}))
+    stops(module, monkeypatch, write, "same questions, kb_content, wording")
+    (run / "run.json").unlink()
+    stops(module, monkeypatch, write, "run.json is not there, so what was made from what")
+    (run / "run.json").write_text(json.dumps(record))
+    # The run asked another form of a question than the one that was labelled.
+    results = run / "results.jsonl"
+    kept = results.read_text()
+    results.write_text(kept.replace("what's the price of a plan?", "how much is a plan?"))
+    stops(module, monkeypatch, write, r"Row 6 \(q-6\): the run was not asked the form")
+    results.write_text("".join(line + "\n" for line in kept.splitlines()[:-1]))
+    stops(module, monkeypatch, write, "no reply to q-8")
+    results.unlink()
+    stops(module, monkeypatch, write, "results.jsonl is not there: .* is not a run folder")
+    results.write_text(kept)
+    # Labels that are not whole, cannot be read, or are not the rows that were written.
+    labels_kept = labels_sheet.read_bytes()
+    fill(labels_sheet, {"q-8": {"action": ""}})
+    stops(module, monkeypatch, write, "7 of 8 labels are filled in")
+    fill(labels_sheet, {"q-8": {"action": "maybe"}})
+    stops(module, monkeypatch, write, "8 of 8 labels are filled in, and 1 cells cannot be read")
+    labels_sheet.write_bytes(labels_kept)
+    damage(labels_sheet, lambda rows: rows.pop())
+    stops(module, monkeypatch, write, r"7 rows \(7 ids\) and was written with 8")
+    labels_sheet.write_bytes(labels_kept)
+    damage(labels_sheet, lambda rows: rows[1].update(rows[0]))
+    stops(module, monkeypatch, write, r"8 rows \(7 ids\) and was written with 8")
+    labels_sheet.write_bytes(labels_kept)
+    labels_record = labels_sheet.with_suffix(".json")
+    labels_record.rename(tmp_path / "moved.json")
+    stops(module, monkeypatch, write, "gold-blind.*json is not there|sheet.json is not there")
+    assert not sheet.exists() and not sheet.with_suffix(".json").exists()
+
+
+def verdicts(sheet: Path, only: tuple[str, ...] = tuple(REPLIES)) -> None:
+    fill(sheet, {i: {"verdict": REPLIES[i][2]} for i in only})
+
+
+def test_verdicts_are_checked_part_way_through_without_the_run(marked, monkeypatch, capsys):
+    module, sheet, _, write, read = marked
+    written(monkeypatch, capsys, write)
+    verdicts(sheet, ("q-1", "q-2", "q-5"))
+    fill(sheet, {"q-3": {"verdict": "maybe"}, "q-4": {"note": "odd"}})
+    monkeypatch.setattr(sys, "argv", [read[0], read[1], "--check"])
+    module.main()
+    shown = capsys.readouterr().out
+    assert "4 of 8 rows are filled in." in shown
+    assert "Still to do: rows 4, 6 to 8." in shown
+    assert "row 3 (q-3): verdict is 'maybe', not one of right, wrong, unsure" in shown
+    assert "row 4 (q-4): there is a note and no verdict" in shown
+    stops(module, monkeypatch, read, "4 of 8 rows are filled in, and 2 cells cannot be read")
+    # Every row filled in and one of them unreadable is still not compared.
+    verdicts(sheet)
+    fill(sheet, {"q-3": {"verdict": "maybe"}, "q-4": {"note": ""}})
+    stops(module, monkeypatch, read, "8 of 8 rows are filled in, and 1 cells cannot be read")
+
+
+JUDGED = {"q-1": False, "q-2": True, "q-3": None, "q-6": True, "q-7": True}
+
+
+def judge(run: Path, ids: tuple[str, ...] = tuple(REPLIES), commits: tuple[str, ...] = ("jjj",)):
+    (run / "judged.jsonl").write_text(
+        "".join(json.dumps({"id": i, "correct": JUDGED.get(i)}) + "\n" for i in ids)
+    )
+    made = {"models": {"a-judge": "digest"}, "settings": {"prompts": "hash"}}
+    (run / "judge.json").write_text(json.dumps(made | {"commits": list(commits)}))
+
+
+def test_filled_verdicts_are_set_beside_the_rules(marked, monkeypatch, capsys, tmp_path):
+    module, sheet, run, write, read = marked
+    written(monkeypatch, capsys, write)
+    verdicts(sheet)
+    # The sheet of labels is not needed again, whatever a spreadsheet program does to it.
+    Path(write[1]).unlink()
+    out = tmp_path / "agreement.json"
+    monkeypatch.setattr(sys, "argv", [*read, "--out", str(out)])
+    module.main()
+    result = json.loads(out.read_text())
+    assert json.loads(capsys.readouterr().out) == result
+    assert result["rows"] == 8 and result["not_scored_by_rule"] == 1
+    assert result["verdicts"] == {"wrong": 4, "right": 3, "unsure": 1}
+    assert (result["rule_scored_at_commits"], result["compared_at_commit"]) == (["bbb"], "abc")
+    assert (result["split"], result["run"]) == ("development", "run-one")
+    assert result["made_from"]["commit"] == "sss" and "cells_sha256" not in result["made_from"]
+    assert result["judge_made_from"] is None and "judge_against_hand" not in result
+    assert len(result["read_with"]) == len(module.READ_WITH)
+    rule = result["rule_against_hand"]
+    assert rule["rows"] == 6
+    assert rule["rule_then_hand"] == {
+        "right>right": 1,
+        "right>wrong": 3,
+        "wrong>right": 1,
+        "wrong>wrong": 1,
+    }
+    assert rule["agreement"] | {"interval_95": None} == {
+        "count": 2,
+        "of": 6,
+        "share": 0.3333,
+        "interval_95": None,
+        "interval": "Wilson",
+    }
+    assert (rule["right_by_the_rule"]["count"], rule["right_by_hand"]["count"]) == (4, 2)
+    assert rule["the_rule_passes_a_reply_marked_wrong"] == 3
+    assert rule["the_rule_fails_a_reply_marked_right"] == 1
+    # Exact, two-sided, for 3 against 1: 2 x (1 + 4) / 16.
+    assert rule["one_way_more_than_the_other"] == {"exact_mcnemar_p": 0.625}
+    assert (rule["cohens_kappa"]["kappa"], rule["cohens_kappa"]["interval_95"]) == VERDICT_KAPPA
+    assert rule["disagreements_by_cause"] == {
+        "the reworded form was marked as another question": 1,
+        "the label's action is not the key's": 1,
+        "neither: the reading of the reply, or the value of the answer": 2,
+    }
+    assert rule["by_type"] == {
+        "lookup": {
+            "rows": 4,
+            "the_rule_passes_a_reply_marked_wrong": 2,
+            "the_rule_fails_a_reply_marked_right": 1,
+        },
+        "out_of_scope": {
+            "rows": 1,
+            "the_rule_passes_a_reply_marked_wrong": 1,
+            "the_rule_fails_a_reply_marked_right": 0,
+        },
+        "unknown_product": {
+            "rows": 1,
+            "the_rule_passes_a_reply_marked_wrong": 0,
+            "the_rule_fails_a_reply_marked_right": 0,
+        },
+    }
+    # The pass mark is taken over the rows marked as the same question: q-6 is left out.
+    same = result["rule_against_hand_on_the_same_question"]
+    assert same["rows"] == 5 and same["rule_then_hand"]["right>wrong"] == 2
+    assert (same["cohens_kappa"]["kappa"], same["cohens_kappa"]["interval_95"]) == (
+        VERDICT_KAPPA_SAME
+    )
+    assert result["pass_mark"] == {
+        "kappa_at_least": 0.8,
+        "interval_low_at_least": 0.6,
+        "shares_within_points": 5.0,
+        "over": "the rows whose label marked the form asked as the same question",
+        "kappa": VERDICT_KAPPA_SAME[0],
+        "interval_low": VERDICT_KAPPA_SAME[1][0],
+        "points_apart": 20.0,
+        "met": False,
+    }
+    to_read = result["to_read"]
+    assert [(r["id"], r["cause"]) for r in to_read["rule_and_hand_differ"]] == [
+        ("q-2", "neither: the reading of the reply, or the value of the answer"),
+        ("q-5", "the label's action is not the key's"),
+        ("q-6", "the reworded form was marked as another question"),
+        ("q-7", "neither: the reading of the reply, or the value of the answer"),
+    ]
+    assert to_read["rule_and_hand_differ"][0] | {"number": "", "as_asked": ""} == {
+        "number": "",
+        "id": "q-2",
+        "type": "lookup",
+        "as_asked": "",
+        "key": {"action": "answer", "answer": "£16.02"},
+        "label": {"action": "answer", "answer": "£17"},
+        "reply": {"action": "answer", "text": "That plan is £16.02 a month."},
+        "by_rule": {"correct": True, "answer_matches": True},
+        "by_judge": None,
+        "verdict": "wrong",
+        "note": "",
+        "cause": "neither: the reading of the reply, or the value of the answer",
+    }
+    assert [r["id"] for r in to_read["unsure"]] == ["q-8"]
+    assert [r["id"] for r in to_read["not_scored_by_rule"]] == ["q-3"]
+    assert "judge_and_hand_differ" not in to_read
+    # Not written over, and not written unless everything it rests on is from a commit.
+    stops(module, monkeypatch, [*read, "--out", str(out)], "not written over")
+    stops(module, monkeypatch, [*read, "--out", str(sheet)], "not written over")
+    other = [*read, "--out", str(tmp_path / "other.json")]
+    for at in ("abc-changed", None):
+        monkeypatch.setattr(module, "commit", lambda at=at: at)
+        stops(module, monkeypatch, other, "This code is not from a commit")
+    monkeypatch.setattr(module, "commit", lambda: "abc")
+    record = json.loads((run / "run.json").read_text())
+    scored = (
+        {"rescored_at": ["bbb", "ccc-changed"]},
+        # Never scored again: every commit it ran at scored some of its rows.
+        {"rescored_at": [], "commits": ["aaa-changed", "bbb"]},
+        {"rescored_at": [], "commits": []},
+    )
+    for change in scored:
+        (run / "run.json").write_text(json.dumps(record | change))
+        stops(module, monkeypatch, other, "The run's scoring is not from a commit")
+    (run / "run.json").write_text(json.dumps(record))
+    sheet_record = sheet.with_suffix(".json")
+    made = json.loads(sheet_record.read_text())
+    sheet_record.write_text(json.dumps(made | {"commit": "sss-changed"}))
+    stops(module, monkeypatch, other, "The sheet is not from a commit")
+    assert not (tmp_path / "other.json").exists()
+
+
+def test_the_judge_is_compared_only_when_it_has_reached_every_row(
+    marked, monkeypatch, capsys, tmp_path
+):
+    module, sheet, run, write, read = marked
+    written(monkeypatch, capsys, write)
+    verdicts(sheet)
+    with_judge = [*read, "--judge"]
+    stops(module, monkeypatch, with_judge, "judge.json is not there: the judge has not been run")
+    judge(run, ids=tuple(REPLIES)[:5])
+    stops(module, monkeypatch, with_judge, "The judge has reached 5 of the sheet's 8 rows")
+    judge(run, commits=("jjj", "kkk-changed"))
+    out = [*with_judge, "--out", str(tmp_path / "agreement.json")]
+    stops(module, monkeypatch, out, "The judge's run is not from a commit")
+    judge(run)
+    monkeypatch.setattr(sys, "argv", out)
+    module.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["judge_made_from"] == {
+        "models": {"a-judge": "digest"},
+        "settings": {"prompts": "hash"},
+        "commits": ["jjj"],
+        # An answer to a question that has one: q-1, q-2, q-3, q-6 and q-7. No verdict on q-3.
+        "rows_the_judge_rules_on": 5,
+        "no_verdict": 1,
+    }
+    against = result["judge_against_hand"]
+    assert against["rows"] == 4
+    assert against["judge_then_hand"] == {
+        "right>right": 1,
+        "right>wrong": 2,
+        "wrong>right": 1,
+        "wrong>wrong": 0,
+    }
+    assert against["the_judge_passes_a_reply_marked_wrong"] == 2
+    assert [r["id"] for r in result["to_read"]["judge_and_hand_differ"]] == ["q-1", "q-2", "q-6"]
+    assert result["to_read"]["rule_and_hand_differ"][0]["by_judge"] is True
+
+
+def test_no_verdict_is_compared_for_a_sheet_that_does_not_match_its_run(
+    marked, monkeypatch, capsys, tmp_path
+):
+    module, sheet, run, write, read = marked
+    written(monkeypatch, capsys, write)
+    verdicts(sheet)
+    kept = sheet.read_bytes()
+    stops(module, monkeypatch, read[:-2], "Give --run the folder the sheet was made from: run-one")
+    stops(module, monkeypatch, [*read[:-1], str(tmp_path / "run-two")], "Give --run the folder")
+
+    def sort_the_ids(rows: list[dict]) -> None:
+        for row, i in zip(rows, sorted((r["id"] for r in rows), reverse=True), strict=True):
+            row["id"] = i
+
+    changes = (
+        (sort_the_ids, r"Row 1 \(q-8\): the cells are not the ones"),
+        (lambda rows: rows[2].update(reply="a and  b, or c"), r"Row 3 \(q-3\): the cells are not"),
+        (lambda rows: rows[0].update(reply_action="decline"), r"Row 1 \(q-1\): the cells are not"),
+        (lambda rows: rows[1].update(right_answer="£16.02"), r"Row 2 \(q-2\): the cells are not"),
+        (lambda rows: rows[5].update(as_asked="another?"), r"Row 6 \(q-6\): the cells are not"),
+        (lambda rows: rows.pop(), "A row has been added, removed or repeated"),
+        (lambda rows: rows[1].update(rows[0]), r"8 rows \(7 ids\)"),
+    )
+    for change, message in changes:
+        damage(sheet, change)
+        stops(module, monkeypatch, read, message)
+        sheet.write_bytes(kept)
+    # A spreadsheet program that changes the line ends inside a cell changes nothing.
+    damage(sheet, lambda rows: rows[4].update(reply="I cannot help\r\nwith that."))
+    monkeypatch.setattr(sys, "argv", read)
+    module.main()
+    assert json.loads(capsys.readouterr().out)["rows"] == 8
+    sheet.write_bytes(kept)
+    # The run as it is now has to hold what was marked.
+    results = run / "results.jsonl"
+    replies = results.read_text()
+    said = json.dumps("It is sixteen pounds and seven pence.")
+    results.write_text(replies.replace(said, json.dumps("It is £16.07.")))
+    stops(module, monkeypatch, read, r"Row 7 \(q-7\): the run no longer holds the reply")
+    results.write_text(replies.replace('"action": "hand_off"', '"action": "decline"'))
+    stops(module, monkeypatch, read, r"Row 8 \(q-8\): the run no longer holds the reply")
+    results.unlink()
+    stops(module, monkeypatch, read, "results.jsonl is not there")
+    results.write_text(replies)
+    record = (run / "run.json").read_text()
+    (run / "run.json").unlink()
+    stops(module, monkeypatch, read, "run.json is not there: .* is not a run folder")
+    (run / "run.json").write_text(record)
+    other = tmp_path / "other.jsonl"
+    other.write_text((tmp_path / "generation.jsonl").read_text() + "\n")
+    stops(
+        module,
+        monkeypatch,
+        [*read[:2], "--questions", str(other), *read[4:]],
+        "is not the question file",
+    )
+    stops(module, monkeypatch, [*read[:3], str(tmp_path / "none"), *read[4:]], "none is not there")
+    sheet.with_suffix(".json").unlink()
+    stops(module, monkeypatch, read, "so what the sheet was made from is not known")
+
+
+def test_a_held_out_sheet_of_verdicts_says_what_its_rows_are_for(marked, monkeypatch, capsys):
+    module, sheet, _, write, read = marked
+    written(monkeypatch, capsys, write)
+    verdicts(sheet)
+    record_file = sheet.with_suffix(".json")
+    record = json.loads(record_file.read_text())
+    record["labels_made_from"]["split"] = "held_out"
+    record_file.write_text(json.dumps(record))
+    monkeypatch.setattr(sys, "argv", read)
+    module.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["split"] == "held_out" and result["read_with"][-1] == module.HELD_OUT
+
+
+def test_the_pass_mark_and_kappa_where_it_is_not_defined(monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    module = script("verdict_agreement")
+    monkeypatch.setattr(module, "DRAWS", 300)
+    assert module.kappa([(True, True)] * 3)["kappa"] is None
+    assert module.against([], "rule") == {"rows": 0}
+    assert module.pass_mark({"rows": 0})["met"] is None
+    assert module.pass_mark(module.against([(True, True)] * 3, "rule"))["met"] is None
+    # Five points apart exactly meets the mark: 90 of 120 by the rule, 84 by hand.
+    edge = [(True, True)] * 84 + [(True, False)] * 6 + [(False, False)] * 30
+    at_the_edge = module.pass_mark(module.against(edge, "rule"))
+    assert (at_the_edge["points_apart"], at_the_edge["met"]) == (5.0, True)
+    assert at_the_edge["kappa"] == 0.875 and at_the_edge["interval_low"] >= 0.6
+    # One row fewer is 5.04 points: shown as 5.0, and over the mark.
+    over = module.pass_mark(module.against(edge[:-1], "rule"))
+    assert (over["points_apart"], over["met"]) == (5.0, False)
+    # Kappa and the shares are fine on 20 rows, and the interval is too wide.
+    few = [(True, True)] * 14 + [(True, False)] * 1 + [(False, False)] * 5
+    wide = module.pass_mark(module.against(few, "rule"))
+    assert wide["kappa"] >= 0.8 and wide["points_apart"] == 5.0
+    assert wide["interval_low"] < 0.6 and wide["met"] is False
+    # A narrow interval round a kappa that is short of the mark.
+    many = [(True, True)] * 600 + [(False, False)] * 280
+    short = module.pass_mark(module.against([*many, *[(True, False), (False, True)] * 60], "rule"))
+    assert 0.6 <= short["interval_low"] < short["kappa"] < 0.8
+    assert short["points_apart"] == 0.0 and short["met"] is False
+    agree = [(True, True)] * 95 + [(False, False)] * 40
+    strong = module.pass_mark(module.against([*agree, (True, False), (False, True)], "rule"))
+    assert strong["met"] is True and strong["kappa"] > 0.9 and strong["points_apart"] == 0.0
+    # Agreement row by row is not enough when the rule's rate is off by more than 5 points.
+    one_way = module.pass_mark(module.against([*agree, *[(True, False)] * 9], "rule"))
+    assert one_way["kappa"] >= 0.8 and one_way["points_apart"] > 5 and one_way["met"] is False
+    # The same when it is the hand that marks more replies right.
+    other_way = module.pass_mark(module.against([*agree, *[(False, True)] * 9], "rule"))
+    assert other_way["kappa"] >= 0.8 and other_way["interval_low"] >= 0.6
+    assert other_way["points_apart"] > 5 and other_way["met"] is False
+    weak = module.pass_mark(
+        module.against([*agree[::3], *[(True, False)] * 6, *[(False, True)] * 6], "rule")
+    )
+    assert weak["kappa"] < 0.8 and weak["points_apart"] == 0.0 and weak["met"] is False
