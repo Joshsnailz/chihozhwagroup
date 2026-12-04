@@ -55,6 +55,8 @@ WRITER = "granite3.3:8b"
 CHECKER = "mistral-nemo:12b"
 NUM_CTX = 4096
 TEMPERATURE = 0.7
+# The checker answers with one number.
+CHECKER_REPLY_TOKENS = 20
 ATTEMPTS = 3
 OPTIONS = 5
 # Hand-off requests are already written by hand in a customer's words.
@@ -406,7 +408,7 @@ def pick(client: OllamaClient, message: str, options: list[str]) -> int:
             {"role": "system", "content": CHECKER_SYSTEM},
             {"role": "user", "content": f"Message: {message}\n\nPlain questions:\n{numbered}"},
         ],
-        max_tokens=20,
+        max_tokens=CHECKER_REPLY_TOKENS,
         response_schema=schema,
     )
     try:
@@ -479,10 +481,13 @@ def write(args: argparse.Namespace) -> None:
     provenance.record(
         args.out,
         models={args.writer: stamp["writer_digest"]},
-        inputs={"questions": args.questions / args.set},
+        # The names and numbers a rewording must keep are read from the facts.
+        inputs={"questions": args.questions / args.set, "facts": args.facts},
         settings={
             "subset": args.subset,
             "sample": args.sample,
+            # The seed the pilot sample is drawn with. Each request's own seed comes
+            # from the question's id and the attempt, so it needs no record.
             "seed": args.seed,
             "prompt": stamp["prompt"],
             "num_ctx": NUM_CTX,
@@ -515,16 +520,23 @@ def check(args: argparse.Namespace) -> None:
     out = args.out / "checks.jsonl"
     done = {r["id"] for r in read_rows(out)}
     stamp = {"checker": args.checker, "checker_digest": digest_of(args.checker, args.base_url)}
+    client = OllamaClient(args.checker, num_ctx=NUM_CTX, base_url=args.base_url)
     provenance.record(
         args.out,
         models={args.checker: stamp["checker_digest"]},
-        inputs={"questions": args.questions / args.set},
-        settings={"num_ctx": NUM_CTX},
+        # The near misses a rewording is told apart from are built from the facts.
+        inputs={"questions": args.questions / args.set, "facts": args.facts},
+        settings={
+            "num_ctx": NUM_CTX,
+            "temperature": client.temperature,
+            "seed": client.seed,
+            "max_reply_tokens": CHECKER_REPLY_TOKENS,
+            "system_prompt_sha256": hashlib.sha256(CHECKER_SYSTEM.encode()).hexdigest(),
+        },
         rows_already=len(done),
         name="check.json",
         base_url=args.base_url,
     )
-    client = OllamaClient(args.checker, num_ctx=NUM_CTX, base_url=args.base_url)
     with out.open("a", encoding="utf-8") as handle:
         for record in rewordings:
             if record["id"] in done or not record["text"]:
@@ -593,12 +605,28 @@ def apply(args: argparse.Namespace) -> None:
     reworded = [
         r | {"text": accepted[r["id"]]["text"], "style": accepted[r["id"]]["voice"]} for r in rows
     ]
+    # Applying again after the questions are rebuilt is expected (the answer keys ride
+    # on the question rows), so the record is of the last time, not checked against an
+    # earlier one. It is taken away first: if writing fails part way, no record is left
+    # beside output it does not describe.
+    (args.out / "apply.json").unlink(missing_ok=True)
     (args.out / "reworded.jsonl").write_text(request_json(reworded), encoding="utf-8")
     (args.out / "as-templates.jsonl").write_text(
         request_json(r | {"text": r["plain"], "style": "plain"} for r in rows), encoding="utf-8"
     )
     result = summary(rewordings, checks)
     (args.out / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    provenance.record(
+        args.out,
+        models={},
+        inputs={
+            "questions": args.questions / args.set,
+            "rewordings": args.out / "rewordings.jsonl",
+            "checks": args.out / "checks.jsonl",
+        },
+        settings={"accepted": len(reworded)},
+        name="apply.json",
+    )
     print(json.dumps(result, indent=2))
 
 
