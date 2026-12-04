@@ -155,13 +155,46 @@ def rate(values: list[Any]) -> float | None:
     return round(sum(1 for v in known if v) / len(known), 4) if known else None
 
 
+def decline_counts(group: list[dict]) -> dict[str, int]:
+    """What the model did with the questions it should decline, each as a count.
+
+    A hand-off is counted apart, neither right nor wrong. The facts hand some of what a
+    support agent does not cover (a legal question, a request for personal data, a
+    business account) to the support team, so on such a question it may be the right
+    thing to do, and the rule cannot tell which questions those are.
+    """
+    declines = [r for r in group if r["expected"] == "decline"]
+    counted = {"of": len(declines)}
+    for name, action in (("declined", "decline"), ("handed_off", "hand_off")):
+        counted[name] = sum(1 for r in declines if r["action"] == action)
+    counted["answered"] = sum(1 for r in declines if r["action"] == "answer")
+    # No readable reply, or one that did not fit.
+    counted["neither"] = len(declines) - sum(counted[k] for k in counted if k != "of")
+    return counted
+
+
 def summarise(rows: list[dict]) -> dict:
     def one(group: list[dict]) -> dict:
         answerable = [r for r in group if r["expected"] == "answer"]
         timed = [r["first_token_s"] for r in group if r.get("first_token_s")]
         return {
             "questions": len(group),
+            # The score a change is decided on. A hand-off on a question to decline is
+            # wrong here: were it left out, the questions scored would depend on the
+            # model's own action.
             "correct": rate([r["correct"] for r in group]),
+            # The same score with those hand-offs counted right, to show how much rests
+            # on them. It is not an upper bound: where a hand-off is the right thing to
+            # do, a decline is wrong, and no label yet says which questions those are.
+            "correct_if_a_hand_off_on_a_decline_counts": rate(
+                [
+                    True
+                    if r["expected"] == "decline" and r["action"] == "hand_off"
+                    else r["correct"]
+                    for r in group
+                ]
+            ),
+            "decline_questions": decline_counts(group),
             "not_scored_by_rule": sum(1 for r in group if r["correct"] is None),
             "right_action": rate([r["right_action"] for r in group]),
             "all_needs_retrieved": rate([r.get("all_needs_retrieved") for r in answerable]),

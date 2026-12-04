@@ -209,6 +209,63 @@ def test_the_summary_separates_retrieval_from_answering():
     assert slow["p95_first_token_s"] == 95.05
 
 
+def test_a_hand_off_on_a_question_to_decline_is_its_own_count():
+    def row(expected, action, correct):
+        return {
+            "type": "lookup",
+            "wording": "template",
+            "expected": expected,
+            "action": action,
+            "correct": correct,
+            "right_action": expected == action,
+            "failure": None,
+        }
+
+    rows = [
+        row("answer", "answer", True),
+        row("answer", "hand_off", False),
+        row("decline", "decline", True),
+        row("decline", "hand_off", False),
+        row("decline", "hand_off", False),
+        row("decline", "answer", False),
+        row("decline", "none", False),
+    ]
+    result = baseline.summarise(rows)["all"]
+    assert result["decline_questions"] == {
+        "of": 5,
+        "declined": 1,
+        "handed_off": 2,
+        "answered": 1,
+        "neither": 1,
+    }
+    # The deciding score keeps the hand-offs wrong, so every question stays in it.
+    assert result["correct"] == round(2 / 7, 4)
+    # Counted right, only the hand-offs on questions to decline move: the hand-off on a
+    # question the documents answer is still wrong.
+    assert result["correct_if_a_hand_off_on_a_decline_counts"] == round(4 / 7, 4)
+    assert baseline.summarise(rows[:2])["all"]["decline_questions"]["of"] == 0
+
+
+def test_the_report_row_has_a_cell_for_each_heading_and_shows_the_decline_counts():
+    report = script("build_report")
+    every = {
+        "questions": 300, "correct": 0.7292, "right_action": 0.82, "all_needs_retrieved": 0.8,
+        "correct_when_all_needs_retrieved": 0.85, "median_first_token_s": 2.7,
+        "p95_first_token_s": 4.3, "failures": 0,
+        "correct_if_a_hand_off_on_a_decline_counts": 0.7396,
+        "decline_questions": {"of": 27, "declined": 24, "handed_off": 2, "answered": 0,
+                              "neither": 1},
+    }  # fmt: skip
+    text = report.answering({"new": {"all": every}})
+    cells = [line.count("|") for line in text.splitlines() if line.startswith("|")]
+    assert len(set(cells)) == 1
+    assert "| 24, 2, 0 of 27, and 1 with no reply to read |" in text
+    assert "| 72.9% | 74.0% | 82.0% |" in text
+    # A summary made before the counts were kept shows that it has none.
+    old = {k: v for k, v in every.items() if "decline" not in k}
+    assert text.count("n/a") == 0 and report.answering({"old": {"all": old}}).count("n/a") == 2
+
+
 def test_the_strict_prompt_differs_from_the_baseline_in_the_hand_off_rule_only(index):
     strict = baseline.PROMPTS["strict-hand-off"]
     assert baseline.PROMPTS["baseline"] == baseline.SYSTEM

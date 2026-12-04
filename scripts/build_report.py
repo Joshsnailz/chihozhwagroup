@@ -23,6 +23,25 @@ def table(header: list[str], lines: list[list[str]]) -> str:
     return "\n".join(out) + "\n"
 
 
+def declines(every: dict) -> str:
+    """What was done with the questions to decline. Runs summarised before this was
+    counted do not have it."""
+    counted = every.get("decline_questions")
+    if not counted or not counted["of"]:
+        return "n/a"
+    # No readable reply, or a prompt that did not fit.
+    neither = f", and {counted['neither']} with no reply to read" if counted["neither"] else ""
+    return (
+        f"{counted['declined']}, {counted['handed_off']}, {counted['answered']} "
+        f"of {counted['of']}{neither}"
+    )
+
+
+def lenient(every: dict) -> str:
+    score = every.get("correct_if_a_hand_off_on_a_decline_counts")
+    return "n/a" if score is None else percent(score)
+
+
 def answering(runs: dict[str, dict]) -> str:
     lines = []
     for name, summary in runs.items():
@@ -34,7 +53,9 @@ def answering(runs: dict[str, dict]) -> str:
                 summary.get("retriever", "keyword"),
                 str(every["questions"]),
                 percent(every["correct"]),
+                lenient(every),
                 percent(every["right_action"]),
+                declines(every),
                 percent(every["all_needs_retrieved"]),
                 percent(every["correct_when_all_needs_retrieved"]),
                 f"{every['median_first_token_s']} s",
@@ -43,10 +64,18 @@ def answering(runs: dict[str, dict]) -> str:
                 str(every["failures"]),
             ]
         )
-    header = ["Run", "Prompt", "Retriever", "Questions", "Correct", "Right action"]
+    header = ["Run", "Prompt", "Retriever", "Questions", "Correct"]
+    header += ["Correct, with a hand-off on a question to decline counted right", "Right action"]
+    header += ["Questions to decline: declined, handed off, answered"]
     header += ["Facts retrieved", "Correct when retrieved", "First token, median"]
     header += ["First token, 95th percentile", "Failures"]
     note = (
+        "\nCorrect and Right action count a hand-off on a question the agent should "
+        "decline as wrong. The facts hand some such questions to the support team, so "
+        "those hand-offs are also shown as their own count, and Correct is given a "
+        "second time with them counted right. Both versions of Correct are a share of "
+        "all the questions scored, not of the questions to decline. The second is not "
+        "an upper bound: where a hand-off is right, a decline is wrong.\n"
         "\nFirst token is timed from the chat request, so the search before it is not "
         "counted, and with thinking on it is the first thinking token. Runs made from "
         "different builds of the knowledge base or the questions are not comparable: "
