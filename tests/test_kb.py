@@ -10,7 +10,7 @@ import pdfplumber
 import pytest
 
 from chihozhwagroup.facts import load_all
-from chihozhwagroup.kb import Site, build
+from chihozhwagroup.kb import Site, build, label, money
 from chihozhwagroup.tools import ToolSpec
 
 FACTS = Path(__file__).parent.parent / "facts"
@@ -155,6 +155,41 @@ def test_every_stated_value_appears_in_the_text(built, records, areas):
                 assert piece.casefold() in text.casefold(), (record["doc_id"], s["atom"], piece)
                 checked += 1
     assert checked > 10_000
+
+
+def test_a_price_is_never_shown_as_a_bare_number(areas):
+    site = Site(areas, areas[0].as_of)
+    prices = [
+        (atom.id, site.show(atom.id, atom.value))
+        for facts in areas
+        for atom in facts.atoms()
+        if "pence" in atom.id.rsplit(".", 1)[-1] and isinstance(atom.value, int)
+    ]
+    assert len(prices) > 100
+    assert {atom.rsplit(".", 1)[-1] for atom, _ in prices} >= {
+        "pence_per_minute",
+        "pence_per_text",
+        "amount_pence_per_day",
+    }
+    for atom, shown in prices:
+        assert shown == "free" or shown.startswith("£") or shown.endswith("p"), (atom, shown)
+    assert label("policy.broadband-outage-compensation.amount_pence_per_day") == "amount per day"
+    # A count in a period keeps the period, and a length of time still loses its unit.
+    assert label("policy.home-move.free_moves_per_12_months") == "free moves per 12 months"
+    assert label("plan.mobile-core.minimum_term_months") == "minimum term"
+
+
+def test_a_call_price_carries_its_unit_in_every_document_that_states_it(built, records):
+    stated = 0
+    for record in records:
+        rates = [s for s in record["states"] if s["atom"].endswith(".pence_per_minute")]
+        if not rates:
+            continue
+        text = read(built[0], record)
+        for s in rates:
+            assert money(s["value"]).casefold() in text.casefold(), (record["doc_id"], s["atom"])
+            stated += 1
+    assert stated > 50
 
 
 def test_steps_are_listed_in_the_order_the_facts_give(built, records, areas):

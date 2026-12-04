@@ -93,10 +93,12 @@ def label(field_name: str) -> str:
     if name in LABELS:
         return LABELS[name]
     for suffix in ("_pence", "_percent", "_gb", "_mbps", "_hour", *UNITS):
-        if name.endswith(suffix):
+        # `free_moves_per_12_months` is a count in a period: the period stays in the label.
+        if name.endswith(suffix) and not (suffix in UNITS and "_per_" in name):
             name = name.removesuffix(suffix)
             break
-    return name.replace("_", " ")
+    # `amount_pence_per_day` is shown as money, so its label is "amount per day".
+    return name.replace("pence_per_", "per_").replace("_", " ")
 
 
 @dataclass
@@ -291,7 +293,8 @@ class Site:
         if last == "actioned_by":
             return ACTORS[value]
         if isinstance(value, int):
-            if last.endswith("_pence"):
+            # A price is named `..._pence`, or `pence_per_...` when it is a rate.
+            if last.endswith("_pence") or "pence_per_" in last:
                 return money(value)
             if last.endswith("_percent"):
                 return f"{value}%"
