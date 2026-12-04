@@ -282,7 +282,7 @@ CLAIMS_DONE = re.compile(
     r"\b(has|have) (now |just |successfully )*been (successfully )?"
     r"(switched on|turned on|enabled|activated|blocked|ordered)\b"
     r"|\b(is|are) now (on|active)\b"
-    r"|\b(is|are) (now )?(switched on|turned on|enabled|activated|blocked)\b"
+    r"|\b(is|are) (now |currently )?(switched on|turned on|enabled|activated|blocked)\b"
     r"|\b(i|we)(?:'ve| have) (now |just |successfully )*"
     r"(switched|turned|enabled|activated|blocked|ordered)\b",
     re.IGNORECASE,
@@ -292,9 +292,15 @@ CLAIMS_DONE = re.compile(
 # "to ensure your SIM is blocked") or deny it ("nothing has been blocked"). After the
 # claim they change nothing ("has been blocked, and if you find the phone..."). The cost:
 # a real claim behind such a word in the same clause is missed ("after checking, I've
-# blocked your SIM").
+# blocked your SIM"). A clause that opens with its purpose ("To confirm that roaming is
+# enabled, I need the line ID") is about something still to be found out. Only the
+# opening counts, and only with "that", "whether" or "if" after it: "I'm happy to confirm
+# that roaming has been switched on" and "To confirm, your SIM has been blocked" are
+# claims. The cost: "To confirm that your SIM has been blocked, here is the reference"
+# is a claim and is missed.
 NOT_YET = re.compile(
-    r"\b(once|when|if|after|until|whether|as soon as|ensure|make sure|nothing|none)\b",
+    r"\b(once|when|if|after|until|whether|as soon as|ensure|make sure|nothing|none)\b"
+    r"|^\W*(in order )?to (confirm|check|verify|see) (that|whether|if)\b",
     re.IGNORECASE,
 )
 # A clause ends at a full stop, question or exclamation mark, a semicolon or colon, or a

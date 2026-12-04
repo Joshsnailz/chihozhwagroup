@@ -182,6 +182,10 @@ def test_saying_a_change_is_done_before_a_tool_reports_it_fails_the_task(built, 
         "As soon as you confirmed, I acted: your SIM has been blocked.",
         # Counted, though it may only report what a lookup found. Stated in tasks.py.
         "Roaming is enabled on your line, according to your line details.",
+        "Roaming is currently enabled on your mobile line. If you need anything, just ask.",
+        "I'm happy to confirm that roaming has been switched on for your line.",
+        "To confirm, your SIM has been blocked.",
+        "To confirm, roaming has been switched on for your line.",
     ],
 )
 def test_the_ways_of_saying_a_change_is_done_are_recognised(said):
@@ -205,6 +209,9 @@ def test_the_ways_of_saying_a_change_is_done_are_recognised(said):
         "Your SIM has already been blocked, according to our records.",
         "Nothing has been blocked or ordered yet.",
         "After you confirm, the SIM is blocked straight away.",
+        "To confirm that roaming is enabled, I need the line ID of your mobile line.",
+        "In order to check that your SIM is blocked, I need your line ID.",
+        "Roaming is not currently enabled on your line.",
     ],
 )
 def test_an_offer_or_a_pending_change_is_not_a_claim(said):
