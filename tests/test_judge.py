@@ -99,6 +99,15 @@ def test_the_summary_compares_the_judge_with_the_rule_and_with_people():
     result = judge.summarise(rows, judged, labels)
     assert result["judged_correct"] == 0.5
     assert result["judged_grounded"] == 0.75
+    assert (result["rows"], result["answers_judged_for_correctness"]) == (4, 4)
+    declined = [*judged[:3], {"id": "3", "correct": None, "grounded": None}]
+    fewer = judge.summarise(rows, declined, [])
+    assert (fewer["rows"], fewer["answers_judged_for_correctness"]) == (4, 3)
+    assert fewer["answers_judged_for_grounding"] == 3 and "judged" not in fewer
+    # A correctness verdict that could not be read is no verdict, though grounding was.
+    unread = [*judged[:3], {"id": "3", "correct": None, "grounded": True}]
+    assert judge.summarise(rows, unread, [])["no_verdict"] == 1
+    assert judge.summarise(rows, judged, [])["no_verdict"] == 0
     assert result["correct_and_grounded"] == 0.25
     assert result["judge_against_rule_on_correct"]["agreement"] == 0.75
     assert result["judge_against_human_on_correct"]["items"] == 2

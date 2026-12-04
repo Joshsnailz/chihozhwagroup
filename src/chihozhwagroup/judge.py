@@ -200,7 +200,13 @@ def summarise(rows: list[dict], judged: list[dict], labels: list[dict]) -> dict:
             "correct": len(against_human),
             "grounded": len(grounded_against_human),
         },
-        "judged": len(both),
+        # Only an answer is judged: a decline or a hand-off is scored by rule, and an
+        # answer to a question that should be declined is judged for grounding only.
+        # The two counts are of verdicts given; `no_verdict` is the answers sent to the
+        # judge that came back with one of theirs unreadable.
+        "rows": len(both),
+        "answers_judged_for_correctness": sum(1 for _, j in both if j["correct"] is not None),
+        "answers_judged_for_grounding": sum(1 for _, j in both if j["grounded"] is not None),
         "judged_correct": rate([j["correct"] for _, j in both]),
         "judged_grounded": rate([j["grounded"] for _, j in both]),
         "correct_and_grounded": rate(
@@ -209,7 +215,9 @@ def summarise(rows: list[dict], judged: list[dict], labels: list[dict]) -> dict:
         "no_verdict": sum(
             1
             for r, j in both
-            if r.get("action") == "answer" and j["grounded"] is None and r.get("reply")
+            if r.get("action") == "answer"
+            and r.get("reply")
+            and (j["grounded"] is None or (r["expected"] == "answer" and j["correct"] is None))
         ),
         "judge_against_rule_on_correct": agreement(pairs("correct", rule)),
         "judge_against_human_on_correct": agreement(against_human),
