@@ -18,7 +18,8 @@ one), if a run has no record of what produced it, a record that does not cover a
 rows, or a record without its models, inputs or settings, if a change was run on other
 question or wording files than the baseline, if a comparison's runs were scored again by
 another question file than their own or by code that is not a commit (`compare_runs.py
---one-key`, or a run rescored from a changed checkout), or if a change appears twice.
+--one-key`), if a run was made, or last scored again, from a checkout with changes in it,
+or if a change appears twice.
 
 The planned changes are the six that can raise the score on the generation questions:
 dense retrieval, hybrid retrieval, reranking, chunking, thinking on, and the strict
@@ -73,10 +74,17 @@ def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
             "without its models, inputs or settings, so what produced it is not known. "
             "Run it again in a new folder."
         )
-    # Scores written by `baseline --rescore` from a checkout with changes in it cannot
-    # be traced to a commit.
-    if any(str(mark).endswith("-changed") for run in runs for mark in run.get("rescored_at", [])):
-        raise SystemExit("A run was scored again by code that is not a commit. Rescore it.")
+    # The replies and the scores both have to be traceable to a commit: every commit
+    # the run was made at, and the last rescore, which replaces the scores of the
+    # earlier ones.
+    for run in runs:
+        marks = [*run.get("commits", []), *run.get("rescored_at", [])[-1:]]
+        if not run.get("commits") or any(not m or str(m).endswith("-changed") for m in marks):
+            raise SystemExit(
+                "A run was made, or last scored, by code that is not a commit. A run made "
+                "so is run again; one scored so is rescored from a checkout with no "
+                "changes in it."
+            )
     # The commits are left out: a run folder gains one each time it is resumed.
     if any(record["a"][part] != records[0]["a"][part] for record in records for part in RECORDED):
         raise SystemExit("The baseline's models, inputs or settings differ between comparisons.")

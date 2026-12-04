@@ -582,10 +582,22 @@ def test_a_decision_stops_on_comparisons_the_rule_does_not_cover():
         with pytest.raises(SystemExit, match="code that is not a commit"):
             again = scored_again(scored_at_commit=commit)
             decide([comparison("a", 0.5, 0.0, run_records=both, **again)], planned=8)
-    with pytest.raises(SystemExit, match="A run was scored again by code that is not a commit"):
-        rescored = {"a": base, "b": base | {"rescored_at": ["abc", "def-changed"]}}
-        decide([comparison("a", 0.5, 0.0, run_records=rescored)], planned=8)
-    rescored = {"a": base | {"rescored_at": ["abc"]}, "b": base}
+    # Replies and scores have to come from a commit: every commit of the run, and the
+    # last rescore.
+    for untraceable in (
+        {"rescored_at": ["abc", "def-changed"]},
+        {"rescored_at": ["abc", None]},
+        {"commits": ["aaa", "bbb-changed"]},
+        {"commits": ["aaa-changed", "bbb"]},
+        {"commits": ["aaa-changed"], "rescored_at": ["abc"]},
+        {"commits": [None]},
+        {"commits": []},
+    ):
+        with pytest.raises(SystemExit, match="made, or last scored, by code that is not a commit"):
+            rescored = {"a": base, "b": base | untraceable}
+            decide([comparison("a", 0.5, 0.0, run_records=rescored)], planned=8)
+    # A later rescore from a commit replaces the scores of an earlier one that was not.
+    rescored = {"a": base | {"rescored_at": ["abc-changed", "def"]}, "b": base}
     assert len(decide([comparison("a", 0.5, 0.0, run_records=rescored)], planned=8)) == 1
     with pytest.raises(SystemExit, match="does not cover all its rows"):
         partly = {"a": base, "b": base | {"not_recorded": "The first 9 rows..."}}
