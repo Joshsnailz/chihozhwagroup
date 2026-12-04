@@ -119,7 +119,13 @@ def score(question: dict, action: str, reply: str) -> dict:
         "correct": None,
     }
     if expected == "answer":
-        held = matches(question, reply) if action == "answer" else False
+        # A list answer cannot be scored by rule. It is left out whatever the model did:
+        # were a decline counted wrong and an answer left out, the questions a score is
+        # taken over would depend on the model's own action.
+        if isinstance(question["answer"], list):
+            held = None
+        else:
+            held = matches(question, reply) if action == "answer" else False
         result["answer_matches"] = held
         result["correct"] = held
     elif expected == "hand_off":

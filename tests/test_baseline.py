@@ -136,6 +136,14 @@ def test_the_action_is_scored_before_the_answer():
     assert handed["names_the_team"] is True
 
 
+def test_a_list_answer_is_left_unscored_whatever_the_model_did():
+    listed = question(answer=["mobile-plus", "mobile-unlimited"], answer_text="Mobile Plus")
+    for action in ("answer", "decline", "hand_off"):
+        scored = score(listed, action, "Mobile Plus and Mobile Unlimited.")
+        assert scored["correct"] is None
+        assert scored["right_action"] is (action == "answer")
+
+
 def test_one_question_end_to_end_keeps_the_trace(kb_dir, index):
     seen: list[dict] = []
     reply = json.dumps({"action": "answer", "reply": "It is £16 a month."})
