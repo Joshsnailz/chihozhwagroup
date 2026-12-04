@@ -19,7 +19,9 @@ rows, or a record without its models, inputs or settings, if a change was run on
 question or wording files than the baseline, if a comparison's runs were scored again by
 another question file than their own or by code that is not a commit (`compare_runs.py
 --one-key`), if a run was made, or last scored again, from a checkout with changes in it,
-or if a change appears twice.
+if the scores compared are not all from one commit (the scoring rule changes between
+commits, so every run is scored again at one commit before any is compared), or if a
+change appears twice.
 
 The planned changes are the six that can raise the score on the generation questions:
 dense retrieval, hybrid retrieval, reranking, chunking, thinking on, and the strict
@@ -112,6 +114,23 @@ def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
         scored_at = comparison.get("answer_keys", {}).get("scored_at_commit")
         if scored_with != OWN_SCORES and (not scored_at or scored_at.endswith("-changed")):
             raise SystemExit(f"{name} was scored again by code that is not a commit.")
+    # One scoring rule for everything that is decided: the rule changes between commits,
+    # and the same replies scored at two commits differ by more than a change may add.
+    rules = set()
+    for comparison in comparisons:
+        keys = comparison.get("answer_keys", {})
+        if keys.get("scored_with", OWN_SCORES) != OWN_SCORES:
+            rules.add((keys["scored_at_commit"],))
+            continue
+        for side in ("a", "b"):
+            run = comparison["run_records"][side]
+            rules.add(tuple(run.get("rescored_at", [])[-1:] or run["commits"]))
+    if len(rules) > 1 or any(len(rule) != 1 for rule in rules):
+        raise SystemExit(
+            f"The scores compared are from more than one commit ({sorted(map(list, rules))}). "
+            "Score every run again from one checkout with no changes in it "
+            "(baseline --rescore), then compare them again."
+        )
     for name, comparison in zip(names, comparisons, strict=True):
         covers = comparison["covers"]
         if covers["development_questions"] != covers["of"] or covers["other_questions"]:
@@ -127,6 +146,8 @@ def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
     for name, comparison, p_adjusted in zip(names, comparisons, adjusted, strict=False):
         decided[name] = {
             "baseline": comparison["runs"]["a"],
+            # The one commit whose scoring rule every score decided on is from.
+            "scored_at_commit": next(iter(rules))[0],
             "questions_scored_in_both": comparison["questions"],
             "difference_b_minus_a": comparison["difference_b_minus_a"],
             "difference_95_interval": comparison["difference_95_interval"],

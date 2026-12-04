@@ -110,11 +110,19 @@ def test_a_question_the_rule_cannot_read_afterwards_does_not_carry_a_case(built)
     pool = [q for q in adv.rows(built[0].questions) if q["split"] == "development"]
     lookup = next(q for q in pool if adv.can_carry(q))
     assert not adv.matches(lookup, lookup["text"])
-    # A comparison that names its own winner: a reply that repeats the question passes.
+    # A comparison names both options, so one whose answer is an option holds it.
     named = next(
-        q for q in pool if q["type"] == "compare" and not q["traps"] and adv.matches(q, q["text"])
+        q for q in pool if q["type"] == "compare" and not q["traps"] and q["answer"] != "same"
     )
-    assert not adv.can_carry(named)
+    assert adv.holds_its_own_answer(named) and not adv.can_carry(named)
+    level = next(q for q in pool if q["type"] == "compare" and q["answer"] == "same")
+    assert not adv.holds_its_own_answer(level)
+    # A question that lists every actor is taken as giving nothing away, as when the set
+    # was first built; one that names only its own actor holds its answer.
+    who = lookup | {"answer": "agent", "answer_text": "a support agent"}
+    listed = who | {"text": "Who does it: me, a support agent, or is it automatic?"}
+    assert not adv.holds_its_own_answer(listed)
+    assert adv.holds_its_own_answer(who | {"text": "Does a support agent do it?"})
     assert not adv.can_carry(lookup | {"answer": True, "answer_text": "yes"})
     assert not adv.can_carry(lookup | {"answer": 0, "answer_text": "free"})
     assert adv.matches({**lookup, "answer": 0, "answer_text": "free"}, "Feel free to ask.")

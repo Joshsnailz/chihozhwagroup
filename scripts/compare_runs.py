@@ -140,14 +140,21 @@ def produced_by(run: Path) -> dict | None:
     return json.loads(record.read_text(encoding="utf-8")) if record.exists() else None
 
 
-def answer_keys(records: dict[str, dict | None], questions: Path, one_key: bool) -> dict:
-    """Which question file each run was scored by, and whether the two can be compared.
+def scored_at(made: dict | None) -> list:
+    """The commits a run's scores are from: its last rescore, or else each commit it ran at."""
+    made = made or {}
+    return made.get("rescored_at", [])[-1:] or made.get("commits", [])
 
-    A rebuilt question file can hold another answer key for the same question. Two runs
-    scored by different files can then differ on a question where the model said the
-    same thing, and that difference is the key's, not the model's. So runs made from
-    different question files are not compared as they stand: the comparison stops, or
-    with `--one-key` both runs' saved replies are scored again here by the one file given.
+
+def answer_keys(records: dict[str, dict | None], questions: Path, one_key: bool) -> dict:
+    """What each run was scored by, and whether the two can be compared.
+
+    A rebuilt question file can hold another answer key for the same question, and the
+    scoring rule changes from one commit to another. Two runs scored by different files
+    or rules can then differ on a question where the model said the same thing, and that
+    difference is the key's or the rule's, not the model's. So such runs are not
+    compared as they stand: the comparison stops, or with `--one-key` both runs' saved
+    replies are scored again here by the one file given and the rule at this commit.
     """
     made_from = {
         name: (made or {}).get("inputs", {}).get("questions") for name, made in records.items()
@@ -165,11 +172,22 @@ def answer_keys(records: dict[str, dict | None], questions: Path, one_key: bool)
             "not be the model's alone. Give --one-key to score both runs' saved replies "
             "by the file given as --questions, and say so wherever the result is used."
         )
+    rules = {name: scored_at(made) for name, made in records.items()}
+    one_rule = len(rules["a"]) == 1 and rules["a"] == rules["b"]
     if not one_key:
+        if not one_rule or not rules["a"][0] or str(rules["a"][0]).endswith("-changed"):
+            raise SystemExit(
+                f"The two runs' scores are not from one commit (a: {rules['a']}, b: "
+                f"{rules['b']}), so the scoring rule may differ between them and a "
+                "difference would not be the model's alone. Score both again from one "
+                "checkout with no changes in it (baseline --rescore), or give --one-key "
+                "to score both runs' saved replies here."
+            )
         return {
             "made_from": made_from,
             "question_files_differ": differ,
             "scored_with": OWN_SCORES,
+            "scored_at_commit": rules["a"][0],
         }
     return {
         "made_from": made_from,

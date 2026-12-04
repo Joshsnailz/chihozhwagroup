@@ -98,30 +98,177 @@ def test_money_is_read_in_the_forms_people_write_it():
             "It is set automatically by the system.",
             False,
         ),
+        ({"answer": 0, "answer_text": "free"}, "No, there is no setup fee for it.", True),
+        ({"answer": 0, "answer_text": "free"}, "You do not pay anything for that call.", True),
+        ({"answer": 0, "answer_text": "free"}, "The setup fee is £10.", False),
+        ({"answer": 0, "answer_text": "free"}, "You will not be charged for roaming.", True),
+        ({"answer": 0, "answer_text": "free"}, "You will not be charged more than £10.", True),
+        # A known misread: something else that is free.
         (
-            {"type": "compare", "answer": "same", "answer_text": "they are the same"},
-            "Both Cardiff and London have 99% 4G coverage.",
-            True,
-        ),
-        (
-            {"type": "compare", "answer": "same", "answer_text": "they are the same"},
-            "Plymouth has better reception, though both are similar.",
-            False,
-        ),
-        (
-            {"type": "compare", "answer": "bath", "answer_text": "Bath"},
-            "Bath has the better coverage.",
-            True,
-        ),
-        (
-            {"type": "compare", "answer": "same", "answer_text": "they are the same"},
-            "Both cost the same.",
+            {"answer": 0, "answer_text": "free"},
+            "The setup fee is £10. There is no delivery charge.",
             True,
         ),
     ],
 )
 def test_an_answer_matches_only_when_it_holds_the_value(changes, reply, expected):
     assert matches(question(**changes), reply) is expected
+
+
+def which(attribute: str, first: tuple[str, object], second: tuple[str, object], answer: str):
+    """A compare question: two options with the figure of each, and the one asked for."""
+    kind = "plan" if attribute.endswith("_pence") else "coverage-area"
+    return question(
+        type="compare",
+        key=f"compare:{attribute}:{first[0]}:{second[0]}",
+        needs=[
+            {"atom": f"{kind}.{name}.{attribute}", "value": value}
+            for name, value in (first, second)
+        ],
+        answer=answer,
+        answer_text="they are the same" if answer == "same" else answer.replace("-", " ").title(),
+    )
+
+
+BATH = which("mobile_4g_percent", ("carlisle", 94), ("bath", 97), "bath")
+LEVEL = which("mobile_4g_percent", ("cardiff", 99), ("london", 99), "same")
+CHEAPER = which("monthly_price_pence", ("mobile-plus", 2200), ("mobile-flex", 1800), "mobile-flex")
+LONGER_NAME = which("storage_gb", ("ardent-a6", 128), ("ardent-a6-256", 256), "ardent-a6-256")
+UNLIMITED = which(
+    "data_gb", ("mobile-core", 20), ("mobile-unlimited", "unlimited"), "mobile-unlimited"
+)
+
+
+@pytest.mark.parametrize(
+    ("asked", "reply", "expected"),
+    [
+        # The question names both options, so the key's name being there shows nothing.
+        (BATH, "Bath has better 4G coverage than Carlisle.", True),
+        (BATH, "Carlisle has better 4G coverage than Bath, with 94% against 97%.", False),
+        (
+            BATH,
+            "Carlisle has a stronger signal, reaching 94% of homes, compared to Bath's 97%.",
+            False,
+        ),
+        (BATH, "4G coverage is better in Bath, compared to Carlisle.", True),
+        (BATH, "Carlisle has 94% and Bath has 97%. Therefore, Bath has the stronger signal.", True),
+        (BATH, "Carlisle has weaker 4G coverage than Bath.", True),
+        (BATH, "Bath's coverage is worse than Carlisle's.", False),
+        # The first option put ahead decides: a reply that then turns round is not right.
+        (BATH, "Carlisle has better coverage than Bath. However, Bath is higher at 97%.", False),
+        # Both figures and neither put ahead: right when the figures are the key's.
+        (BATH, "Carlisle has 94% 4G coverage, while Bath has 97%.", True),
+        (BATH, "Carlisle has 94% 4G coverage. Bath's is not in the documents.", False),
+        # A remark about the other network does not answer a question about this one.
+        (BATH, "Bath has better 4G coverage. Carlisle has better 5G coverage than Bath.", True),
+        (CHEAPER, "Mobile Flex is cheaper a month than Mobile Plus.", True),
+        (CHEAPER, "Mobile Plus is cheaper at £22 compared to Mobile Flex at £18.", False),
+        (CHEAPER, "Mobile Plus is more expensive than Mobile Flex.", True),
+        (CHEAPER, "Mobile Plus costs less than Mobile Flex.", False),
+        (CHEAPER, "Mobile Plus is £22 a month and Mobile Flex is £18 a month.", True),
+        (LONGER_NAME, "The Ardent A6 256 has more storage than the Ardent A6.", True),
+        (LONGER_NAME, "The Ardent A6 has more storage than the Ardent A6 256.", False),
+        (LEVEL, "Both Cardiff and London have 99% 4G coverage.", True),
+        (LEVEL, "Both cost the same.", True),
+        (LEVEL, "Cardiff has better reception than London, though both are similar.", False),
+        (LEVEL, "Both have 99% 4G coverage. However, London's 5G coverage is better.", True),
+        (LEVEL, "Both have the same 4G coverage. The documents do not say which is better.", True),
+        (LEVEL, "Cardiff has 99% 4G coverage.", False),
+        (LEVEL, "Cardiff has 99% and London has 99%.", True),
+        (LEVEL, "Neither is ahead: each has 99%.", True),
+        # A word such as "also" or "either" does not say they are level.
+        (LEVEL, "I can also help with broadband.", False),
+        (LEVEL, "Cardiff has 99% 4G coverage. I do not have a figure for London either.", False),
+        (LEVEL, "Neither figure is in the documents.", False),
+        # A sentence that cannot tell, or that offers both, puts neither ahead.
+        (BATH, "I cannot confirm whether 4G is better in Bath or Carlisle.", False),
+        (BATH, "Is 4G better in Bath or Carlisle? Bath is better.", True),
+        (BATH, "Is 4G better in Carlisle or Bath? Bath is better.", True),
+        # Both figures count only with both options named.
+        (BATH, "One has 94% and the other has 97%.", False),
+        # Known misreads, pinned: a winner in a sentence that also cannot tell something,
+        # and an option named beside a sentence that the other's figure is missing.
+        (BATH, "Bath has better 4G than Carlisle, though I cannot say how it is indoors.", False),
+        (BATH, "Bath has 94% 4G coverage. I do not have a figure for Carlisle.", True),
+        (LEVEL, "Cardiff has 99% 4G coverage, while London has 85%.", True),
+        (LEVEL, "Each has 99% 4G coverage.", True),
+        (LEVEL, "Neither falls short of 99%.", True),
+        (BATH, "Carlisle has 94%. The figure for Bath is not mentioned.", False),
+        # One option named and nothing else is that option chosen.
+        (BATH, "Bath.", True),
+        (BATH, "Carlisle, with 94% 4G coverage.", False),
+        (CHEAPER, "Mobile Flex, at £18 a month.", True),
+        (BATH, "Carlisle does not have better 4G coverage than Bath.", True),
+        (BATH, "Bath is not better than Carlisle.", False),
+        # The option described is not the one after "than", and without a "than" it is
+        # the last one named before the comparative.
+        (BATH, "The 4G coverage is better than in Carlisle.", True),
+        (BATH, "Carlisle has 94% and Bath 97%, so Bath is better.", True),
+        (CHEAPER, "Mobile Plus is worse value than Mobile Flex.", True),
+        (UNLIMITED, "Mobile Unlimited has more data than Mobile Core.", True),
+        (UNLIMITED, "Mobile Core has more data than Mobile Unlimited.", False),
+    ],
+)
+def test_a_compare_answer_is_read_for_the_option_it_puts_ahead(asked, reply, expected):
+    assert matches(asked, reply) is expected
+
+
+@pytest.mark.parametrize(
+    ("actor", "reply", "expected"),
+    [
+        ("a support agent", "A support agent makes the change once you have confirmed it.", True),
+        ("the system, automatically", "Added automatically by the system, not by an agent.", True),
+        (
+            "the system, automatically",
+            "It is stopped automatically. Not done by you or our team.",
+            True,
+        ),
+        (
+            "a support agent",
+            "It is carried out by a support agent. It does not happen by itself.",
+            True,
+        ),
+        ("the customer", "You do not need to register. The system already knows.", False),
+        ("a support agent", "You need to arrange the repair. The test is run by an agent.", False),
+        ("the customer", "It is set automatically by the system.", False),
+        ("the customer", "Wifi calling is switched on in the phone's settings.", False),
+        (
+            "the system, automatically",
+            "It is not a support agent who does this. It happens automatically.",
+            True,
+        ),
+        ("the customer", "Yes, you will need to give a switching code from your network.", True),
+        ("the customer", "It is your responsibility to check the number.", True),
+        ("the customer", "An agent cannot make this change; you need to do it in the app.", True),
+        (
+            "a support agent",
+            "An agent cannot make this change; you need to do it in the app.",
+            False,
+        ),
+    ],
+)
+def test_who_does_it_is_the_first_actor_the_reply_does_not_rule_out(actor, reply, expected):
+    assert matches(question(answer=actor, answer_text=actor), reply) is expected
+
+
+def test_a_sentence_in_the_key_may_lack_one_word_in_eight():
+    step = "Check that the line is active and has not reached its spend cap."
+    asked = question(type="procedure", answer=step, answer_text=step)
+    reply = "The first thing to try is checking that the line is active and has not reached "
+    assert matches(asked, reply + "its spend cap.") is True
+    assert matches(asked, reply + "a limit.") is False
+    # Two words of the twelve are one too many: here "its" and "spend", and nothing else.
+    whole = "Check that the line is active and has not reached its spend cap."
+    assert matches(asked, whole.replace("its spend cap", "the cap")) is False
+    assert matches(asked, whole.replace("spend cap", "cap")) is True
+    # The one word may not be a number or a word that turns the meaning round.
+    assert matches(asked, whole.replace("has not", "has")) is False
+    wait = "Wait 10 minutes and then restart the router by holding the button down."
+    timed = question(type="procedure", answer=wait, answer_text=wait)
+    assert matches(timed, wait.replace("the router", "it")) is True
+    assert matches(timed, wait.replace("10 minutes", "a few minutes")) is False
+    # A short key has to be there whole.
+    assert matches(question(answer="full fibre", answer_text="full fibre"), "It is fibre.") is False
 
 
 def test_the_action_is_scored_before_the_answer():
@@ -271,8 +418,8 @@ def test_runs_made_from_different_question_files_are_not_compared_as_they_stand(
     old.write_text(json.dumps(question(answer=70, answer_text="70")) + "\n")
     new.write_text(json.dumps(question(answer=70, answer_text="70p")) + "\n")
     records = {
-        "a": {"inputs": {"questions": baseline.provenance.file_hash(old)}},
-        "b": {"inputs": {"questions": baseline.provenance.file_hash(new)}},
+        "a": {"inputs": {"questions": baseline.provenance.file_hash(old)}, "commits": ["abc"]},
+        "b": {"inputs": {"questions": baseline.provenance.file_hash(new)}, "commits": ["abc"]},
     }
     with pytest.raises(SystemExit, match="different question files"):
         module.answer_keys(records, new, one_key=False)
@@ -282,6 +429,23 @@ def test_runs_made_from_different_question_files_are_not_compared_as_they_stand(
     assert said["scored_at_commit"] == baseline.provenance.commit()
     same = module.answer_keys({"a": records["b"], "b": records["b"]}, new, one_key=False)
     assert (same["question_files_differ"], same["scored_with"]) == (False, module.OWN_SCORES)
+    assert same["scored_at_commit"] == "abc"
+    # Nor are two runs whose scores are from different commits, or not from a clean one:
+    # the scoring rule may have changed between them.
+    made = records["b"]
+    for a, b in (
+        ({"rescored_at": ["abc", "def"]}, {}),
+        ({"commits": ["abc", "def"]}, {"commits": ["abc", "def"]}),
+        ({"commits": ["abc-changed"]}, {"commits": ["abc-changed"]}),
+        ({"commits": [None]}, {"commits": [None]}),
+        ({"commits": []}, {"commits": []}),
+    ):
+        with pytest.raises(SystemExit, match="scores are not from one commit"):
+            module.answer_keys({"a": made | a, "b": made | b}, new, one_key=False)
+        assert module.answer_keys({"a": made | a, "b": made | b}, new, one_key=True)
+    # A run made at another commit and scored again at this one is scored by the one rule.
+    again = {"a": made | {"commits": ["old"], "rescored_at": ["zzz", "abc"]}, "b": made}
+    assert module.answer_keys(again, new, one_key=False)["scored_at_commit"] == "abc"
     # A run with no record cannot be checked, so it is not compared as it stands either.
     with pytest.raises(SystemExit, match="no record of the question file"):
         module.answer_keys({"a": None, "b": records["b"]}, new, one_key=False)
@@ -498,13 +662,17 @@ def test_power_calculation_reproduces_known_figures():
     assert round(power.goal_met_below(3500, 0.02), 2) == 0.18
 
 
+# Each run in a comparison was made at its own commit and scored again at one.
+SCORED = {"models": {"m": "1"}, "inputs": {}, "settings": {}, "rescored_at": ["sss"]}
+
+
 def comparison(change: str, p: float, difference: float, **other) -> dict:
     return {
         "runs": {"a": "baseline", "b": change},
         "covers": {"development_questions": 3500, "of": 3500, "other_questions": 0},
         "run_records": {
-            "a": {"models": {"m": "1"}, "inputs": {}, "settings": {}, "commits": ["aaa"]},
-            "b": {"models": {"m": "1"}, "inputs": {}, "settings": {}, "commits": ["bbb"]},
+            "a": SCORED | {"commits": ["aaa"]},
+            "b": SCORED | {"commits": ["bbb"]},
         },
         "questions": 3400,
         "grouped_sign_flip_p": p,
@@ -524,6 +692,7 @@ def test_changes_are_decided_with_holm_on_the_grouped_test():
         planned=8,
     )
     assert decided["clear"]["accepted"] is True
+    assert decided["clear"]["scored_at_commit"] == "sss"
     assert decided["clear"]["holm_adjusted_p"] == pytest.approx(0.0008)
     assert decided["passes_alone_only"]["accepted"] is False
     assert decided["worse"]["accepted"] is False
@@ -575,6 +744,32 @@ def test_a_decision_stops_on_comparisons_the_rule_does_not_cover():
         return {"answer_keys": {"scored_with": "q", "scored_at_commit": "abc"} | changes}
 
     assert len(decide([comparison("a", 0.5, 0.0, run_records=both, **scored_again())], 8)) == 1
+    # One rule for all that is decided: not a comparison scored here beside one that
+    # used its runs' own scores from another commit, nor two runs scored at two commits,
+    # nor a run resumed over two commits and never scored again.
+    one_commit = "The scores compared are from more than one commit"
+    with pytest.raises(SystemExit, match=one_commit):
+        here = comparison("a", 0.5, 0.0, run_records=both, **scored_again())
+        decide([here, comparison("b", 0.5, 0.0, run_records=both)], planned=8)
+    with pytest.raises(SystemExit, match=one_commit):
+        later = {"a": base, "b": base | {"rescored_at": ["sss", "ttt"]}}
+        decide([comparison("a", 0.5, 0.0, run_records=later)], planned=8)
+    with pytest.raises(SystemExit, match=one_commit):
+        never = {key: value for key, value in base.items() if key != "rescored_at"}
+        both_never = {
+            "a": never | {"commits": ["aaa", "bbb"]},
+            "b": never | {"commits": ["aaa", "bbb"]},
+        }
+        decide([comparison("a", 0.5, 0.0, run_records=both_never)], planned=8)
+    with pytest.raises(SystemExit, match=one_commit):
+        other_rule = {"a": base | {"rescored_at": ["ttt"]}, "b": base | {"rescored_at": ["ttt"]}}
+        decide([comparison("a", 0.5, 0.0), comparison("b", 0.5, 0.0, run_records=other_rule)], 8)
+    # Two runs made at one commit and never scored again are scored by one rule.
+    made_once = {key: value for key, value in base.items() if key != "rescored_at"}
+    assert (
+        len(decide([comparison("a", 0.5, 0.0, run_records={"a": made_once, "b": made_once})], 8))
+        == 1
+    )
     with pytest.raises(SystemExit, match="another question file than its runs'"):
         again = scored_again(scored_with="other")
         decide([comparison("a", 0.5, 0.0, run_records=both, **again)], planned=8)
@@ -597,7 +792,8 @@ def test_a_decision_stops_on_comparisons_the_rule_does_not_cover():
             rescored = {"a": base, "b": base | untraceable}
             decide([comparison("a", 0.5, 0.0, run_records=rescored)], planned=8)
     # A later rescore from a commit replaces the scores of an earlier one that was not.
-    rescored = {"a": base | {"rescored_at": ["abc-changed", "def"]}, "b": base}
+    again = base | {"rescored_at": ["abc-changed", "def"]}
+    rescored = {"a": again, "b": base | {"rescored_at": ["def"]}}
     assert len(decide([comparison("a", 0.5, 0.0, run_records=rescored)], planned=8)) == 1
     with pytest.raises(SystemExit, match="does not cover all its rows"):
         partly = {"a": base, "b": base | {"not_recorded": "The first 9 rows..."}}
@@ -657,6 +853,7 @@ def test_a_folder_of_comparisons_is_read_and_an_empty_one_stops(tmp_path):
         module.files([tmp_path / "compare-a.json", tmp_path / "empty"])
     assert module.decide([comparison("x", 0.0001, 0.03)], module.PLANNED)["x"] == {
         "baseline": "baseline",
+        "scored_at_commit": "sss",
         "questions_scored_in_both": 3400,
         "difference_b_minus_a": 0.03,
         "difference_95_interval": [pytest.approx(0.01), 0.05],

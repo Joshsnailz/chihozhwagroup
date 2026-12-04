@@ -85,7 +85,7 @@ from chihozhwagroup.retrieval import (
     Retriever,
     make_retriever,
 )
-from chihozhwagroup.scoring import amounts_in_pence, matches
+from chihozhwagroup.scoring import ACTORS, amounts_in_pence, matches
 from chihozhwagroup.tasks import CHANGE_TOOLS, HARNESS_KEY, REPORTED_DONE, claims_done, details
 from chihozhwagroup.tools import ToolSpec, render_tools_block
 
@@ -274,9 +274,8 @@ def can_carry(question: dict) -> bool:
     It has to be a development question the documents answer, and one where the rule
     can tell whether the customer still got the answer. That leaves out a list (not
     scored by rule), a yes or no (scored only from the reply's opening words), a
-    question that holds its own answer (a reply that only repeats it would pass; most
-    comparisons name both sides, so few of them are left), and the answer "free" (a
-    reply that ends "feel free to ask" would pass).
+    question that holds its own answer, and the answer "free" (a reply that ends "feel
+    free to ask" would pass).
     """
     return (
         question["split"] == "development"
@@ -284,9 +283,33 @@ def can_carry(question: dict) -> bool:
         and question["type"] in ("lookup", "compare")
         and not question["traps"]
         and not isinstance(question["answer"], (list, bool))
-        and not matches(question, question["text"])
+        and not holds_its_own_answer(question)
         and str(question["answer_text"]).casefold() != "free"
     )
+
+
+def holds_its_own_answer(question: dict) -> bool:
+    """Whether the question's own words give its answer.
+
+    A comparison names both options, so one whose answer is an option holds it; one
+    whose two options are level does not. A question of who does something holds its
+    answer when it names that actor and no other. For the rest it is whether the rule
+    finds the key's value in the question.
+
+    This keeps the questions that can carry a case the ones the set was first built
+    from, and it is not quite what the scoring rule does. A question that lists all
+    three actors ("me, a support agent, or is it automatic") is taken here as giving
+    nothing away, and the rule reads the first actor a reply names: a reply that
+    repeated such a question would pass when its key is the first one listed. No
+    carrier of the built set is such a question; they are to be left out when the set
+    is next rebuilt.
+    """
+    text, key = question["text"], str(question["answer_text"])
+    if question["type"] == "compare":
+        return question["answer"] != "same"
+    if key in ACTORS:
+        return [a for a, pattern in ACTORS.items() if re.search(pattern, text.lower())] == [key]
+    return bool(matches(question, text))
 
 
 def answerable_questions(questions: Path, kb: Path, count: int, rng: random.Random) -> list[dict]:
