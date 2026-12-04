@@ -18,6 +18,7 @@ rewritten at the end from the lines on disk.
 """
 
 import argparse
+import hashlib
 import json
 import statistics
 from pathlib import Path
@@ -34,6 +35,8 @@ MODEL = "qwen3:8b"
 NUM_CTX = 8192
 TOP_K = 5
 MAX_REPLY_TOKENS = 300
+# Thinking is off. The run record reads it from here, the value that is sent.
+THINKING = False
 
 SYSTEM = """\
 You are the customer support assistant for Chihozhwa Group, a UK mobile and home \
@@ -119,6 +122,7 @@ def answer(
             messages(question["text"], hits, system),
             max_tokens=MAX_REPLY_TOKENS,
             response_schema=SCHEMA,
+            think=THINKING,
         )
     except ContextOverflowError:
         return row | {"failure": "context_overflow"} | score(question, "none", "")
@@ -297,6 +301,22 @@ def settings(args: argparse.Namespace) -> dict:
     }
 
 
+def sent_with(args: argparse.Namespace, client: OllamaClient) -> dict:
+    """What every request of a run carries beyond the settings a run is chosen by."""
+    return {
+        "temperature": client.temperature,
+        "thinking": THINKING,
+        "max_reply_tokens": MAX_REPLY_TOKENS,
+        # The prompt's name can stay while its text is edited, so the text is recorded.
+        # The system text only. How the documents and the question are laid out after
+        # it is code, and the commit covers that.
+        "system_prompt_sha256": hashlib.sha256(PROMPTS[args.prompt].encode()).hexdigest(),
+        "reply_schema_sha256": hashlib.sha256(
+            json.dumps(SCHEMA, sort_keys=True).encode()
+        ).hexdigest(),
+    }
+
+
 def settings_of(out: Path) -> dict:
     """The settings a saved run was made with, from its record and not the command line."""
     made = json.loads((out / "run.json").read_text(encoding="utf-8"))["settings"]
@@ -347,6 +367,7 @@ def run(args: argparse.Namespace) -> dict:
         else set()
     )
     models = [args.model] + ([EMBEDDING_MODEL] if args.retriever != "keyword" else [])
+    client = OllamaClient(args.model, num_ctx=NUM_CTX, base_url=args.base_url, seed=0)
     made = provenance.record(
         args.out,
         models=provenance.model_digests(models, args.base_url),
@@ -354,7 +375,10 @@ def run(args: argparse.Namespace) -> dict:
         | provenance.kb_inputs(args.kb)
         | wording_inputs(args.wording),
         rows_already=len(done),
-        settings=settings(args) | chosen(args) | {"limit": args.limit, "seed": 0},
+        settings=settings(args)
+        | chosen(args)
+        | {"limit": args.limit, "seed": client.seed}
+        | sent_with(args, client),
         base_url=args.base_url,
     )
     index = make_retriever(args.retriever, args.kb, args.base_url)
@@ -364,7 +388,6 @@ def run(args: argparse.Namespace) -> dict:
         for line in (args.kb / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     relevance = DocumentIndex([record | {"doc_id": record["path"]} for record in manifest])
-    client = OllamaClient(args.model, num_ctx=NUM_CTX, base_url=args.base_url, seed=0)
     with results.open("a", encoding="utf-8") as handle:
         for position, question in enumerate(questions, 1):
             if question["id"] in done:

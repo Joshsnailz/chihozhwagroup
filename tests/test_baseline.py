@@ -246,6 +246,61 @@ def test_a_hand_off_on_a_question_to_decline_is_its_own_count():
     assert baseline.summarise(rows[:2])["all"]["decline_questions"]["of"] == 0
 
 
+def test_the_run_record_holds_what_every_request_carries():
+    client = OllamaClient("subject", num_ctx=8192, transport=says("{}"))
+    sent = baseline.sent_with(argparse.Namespace(prompt="baseline"), client)
+    assert (sent["temperature"], sent["thinking"], sent["max_reply_tokens"]) == (0.0, False, 300)
+    strict = baseline.sent_with(argparse.Namespace(prompt="strict-hand-off"), client)
+    # The prompt's text is recorded, so an edit under the same name shows.
+    assert strict["system_prompt_sha256"] != sent["system_prompt_sha256"]
+    assert strict["reply_schema_sha256"] == sent["reply_schema_sha256"]
+
+
+def test_a_request_asks_for_thinking_as_the_record_says(index):
+    seen: list[dict] = []
+    reply = json.dumps({"action": "answer", "answer": "It is £16 a month."})
+    client = OllamaClient("subject", num_ctx=8192, transport=says(reply, seen))
+    baseline.answer(client, index, question(), baseline.PROMPTS["baseline"])
+    assert seen[0]["think"] is baseline.THINKING
+
+
+def test_a_run_writes_what_every_request_carried_into_its_record(kb_dir, tmp_path, monkeypatch):
+    questions = tmp_path / "questions.jsonl"
+    questions.write_text(json.dumps(question(subsets=["smoke"], key="k", traps=[])) + "\n")
+    reply = json.dumps({"action": "answer", "reply": "It is £16 a month."})
+    client = OllamaClient("subject", num_ctx=8192, transport=says(reply))
+    monkeypatch.setattr(baseline, "OllamaClient", lambda *a, **k: client)
+    monkeypatch.setattr(baseline.provenance, "model_digests", lambda names, url: {"subject": "d"})
+    monkeypatch.setattr(baseline.provenance, "environment", lambda url, models: {"python": "3"})
+    monkeypatch.setattr(baseline.provenance, "commit", lambda: "abc")
+    out = tmp_path / "run"
+    args = argparse.Namespace(
+        questions=questions, subset=None, wording=None, split=None, limit=0, out=out,
+        model="subject", retriever="keyword", base_url="http://localhost:1", kb=kb_dir,
+        prompt="baseline", top_k=5,
+    )  # fmt: skip
+    baseline.run(args)
+    settings = json.loads((out / "run.json").read_text())["settings"]
+    assert settings == settings | baseline.sent_with(args, client) | {"seed": 0}
+    assert settings["thinking"] is False and settings["max_reply_tokens"] == 300
+    # A record made before these were kept does not match, and the message says why
+    # and where to resume from.
+    earlier = {k: v for k, v in settings.items() if k not in baseline.sent_with(args, client)}
+    made = json.loads((out / "run.json").read_text()) | {"settings": earlier, "commits": ["old"]}
+    (out / "run.json").write_text(json.dumps(made))
+    with pytest.raises(SystemExit, match=r"a record without these.*started at \(old\)"):
+        baseline.run(args)
+    # The first commit is the one named, whatever the run was resumed at afterwards.
+    (out / "run.json").write_text(json.dumps(made | {"commits": ["old", "later-changed"]}))
+    with pytest.raises(SystemExit, match=r"started at \(old\)"):
+        baseline.run(args)
+    # A setting that really changed still gets the plain message.
+    args.top_k = 3
+    (out / "run.json").write_text(json.dumps(made | {"settings": settings}))
+    with pytest.raises(SystemExit, match="started with something different: settings.top_k"):
+        baseline.run(args)
+
+
 def test_the_report_row_has_a_cell_for_each_heading_and_shows_the_decline_counts():
     report = script("build_report")
     every = {

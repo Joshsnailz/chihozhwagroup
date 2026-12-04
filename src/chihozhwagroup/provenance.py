@@ -160,6 +160,12 @@ def record(
     `rows_already` is how many result rows the folder holds. A folder with rows and no
     record was started before records were kept: what produced those rows is not known,
     and the record says so instead of claiming them.
+
+    A record can lack a setting or input for two reasons: the code that made it did not
+    record it yet, or the command has since been given an option it did not have (a
+    split, a second wording file). The record cannot tell the two apart, so the message
+    names both. A run started on earlier code is resumed from the commit it was started
+    at, where the record still matches.
     """
     made: dict[str, Any] = {
         "models": models,
@@ -176,6 +182,21 @@ def record(
             if (key in values) != (key in earlier.get(part, {}))
             or values[key] != earlier[part][key]
         ]
+        not_recorded_then = [
+            f"{part}.{key}"
+            for part, values in made.items()
+            for key in sorted(values)
+            if key not in earlier.get(part, {})
+        ]
+        if changed and changed == not_recorded_then:
+            started = [c for c in earlier.get("commits", []) if c] or ["not recorded"]
+            raise SystemExit(
+                f"{out_dir} has a record without these: {', '.join(changed)}. Either the "
+                "command has an option the run was not started with, or the run was "
+                "started before they were recorded. Give the command as it was first "
+                f"given, from the commit the run was started at ({started[0]}), or start "
+                "a new run folder."
+            )
         if changed:
             raise SystemExit(
                 f"{out_dir} was started with something different: {', '.join(changed)}. "
