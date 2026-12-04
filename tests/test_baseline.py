@@ -1,5 +1,6 @@
 """The baseline's parts: keyword search, the scoring rules, and one question end to end."""
 
+import argparse
 import json
 from pathlib import Path
 
@@ -367,6 +368,16 @@ def test_a_decision_stops_on_comparisons_the_rule_does_not_cover():
         len(decide([comparison("a", 0.5, 0.0), comparison("b", 0.5, 0.0, run_records=resumed)], 8))
         == 2
     )
+    with pytest.raises(SystemExit, match="different question or wording files"):
+        one = base | {"inputs": {"questions": "q", "wording": "w", "wording_2": "d", "kb": "k"}}
+        other = base | {"inputs": {"questions": "q", "wording": "w", "kb": "k"}}
+        decide([comparison("a", 0.5, 0.0, run_records={"a": one, "b": other})], planned=8)
+    with pytest.raises(SystemExit, match="different question or wording files"):
+        third = one | {"inputs": one["inputs"] | {"wording_3": "x"}}
+        decide([comparison("a", 0.5, 0.0, run_records={"a": third, "b": one})], planned=8)
+    # The knowledge base may differ: a change to chunking rebuilds it.
+    rebuilt = one | {"inputs": one["inputs"] | {"kb": "other"}}
+    assert len(decide([comparison("a", 0.5, 0.0, run_records={"a": one, "b": rebuilt})], 8)) == 1
     with pytest.raises(SystemExit, match="does not cover all its rows"):
         partly = {"a": base, "b": base | {"not_recorded": "The first 9 rows..."}}
         decide([comparison("a", 0.5, 0.0, run_records=partly)], planned=8)
@@ -434,6 +445,59 @@ def test_a_folder_of_comparisons_is_read_and_an_empty_one_stops(tmp_path):
     }
 
 
+def test_questions_are_taken_from_one_split_and_reworded_from_several_files(tmp_path):
+    rows = [
+        question(id="q-1"),
+        question(id="q-2", type="unknown_product", expected="decline"),
+        question(id="q-3", type="hand_off", expected="hand_off"),
+        question(id="q-4"),
+        question(id="q-5", split="held_out"),
+    ]
+    questions = tmp_path / "questions.jsonl"
+    questions.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    answers, declines = tmp_path / "answers.jsonl", tmp_path / "declines.jsonl"
+    answers.write_text(json.dumps({"id": "q-1", "text": "What's Mobile Core a month?"}) + "\n")
+    declines.write_text(json.dumps({"id": "q-2", "text": "Got a Mobile Ultra plan?"}) + "\n")
+
+    loaded = baseline.load_questions(questions, None, [answers, declines], "development")
+    assert [(q["id"], q["wording"]) for q in loaded] == [
+        ("q-1", "reworded"),
+        ("q-2", "reworded"),
+        ("q-3", "written by hand"),
+        ("q-4", "template"),
+    ]
+    assert loaded[0]["text"] == "What's Mobile Core a month?"
+    assert loaded[3]["text"] == question()["text"]
+    assert len(baseline.load_questions(questions, None, None)) == 5
+    assert [q["id"] for q in baseline.load_questions(questions, None, None, "held_out")] == ["q-5"]
+
+    with pytest.raises(SystemExit, match="q-1 is reworded in more than one"):
+        baseline.load_questions(questions, None, [answers, answers])
+    twice = tmp_path / "twice.jsonl"
+    twice.write_text(answers.read_text() * 2)
+    with pytest.raises(SystemExit, match="q-1 is in .*twice.jsonl twice"):
+        baseline.load_questions(questions, None, [twice])
+    # A file that rewords none of the questions asked: an empty one, or one for other questions.
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("")
+    with pytest.raises(SystemExit, match="empty.jsonl rewords none"):
+        baseline.load_questions(questions, None, [answers, empty], "development")
+    with pytest.raises(SystemExit, match="answers.jsonl rewords none"):
+        baseline.load_questions(questions, None, [answers], "held_out")
+
+
+def test_the_run_record_names_each_wording_file_and_the_split_only_when_given(tmp_path):
+    first, second = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    assert baseline.wording_inputs(None) == {}
+    assert baseline.wording_inputs([first]) == {"wording": first}
+    assert baseline.wording_inputs([first, second]) == {"wording": first, "wording_2": second}
+    assert baseline.chosen(argparse.Namespace(subset="smoke", split=None)) == {"subset": "smoke"}
+    assert baseline.chosen(argparse.Namespace(subset=None, split="development")) == {
+        "subset": None,
+        "split": "development",
+    }
+
+
 def test_rescoring_keeps_the_run_record_and_says_it_was_rescored(tmp_path, monkeypatch):
     import argparse
 
@@ -461,6 +525,7 @@ def test_rescoring_keeps_the_run_record_and_says_it_was_rescored(tmp_path, monke
     args = argparse.Namespace(
         questions=questions,
         subset=None,
+        split=None,
         wording=None,
         out=out,
         model="m",

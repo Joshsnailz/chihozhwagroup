@@ -15,7 +15,8 @@ It stops if a comparison is not on the whole development set and nothing else, i
 comparisons do not share one baseline (the same folder name, and the same models, inputs
 and settings in its run record; the commits are not compared, since a resumed run gains
 one), if a run has no record of what produced it, a record that does not cover all its
-rows, or a record without its models, inputs or settings, or if a change appears twice.
+rows, or a record without its models, inputs or settings, if a change was run on other
+question or wording files than the baseline, or if a change appears twice.
 
 The planned changes are the six that can raise the score on the generation questions:
 dense retrieval, hybrid retrieval, reranking, chunking, thinking on, and the strict
@@ -71,6 +72,19 @@ def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
     # The commits are left out: a run folder gains one each time it is resumed.
     if any(record["a"][part] != records[0]["a"][part] for record in records for part in RECORDED):
         raise SystemExit("The baseline's models, inputs or settings differ between comparisons.")
+    # A change is run on the baseline's questions in the baseline's wording. The other
+    # inputs may be what the change is (a rebuilt knowledge base for chunking).
+    for name, record in zip(names, records, strict=True):
+        asked = [
+            {
+                key: value
+                for key, value in record[side]["inputs"].items()
+                if key == "questions" or key.startswith("wording")
+            }
+            for side in ("a", "b")
+        ]
+        if asked[0] != asked[1]:
+            raise SystemExit(f"{name} compares runs made from different question or wording files.")
     for name, comparison in zip(names, comparisons, strict=True):
         covers = comparison["covers"]
         if covers["development_questions"] != covers["of"] or covers["other_questions"]:

@@ -9,6 +9,10 @@ so Ollama's prefix cache applies to the instruction.
 
     uv run python -m chihozhwagroup.baseline --subset smoke --out data/runs/baseline-smoke
 
+The run every change is compared with is the development split in reworded form:
+
+    uv run python -m chihozhwagroup.baseline --split development --wording data/rewording-full/reworded.jsonl data/rewording-declines/reworded.jsonl --out data/runs/baseline-development
+
 A run appends one line per question and can be stopped and resumed. `summary.json` is
 rewritten at the end from the lines on disk.
 """
@@ -184,20 +188,61 @@ def summarise(rows: list[dict]) -> dict:
     return {name: one(group) for name, group in sorted(groups.items())}
 
 
-def load_questions(path: Path, subset: str | None, wording: Path | None) -> list[dict]:
+def load_questions(
+    path: Path,
+    subset: str | None,
+    wording: list[Path] | None,
+    split: str | None = None,
+) -> list[dict]:
+    """The questions to ask, each in its reworded form where one of the wording files has it.
+
+    The wording files do not overlap: the answerable questions were reworded with the
+    retrieval set and the ones to decline apart from it. A question in two files would
+    make the wording depend on the order they were given in, so that stops the run, and
+    so does a file that rewords none of the questions asked.
+    """
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
     if subset:
         rows = [r for r in rows if subset in r.get("subsets", [])]
-    reworded = {}
-    if wording:
-        for line in wording.read_text(encoding="utf-8").splitlines():
-            reworded[json.loads(line)["id"]] = json.loads(line)["text"]
+    if split:
+        rows = [r for r in rows if r["split"] == split]
+    asked = {r["id"] for r in rows}
+    reworded: dict[str, str] = {}
+    for file in wording or []:
+        texts = {}
+        for line in file.read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            if row["id"] in texts:
+                raise SystemExit(f"{row['id']} is in {file} twice.")
+            texts[row["id"]] = row["text"]
+        both = sorted(texts.keys() & reworded.keys())
+        if both:
+            raise SystemExit(f"{both[0]} is reworded in more than one wording file.")
+        # An empty file, or one made from another question set, would leave its questions
+        # in template wording with nothing to show for it but a count in the summary.
+        if not texts.keys() & asked:
+            raise SystemExit(f"{file} rewords none of the questions this run asks.")
+        reworded |= texts
     return [
         r | {"text": reworded[r["id"]], "wording": "reworded"}
         if r["id"] in reworded
         else r | {"wording": "written by hand" if r["type"] == "hand_off" else "template"}
         for r in rows
     ]
+
+
+def wording_inputs(wording: list[Path] | None) -> dict[str, Path]:
+    """The wording files as inputs of the run record: `wording`, then `wording_2` and so on."""
+    return {
+        "wording" if position == 1 else f"wording_{position}": file
+        for position, file in enumerate(wording or [], 1)
+    }
+
+
+def chosen(args: argparse.Namespace) -> dict:
+    """Which questions were asked. The split is recorded only when one was asked for, so
+    the record of a run made before the option existed still matches."""
+    return {"subset": args.subset} | ({"split": args.split} if args.split else {})
 
 
 def settings(args: argparse.Namespace) -> dict:
@@ -212,7 +257,8 @@ def settings(args: argparse.Namespace) -> dict:
 
 def rescore(args: argparse.Namespace) -> dict:
     """Score the saved replies again, after a change to the scoring rules. No model is called."""
-    by_id = {q["id"]: q for q in load_questions(args.questions, args.subset, args.wording)}
+    questions = load_questions(args.questions, args.subset, args.wording, args.split)
+    by_id = {q["id"]: q for q in questions}
     results = args.out / "results.jsonl"
     rows = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
     rows = [row | score(by_id[row["id"]], row["action"], row.get("reply", "")) for row in rows]
@@ -230,7 +276,7 @@ def rescore(args: argparse.Namespace) -> dict:
 
 
 def run(args: argparse.Namespace) -> dict:
-    questions = load_questions(args.questions, args.subset, args.wording)
+    questions = load_questions(args.questions, args.subset, args.wording, args.split)
     if args.limit:
         questions = questions[: args.limit]
     args.out.mkdir(parents=True, exist_ok=True)
@@ -246,9 +292,9 @@ def run(args: argparse.Namespace) -> dict:
         models=provenance.model_digests(models, args.base_url),
         inputs={"questions": args.questions}
         | provenance.kb_inputs(args.kb)
-        | ({"wording": args.wording} if args.wording else {}),
+        | wording_inputs(args.wording),
         rows_already=len(done),
-        settings=settings(args) | {"subset": args.subset, "limit": args.limit, "seed": 0},
+        settings=settings(args) | chosen(args) | {"limit": args.limit, "seed": 0},
         base_url=args.base_url,
     )
     index = make_retriever(args.retriever, args.kb, args.base_url)
@@ -280,8 +326,12 @@ def main() -> None:
     parser.add_argument("--kb", type=data_path, default="data/kb")
     parser.add_argument("--questions", type=data_path, default="data/questions/generation.jsonl")
     parser.add_argument("--subset", help="smoke, nightly, gold or gold_blind")
+    parser.add_argument("--split", choices=("development", "held_out"))
     parser.add_argument(
-        "--wording", type=data_path, help="reworded.jsonl from chihozhwagroup.rewording"
+        "--wording",
+        type=data_path,
+        nargs="+",
+        help="one or more reworded.jsonl files from chihozhwagroup.rewording",
     )
     parser.add_argument("--out", type=data_path, required=True)
     parser.add_argument("--limit", type=int, default=0)
