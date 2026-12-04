@@ -512,14 +512,25 @@ def test_the_run_record_names_each_wording_file_and_the_split_only_when_given(tm
 
 
 def test_rescoring_keeps_the_run_record_and_says_it_was_rescored(tmp_path, monkeypatch):
-    import argparse
-
     monkeypatch.setattr(baseline.provenance, "commit", lambda: "abc")
     questions = tmp_path / "questions.jsonl"
     questions.write_text(json.dumps(question()) + "\n")
     out = tmp_path / "run"
     out.mkdir()
-    (out / "run.json").write_text(json.dumps({"models": {"m": "1"}, "commits": ["old"]}))
+    record = {
+        "models": {"m": "1"},
+        "inputs": {"questions": baseline.provenance.file_hash(questions)},
+        "settings": {
+            "model": "m",
+            "prompt": "strict-hand-off",
+            "retriever": "hybrid",
+            "num_ctx": 8192,
+            "top_k": 3,
+            "subset": "smoke",
+        },
+        "commits": ["old"],
+    }
+    (out / "run.json").write_text(json.dumps(record))
     row = {
         "id": "q-1",
         "type": "lookup",
@@ -535,20 +546,39 @@ def test_rescoring_keeps_the_run_record_and_says_it_was_rescored(tmp_path, monke
         "wording": "template",
     }
     (out / "results.jsonl").write_text(json.dumps(row) + "\n")
-    args = argparse.Namespace(
-        questions=questions,
-        subset=None,
-        split=None,
-        wording=None,
-        out=out,
-        model="m",
-        prompt="baseline",
-        retriever="keyword",
-        top_k=5,
-    )
+    # The command line is not asked for the prompt or the retriever the run was made with.
+    args = argparse.Namespace(questions=questions, out=out)
     summary = baseline.rescore(args)
-    made = {"models": {"m": "1"}, "commits": ["old"], "rescored_at": ["abc"]}
+    made = record | {"rescored_at": ["abc"]}
     assert summary["produced_by"] == made
     assert json.loads((out / "run.json").read_text()) == made
     assert summary["rescored_at_commit"] == "abc"
     assert json.loads((out / "results.jsonl").read_text())["correct"] is True
+    assert (summary["model"], summary["prompt"], summary["retriever"], summary["top_k"]) == (
+        "m",
+        "strict-hand-off",
+        "hybrid",
+        3,
+    )
+
+
+def test_rescoring_stops_on_a_question_file_the_run_was_not_made_from(tmp_path):
+    questions = tmp_path / "questions.jsonl"
+    questions.write_text(json.dumps(question()) + "\n")
+    out = tmp_path / "run"
+    out.mkdir()
+    made_from = baseline.provenance.file_hash(questions)
+    (out / "run.json").write_text(json.dumps({"inputs": {"questions": made_from}}))
+    row = {"id": "q-1", "action": "answer", "reply": "It is 16 a month."}
+    (out / "results.jsonl").write_text(json.dumps(row) + "\n")
+    # The same question with its key rebuilt: the saved reply would be scored by another key.
+    questions.write_text(json.dumps(question(answer_text="£16.00")) + "\n")
+    args = argparse.Namespace(questions=questions, out=out)
+    with pytest.raises(SystemExit, match="not the questions file this run was made from"):
+        baseline.rescore(args)
+    assert json.loads((out / "results.jsonl").read_text()) == row
+    # A run from before records were kept: nothing says what it was made from.
+    (out / "run.json").unlink()
+    with pytest.raises(SystemExit, match="has no run.json"):
+        baseline.rescore(args)
+    assert json.loads((out / "results.jsonl").read_text()) == row

@@ -264,19 +264,37 @@ def settings(args: argparse.Namespace) -> dict:
     }
 
 
+def settings_of(out: Path) -> dict:
+    """The settings a saved run was made with, from its record and not the command line."""
+    made = json.loads((out / "run.json").read_text(encoding="utf-8"))["settings"]
+    return {key: made[key] for key in ("model", "prompt", "retriever", "num_ctx", "top_k")}
+
+
 def rescore(args: argparse.Namespace) -> dict:
-    """Score the saved replies again, after a change to the scoring rules. No model is called."""
-    questions = load_questions(args.questions, args.subset, args.wording, args.split)
-    by_id = {q["id"]: q for q in questions}
+    """Score the saved replies again, after a change to the scoring rules. No model is called.
+
+    The answer key is the question file the run was made from. A rebuilt file can hold
+    another key for the same question, and replies given from one set of documents would
+    then be scored by the key of another, so a different file stops the rescore, and so
+    does a run folder with no record of what it was made from.
+    """
+    if not (args.out / "run.json").exists():
+        raise SystemExit(
+            f"{args.out} has no run.json, so the question file and settings it was made "
+            "with are not known, and its replies cannot be scored again against them."
+        )
+    provenance.same_input(args.out, "questions", args.questions)
+    by_id = {q["id"]: q for q in load_questions(args.questions, None, None)}
     results = args.out / "results.jsonl"
     rows = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
     rows = [row | score(by_id[row["id"]], row["action"], row.get("reply", "")) for row in rows]
+    made_with = settings_of(args.out)
     provenance.replace_rows(results, rows)
     # The replies are the run's; the scores are from the rules at this commit. The note
     # goes in run.json, which is what a comparison of two runs reads.
     made = provenance.mark_rescored(args.out)
     summary = (
-        settings(args)
+        made_with
         | {"produced_by": made, "rescored_at_commit": provenance.commit()}
         | summarise(rows)
     )
