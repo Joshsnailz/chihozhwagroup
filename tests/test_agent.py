@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from chihozhwagroup import mockdata
-from chihozhwagroup.agent import GAVE_UP, SEARCH, Agent, ApiBackend
+from chihozhwagroup.agent import GAVE_UP, SEARCH, THINKING, Agent, ApiBackend
 from chihozhwagroup.api import create_app
 from chihozhwagroup.ollama import OllamaClient
 from chihozhwagroup.retrieval import Hit
@@ -93,6 +93,8 @@ def test_a_search_result_is_given_back_and_the_model_is_asked_again(api):
     assert "<tool_call>" in sent[-2]["content"]
     # The tools are written into the system prompt, and the `tools` field is not sent.
     assert SEARCH.name in sent[0]["content"]
+    # Thinking is asked for as the run records say it is: off.
+    assert [request["think"] for request in seen] == [THINKING, THINKING] == [False, False]
     assert "set_roaming" in sent[0]["content"]
     assert "tools" not in seen[0]
 

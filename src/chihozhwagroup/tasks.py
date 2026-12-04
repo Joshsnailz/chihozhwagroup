@@ -45,7 +45,15 @@ import httpx
 from fastapi.testclient import TestClient
 
 from chihozhwagroup import provenance
-from chihozhwagroup.agent import MAX_REPLY_TOKENS, MAX_STEPS, NUM_CTX, TOP_K, Agent, ApiBackend
+from chihozhwagroup.agent import (
+    MAX_REPLY_TOKENS,
+    MAX_STEPS,
+    NUM_CTX,
+    THINKING,
+    TOP_K,
+    Agent,
+    ApiBackend,
+)
 from chihozhwagroup.api import create_app
 from chihozhwagroup.config import data_path
 from chihozhwagroup.ollama import OllamaClient
@@ -633,6 +641,7 @@ def run(args: argparse.Namespace) -> dict:
             "tasks": args.tasks,
             **provenance.kb_inputs(args.kb),
             "database": args.database,
+            "facts": args.facts,
         },
         rows_already=len(done),
         settings={
@@ -641,8 +650,7 @@ def run(args: argparse.Namespace) -> dict:
             "limit": args.limit,
             "seed": client.seed,
             "temperature": client.temperature,
-            # The agent never asks for thinking, and the client's default is off.
-            "thinking": False,
+            "thinking": THINKING,
             "top_k": TOP_K,
             "max_steps": MAX_STEPS,
             "max_reply_tokens": MAX_REPLY_TOKENS,

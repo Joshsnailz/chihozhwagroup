@@ -26,6 +26,8 @@ NUM_CTX = 12288
 MAX_STEPS = 8
 TOP_K = 5
 MAX_REPLY_TOKENS = 400
+# Thinking is off for the agent. Run records read it from here, the value that is sent.
+THINKING = False
 
 SEARCH = ToolSpec(
     name="search_knowledge_base",
@@ -172,7 +174,9 @@ class Agent:
 
     def _ask(self) -> Any:
         with self.tracer.start_as_current_span("model") as span:
-            result = self.client.chat(self.messages, tools=self.tools, max_tokens=MAX_REPLY_TOKENS)
+            result = self.client.chat(
+                self.messages, tools=self.tools, max_tokens=MAX_REPLY_TOKENS, think=THINKING
+            )
             span.set_attribute("model", self.client.model)
             span.set_attribute("prompt_tokens", result.prompt_tokens)
             span.set_attribute("output_tokens", result.output_tokens)

@@ -33,6 +33,28 @@ def test_a_resumed_run_stops_when_a_model_an_input_or_a_setting_has_changed(tmp_
         record()
 
 
+def test_a_folder_is_hashed_by_the_names_and_contents_of_its_files(tmp_path):
+    folder = tmp_path / "facts"
+    (folder / "inner").mkdir(parents=True)
+    (folder / "a.yaml").write_text("one", encoding="utf-8")
+    (folder / "inner" / "b.yaml").write_text("two", encoding="utf-8")
+    before = provenance.file_hash(folder)
+    assert provenance.file_hash(folder) == before
+    (folder / "inner" / "b.yaml").write_text("three", encoding="utf-8")
+    changed = provenance.file_hash(folder)
+    assert changed != before
+    (folder / "inner" / "b.yaml").rename(folder / "inner" / "c.yaml")
+    renamed = provenance.file_hash(folder)
+    assert renamed not in (before, changed)
+    # A hidden file the desktop leaves behind is not a change to the folder.
+    (folder / ".DS_Store").write_bytes(b"\x00")
+    assert provenance.file_hash(folder) == renamed
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (tmp_path / "empty-file").write_bytes(b"")
+    assert provenance.file_hash(empty) != provenance.file_hash(tmp_path / "empty-file")
+
+
 def test_the_commit_is_recorded_and_not_compared(tmp_path, monkeypatch):
     monkeypatch.setattr(provenance, "commit", lambda: "aaa")
     provenance.record(tmp_path, models={}, inputs={}, settings={})

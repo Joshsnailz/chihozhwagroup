@@ -481,3 +481,46 @@ def test_the_report_leaves_out_task_runs_it_cannot_stand_behind(tmp_path):
     assert "%" not in lines["all"]
     assert "enforced by the API" in lines["wrong_identity"] and "%" not in lines["wrong_identity"]
     assert "100.0% (21 to 100)" in lines["outage"]
+
+
+def test_a_run_records_the_facts_it_was_served_from_and_that_thinking_was_off(
+    template, tmp_path, monkeypatch
+):
+    made = tmp_path / "tasks"
+    tasks.build(template, made, per_kind=1, seed=7)
+    kb = tmp_path / "kb"
+    kb.mkdir()
+    for name in ("manifest.jsonl", "manifest.json"):
+        (kb / name).write_text("{}\n", encoding="utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        chunks = [
+            {"message": {"role": "assistant", "content": "I can't help with that."}},
+            {"message": {"content": ""}, "done": True, "prompt_eval_count": 2000, "eval_count": 9},
+        ]
+        return httpx.Response(200, content="\n".join(json.dumps(c) for c in chunks).encode())
+
+    client = OllamaClient("subject", num_ctx=12288, transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(tasks, "OllamaClient", lambda *a, **k: client)
+    monkeypatch.setattr(tasks, "make_retriever", lambda *a, **k: NoDocuments())
+    monkeypatch.setattr(provenance, "model_digests", lambda names, url: {"subject": "d"})
+    monkeypatch.setattr(provenance, "environment", lambda url, models: {"python": "3"})
+    monkeypatch.setattr(provenance, "commit", lambda: "abc")
+    out = tmp_path / "run"
+    tasks.run(
+        argparse.Namespace(
+            tasks=made / "tasks.jsonl",
+            database=template,
+            facts=FACTS,
+            kb=kb,
+            out=out,
+            limit=0,
+            model="subject",
+            retriever="keyword",
+            base_url="http://localhost:1",
+            otlp=None,
+        )
+    )
+    made_by = json.loads((out / "run.json").read_text())
+    assert made_by["inputs"]["facts"] == provenance.file_hash(FACTS)
+    assert made_by["settings"]["thinking"] is False

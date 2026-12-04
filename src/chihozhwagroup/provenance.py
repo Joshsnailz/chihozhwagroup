@@ -18,7 +18,20 @@ import httpx
 
 
 def file_hash(path: Path) -> str:
+    """The hash of a file, or of a folder: every file under it, by name and content.
+
+    Hidden files are left out. The desktop writes them into a folder unasked, and a run
+    must not look changed because of one.
+    """
     digest = hashlib.sha256()
+    if path.is_dir():
+        digest.update(b"folder\n")
+        for inner in sorted(p for p in path.rglob("*") if p.is_file()):
+            name = inner.relative_to(path)
+            if any(part.startswith(".") for part in name.parts):
+                continue
+            digest.update(f"{name.as_posix()}\0{file_hash(inner)}\n".encode())
+        return digest.hexdigest()
     with path.open("rb") as handle:
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
