@@ -10,6 +10,10 @@ whole groups of questions that share a key are resampled, not single questions. 
 keys come from the question set.
 
     uv run python scripts/compare_runs.py data/runs/baseline-smoke-reworded data/runs/strict-smoke-reworded
+
+Two runs made from different question files are not compared as they stand, because an
+answer key may differ between the files. `--one-key` scores both runs' saved replies by
+the file given as `--questions` first, and the output says that it did.
 """
 
 import argparse
@@ -22,7 +26,11 @@ from scipy.stats import bootstrap, permutation_test
 from statsmodels.stats.contingency_tables import mcnemar
 
 from chihozhwagroup.config import data_path
+from chihozhwagroup.provenance import commit, file_hash
+from chihozhwagroup.scoring import score
 
+# What `answer_keys.scored_with` says when nothing was scored again here.
+OWN_SCORES = "each run's own scores"
 # Random sign flips for the grouped test. The smallest p-value it can give is 2 in this.
 FLIPS = 100_000
 
@@ -132,17 +140,85 @@ def produced_by(run: Path) -> dict | None:
     return json.loads(record.read_text(encoding="utf-8")) if record.exists() else None
 
 
+def answer_keys(records: dict[str, dict | None], questions: Path, one_key: bool) -> dict:
+    """Which question file each run was scored by, and whether the two can be compared.
+
+    A rebuilt question file can hold another answer key for the same question. Two runs
+    scored by different files can then differ on a question where the model said the
+    same thing, and that difference is the key's, not the model's. So runs made from
+    different question files are not compared as they stand: the comparison stops, or
+    with `--one-key` both runs' saved replies are scored again here by the one file given.
+    """
+    made_from = {
+        name: (made or {}).get("inputs", {}).get("questions") for name, made in records.items()
+    }
+    known = None not in made_from.values()
+    differ: bool | str = made_from["a"] != made_from["b"] if known else "not known"
+    if differ and not one_key:
+        raise SystemExit(
+            (
+                "The two runs were made from different question files"
+                if known
+                else "A run has no record of the question file it was made from"
+            )
+            + ", so an answer key may have changed between them and a difference would "
+            "not be the model's alone. Give --one-key to score both runs' saved replies "
+            "by the file given as --questions, and say so wherever the result is used."
+        )
+    if not one_key:
+        return {
+            "made_from": made_from,
+            "question_files_differ": differ,
+            "scored_with": OWN_SCORES,
+        }
+    return {
+        "made_from": made_from,
+        "question_files_differ": differ,
+        "scored_with": file_hash(questions),
+        # The scores compared are from the rules at this commit, not the runs' own.
+        "scored_at_commit": commit(),
+    }
+
+
+def scored_by(rows: dict[str, dict], questions: Path) -> dict[str, dict]:
+    """The run's saved replies scored by this question file. Nothing is written.
+
+    Every row has to be in the file: a row left out without a word would make the
+    comparison one of fewer questions than the runs hold.
+    """
+    by_id = {q["id"]: q for q in map(json.loads, questions.read_text("utf-8").splitlines())}
+    missing = [i for i in rows if i not in by_id]
+    if missing:
+        raise SystemExit(
+            f"{len(missing)} of the run's {len(rows)} questions are not in {questions}, "
+            "so it cannot be scored by that file."
+        )
+    return {
+        i: row | score(by_id[i], row["action"], row.get("reply", "")) for i, row in rows.items()
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("a", type=data_path)
     parser.add_argument("b", type=data_path)
     parser.add_argument("--questions", type=data_path, default="data/questions/generation.jsonl")
     parser.add_argument("--out", type=data_path)
+    parser.add_argument(
+        "--one-key",
+        action="store_true",
+        help="score both runs' saved replies by --questions before comparing them",
+    )
     args = parser.parse_args()
     a, b = load(args.a), load(args.b)
+    records = {"a": produced_by(args.a), "b": produced_by(args.b)}
+    keys = answer_keys(records, args.questions, args.one_key)
+    if args.one_key:
+        a, b = scored_by(a, args.questions), scored_by(b, args.questions)
     result = {
         "runs": {"a": args.a.name, "b": args.b.name},
-        "run_records": {"a": produced_by(args.a), "b": produced_by(args.b)},
+        "run_records": records,
+        "answer_keys": keys,
         "covers": coverage(a, b, args.questions),
     } | compare(a, b, question_keys(args.questions))
     text = json.dumps(result, indent=2) + "\n"

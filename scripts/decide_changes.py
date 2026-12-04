@@ -16,7 +16,9 @@ comparisons do not share one baseline (the same folder name, and the same models
 and settings in its run record; the commits are not compared, since a resumed run gains
 one), if a run has no record of what produced it, a record that does not cover all its
 rows, or a record without its models, inputs or settings, if a change was run on other
-question or wording files than the baseline, or if a change appears twice.
+question or wording files than the baseline, if a comparison's runs were scored again by
+another question file than their own or by code that is not a commit (`compare_runs.py
+--one-key`, or a run rescored from a changed checkout), or if a change appears twice.
 
 The planned changes are the six that can raise the score on the generation questions:
 dense retrieval, hybrid retrieval, reranking, chunking, thinking on, and the strict
@@ -37,6 +39,8 @@ from chihozhwagroup.config import data_path
 ALPHA = 0.05
 PLANNED = 6
 RECORDED = ("models", "inputs", "settings")
+# As `compare_runs.py` writes it when the runs' own scores were compared.
+OWN_SCORES = "each run's own scores"
 NEEDED = ("runs", "run_records", "covers", "questions", "grouped_sign_flip_p")
 
 
@@ -69,6 +73,10 @@ def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
             "without its models, inputs or settings, so what produced it is not known. "
             "Run it again in a new folder."
         )
+    # Scores written by `baseline --rescore` from a checkout with changes in it cannot
+    # be traced to a commit.
+    if any(str(mark).endswith("-changed") for run in runs for mark in run.get("rescored_at", [])):
+        raise SystemExit("A run was scored again by code that is not a commit. Rescore it.")
     # The commits are left out: a run folder gains one each time it is resumed.
     if any(record["a"][part] != records[0]["a"][part] for record in records for part in RECORDED):
         raise SystemExit("The baseline's models, inputs or settings differ between comparisons.")
@@ -85,6 +93,17 @@ def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
         ]
         if asked[0] != asked[1]:
             raise SystemExit(f"{name} compares runs made from different question or wording files.")
+    # A comparison whose runs were scored again by one question file is decided only when
+    # that file is the one the runs were made from. One made before this was recorded
+    # compared the runs' own scores.
+    for name, comparison in zip(names, comparisons, strict=True):
+        scored_with = comparison.get("answer_keys", {}).get("scored_with", OWN_SCORES)
+        made_from = comparison["run_records"]["a"]["inputs"].get("questions")
+        if scored_with not in (OWN_SCORES, made_from):
+            raise SystemExit(f"{name} was scored by another question file than its runs'.")
+        scored_at = comparison.get("answer_keys", {}).get("scored_at_commit")
+        if scored_with != OWN_SCORES and (not scored_at or scored_at.endswith("-changed")):
+            raise SystemExit(f"{name} was scored again by code that is not a commit.")
     for name, comparison in zip(names, comparisons, strict=True):
         covers = comparison["covers"]
         if covers["development_questions"] != covers["of"] or covers["other_questions"]:

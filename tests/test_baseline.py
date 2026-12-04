@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import httpx
@@ -264,6 +265,69 @@ def test_a_request_asks_for_thinking_as_the_record_says(index):
     assert seen[0]["think"] is baseline.THINKING
 
 
+def test_runs_made_from_different_question_files_are_not_compared_as_they_stand(tmp_path):
+    module = script("compare_runs")
+    old, new = tmp_path / "old.jsonl", tmp_path / "new.jsonl"
+    old.write_text(json.dumps(question(answer=70, answer_text="70")) + "\n")
+    new.write_text(json.dumps(question(answer=70, answer_text="70p")) + "\n")
+    records = {
+        "a": {"inputs": {"questions": baseline.provenance.file_hash(old)}},
+        "b": {"inputs": {"questions": baseline.provenance.file_hash(new)}},
+    }
+    with pytest.raises(SystemExit, match="different question files"):
+        module.answer_keys(records, new, one_key=False)
+    said = module.answer_keys(records, new, one_key=True)
+    assert said["question_files_differ"] is True
+    assert said["scored_with"] == baseline.provenance.file_hash(new)
+    assert said["scored_at_commit"] == baseline.provenance.commit()
+    same = module.answer_keys({"a": records["b"], "b": records["b"]}, new, one_key=False)
+    assert (same["question_files_differ"], same["scored_with"]) == (False, module.OWN_SCORES)
+    # A run with no record cannot be checked, so it is not compared as it stands either.
+    with pytest.raises(SystemExit, match="no record of the question file"):
+        module.answer_keys({"a": None, "b": records["b"]}, new, one_key=False)
+    unknown = module.answer_keys({"a": None, "b": records["b"]}, new, one_key=True)
+    assert unknown["question_files_differ"] == "not known"
+    # The same reply, wrong by the old key and right by the new one, is scored by one file.
+    saved = {"q-1": {"id": "q-1", "action": "answer", "reply": "It costs 70p a minute.",
+                     "correct": False}}  # fmt: skip
+    assert module.scored_by(saved, new)["q-1"]["correct"] is True
+    assert module.scored_by(saved, new)["q-1"]["reply"] == "It costs 70p a minute."
+    # A row the file does not hold is not dropped without a word.
+    with pytest.raises(SystemExit, match="1 of the run's 2 questions are not in"):
+        module.scored_by(saved | {"q-9": saved["q-1"]}, new)
+
+
+def test_one_key_scores_both_runs_before_they_are_compared(tmp_path, monkeypatch, capsys):
+    module = script("compare_runs")
+    old, new = tmp_path / "old.jsonl", tmp_path / "new.jsonl"
+    asked = [question(id=f"q-{n}", answer=70, answer_text="70", key=f"k{n}") for n in (1, 2)]
+    old.write_text("".join(json.dumps(q) + "\n" for q in asked))
+    new.write_text("".join(json.dumps(q | {"answer_text": "70p"}) + "\n" for q in asked))
+    for name, file, said in (("before", old, "£0.70 a minute"), ("after", new, "70p a minute")):
+        folder = tmp_path / name
+        folder.mkdir()
+        made = {"inputs": {"questions": baseline.provenance.file_hash(file)}}
+        (folder / "run.json").write_text(json.dumps(made))
+        rows = [
+            {"id": q["id"], "expected": "answer", "action": "answer", "reply": said}
+            | {"correct": name == "after"}
+            for q in asked
+        ]
+        (folder / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    command = ["compare_runs.py", str(tmp_path / "before"), str(tmp_path / "after")]
+    monkeypatch.setattr(sys, "argv", [*command, "--questions", str(new)])
+    with pytest.raises(SystemExit, match="different question files"):
+        module.main()
+    monkeypatch.setattr(sys, "argv", [*command, "--questions", str(new), "--one-key"])
+    module.main()
+    result = json.loads(capsys.readouterr().out)
+    # By their own scores the runs differ on both questions. By one key they agree: the
+    # reply was right before as well, and only the key had changed.
+    assert (result["correct_a"], result["correct_b"]) == (1.0, 1.0)
+    assert result["right_in_b_only"] == 0
+    assert result["answer_keys"]["scored_with"] == baseline.provenance.file_hash(new)
+
+
 def test_a_run_writes_what_every_request_carried_into_its_record(kb_dir, tmp_path, monkeypatch):
     questions = tmp_path / "questions.jsonl"
     questions.write_text(json.dumps(question(subsets=["smoke"], key="k", traps=[])) + "\n")
@@ -503,6 +567,26 @@ def test_a_decision_stops_on_comparisons_the_rule_does_not_cover():
     # The knowledge base may differ: a change to chunking rebuilds it.
     rebuilt = one | {"inputs": one["inputs"] | {"kb": "other"}}
     assert len(decide([comparison("a", 0.5, 0.0, run_records={"a": one, "b": rebuilt})], 8)) == 1
+    # Scored again by one question file: decided only when that file is the runs' own,
+    # and the code that scored is a commit.
+    both = {"a": one, "b": one}
+
+    def scored_again(**changes) -> dict:
+        return {"answer_keys": {"scored_with": "q", "scored_at_commit": "abc"} | changes}
+
+    assert len(decide([comparison("a", 0.5, 0.0, run_records=both, **scored_again())], 8)) == 1
+    with pytest.raises(SystemExit, match="another question file than its runs'"):
+        again = scored_again(scored_with="other")
+        decide([comparison("a", 0.5, 0.0, run_records=both, **again)], planned=8)
+    for commit in ("abc-changed", None):
+        with pytest.raises(SystemExit, match="code that is not a commit"):
+            again = scored_again(scored_at_commit=commit)
+            decide([comparison("a", 0.5, 0.0, run_records=both, **again)], planned=8)
+    with pytest.raises(SystemExit, match="A run was scored again by code that is not a commit"):
+        rescored = {"a": base, "b": base | {"rescored_at": ["abc", "def-changed"]}}
+        decide([comparison("a", 0.5, 0.0, run_records=rescored)], planned=8)
+    rescored = {"a": base | {"rescored_at": ["abc"]}, "b": base}
+    assert len(decide([comparison("a", 0.5, 0.0, run_records=rescored)], planned=8)) == 1
     with pytest.raises(SystemExit, match="does not cover all its rows"):
         partly = {"a": base, "b": base | {"not_recorded": "The first 9 rows..."}}
         decide([comparison("a", 0.5, 0.0, run_records=partly)], planned=8)
