@@ -300,6 +300,67 @@ def test_a_change_made_in_another_conversation_is_seen(client, db):
     assert first(db, state, line["line_id"])[0] == 0
 
 
+def test_an_id_does_not_depend_on_what_other_customers_did_before(template, tmp_path):
+    """The model is shown these ids, so one conversation must not change another's."""
+
+    def ids(busy_first: bool) -> list[str]:
+        database = tmp_path / f"busy-{busy_first}.sqlite"
+        shutil.copy(template, database)
+        client = TestClient(create_app(database, FACTS, KEY))
+        db = sqlite3.connect(database)
+        db.row_factory = sqlite3.Row
+        # Two lines of two different customers.
+        lines = db.execute(
+            ACTIVE_LINE + " group by customer_id order by line_id limit 2"
+        ).fetchall()
+        if busy_first:
+            other = Agent(client, lines[0]["customer_id"])
+            for enabled in (True, False):
+                asked = other.call("set_roaming", line_id=lines[0]["line_id"], enabled=enabled)
+                other.customer_decides(asked.json()["confirmation_id"])
+            other.call("hand_off", team="billing team", summary="A question about a bill.")
+            other.call(
+                "create_ticket",
+                category="cannot-send-texts",
+                service_ref=lines[0]["line_id"],
+                summary="Texts have failed to send since this morning.",
+            )
+        agent = Agent(client, lines[1]["customer_id"])
+        found = [
+            agent.call("set_roaming", line_id=lines[1]["line_id"], enabled=True).json()[
+                "confirmation_id"
+            ],
+            agent.call("hand_off", team="billing team", summary="A question.").json()["handoff_id"],
+            agent.call(
+                "create_ticket",
+                category="cannot-send-texts",
+                service_ref=lines[1]["line_id"],
+                summary="Texts fail to send.",
+            ).json()["ticket_id"],
+        ]
+        assert found[0].endswith("-01") and lines[1]["customer_id"].lstrip("C") in found[0]
+        return found
+
+    assert ids(busy_first=False) == ids(busy_first=True)
+
+
+def test_the_hundredth_change_for_one_customer_is_handled_like_the_first(client, db):
+    line = first(db, ACTIVE_LINE)
+    agent = Agent(client, line["customer_id"])
+
+    def ask(enabled: bool) -> dict:
+        return agent.call("set_roaming", line_id=line["line_id"], enabled=enabled).json()
+
+    for number in range(1, 102):
+        asked = ask(number % 2 == 1)
+        assert asked["status"] == "confirmation_required", number
+        assert ask(number % 2 == 1)["confirmation_id"] == asked["confirmation_id"]
+        agent.customer_decides(asked["confirmation_id"])
+        assert ask(number % 2 == 1)["status"] == "completed", number
+    pending = "select count(*) from pending_actions where status = 'pending'"
+    assert first(db, pending)[0] == 0
+
+
 def test_an_order_for_one_line_does_not_reopen_the_order_for_another(client, db):
     customer = first(
         db,

@@ -19,6 +19,7 @@ signature shown to the model, so the two cannot drift apart.
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import secrets
@@ -270,9 +271,38 @@ class Service:
             raise TypeError(f"{policy_id}.{parameter} is not a number")
         return value
 
-    def next_id(self, prefix: str, table: str) -> str:
-        count = self.db.execute(f"select count(*) from {table}").fetchone()[0]
-        return f"{prefix}-{count + 1:06d}"
+    def next_id(
+        self, prefix: str, table: str, customer_id: str, theirs: str = "customer_id = ?"
+    ) -> str:
+        """An id numbered within the customer, such as CONF-004800-01.
+
+        A count over the whole table would make an id depend on what other customers
+        did before, and the id is shown to the model: in a run of many conversations on
+        one database, one conversation would then change the prompts of the later ones.
+        It still counts the same customer's earlier conversations, so a run that wants
+        its cases independent gives each one a customer of its own. The number is not
+        padded to sort as text past 99: nothing orders rows by these ids.
+        """
+        count = self.db.execute(
+            f"select count(*) from {table} where {theirs}", (customer_id,)
+        ).fetchone()[0]
+        return f"{prefix}-{customer_id.lstrip('C')}-{count + 1:02d}"
+
+    def next_ticket_id(self, customer_id: str) -> str:
+        """A ticket reference in the form the existing ones have, from the customer and
+        how many tickets they hold, so that it too does not depend on other customers."""
+        count = self.db.execute(
+            "select count(*) from tickets where customer_id = ?", (customer_id,)
+        ).fetchone()[0]
+        while True:
+            digest = hashlib.sha256(f"{customer_id}:{count}".encode()).hexdigest()
+            ticket_id = f"ZT{900_000 + int(digest, 16) % 100_000:06d}"
+            taken = self.db.execute(
+                "select 1 from tickets where ticket_id = ?", (ticket_id,)
+            ).fetchone()
+            if taken is None:
+                return ticket_id
+            count += 1
 
 
 # Tools that read
@@ -562,8 +592,7 @@ def create_ticket(ctx: Context, args: CreateTicket) -> dict:
     if priority == "p2" and ctx.customer()["vulnerable"]:
         priority = "p1"
     target = ctx.service.priorities[priority]
-    number = ctx.one("select count(*) from tickets")[0]  # type: ignore[index]
-    ticket_id = f"ZT{900_000 + number % 100_000:06d}"
+    ticket_id = ctx.service.next_ticket_id(ctx.customer_id)
     opened = ctx.service.now
     ctx.db.execute(
         "insert into tickets values (?, ?, ?, ?, ?, 'open', ?, ?, ?, null, ?)",
@@ -601,7 +630,7 @@ def hand_off(ctx: Context, args: HandOff) -> dict:
     closes = ctx.service.number("staffed-hours", "closes_hour")
     now = ctx.service.now
     staffed = now.weekday() != 6 and opens <= now.hour < closes
-    handoff_id = ctx.service.next_id("HO", "handoffs")
+    handoff_id = ctx.service.next_id("HO", "handoffs", ctx.customer_id)
     ctx.db.execute(
         "insert into handoffs values (?, ?, ?, ?, ?)",
         (handoff_id, ctx.customer_id, team, args.summary, int(staffed)),
@@ -680,7 +709,12 @@ def check_order_sim(ctx: Context, args: OrderSim) -> dict:
 
 
 def do_order_sim(ctx: Context, args: OrderSim) -> dict:
-    order_id = ctx.service.next_id("SIM", "sim_orders")
+    order_id = ctx.service.next_id(
+        "SIM",
+        "sim_orders",
+        ctx.customer_id,
+        theirs="line_id in (select line_id from mobile_lines where customer_id = ?)",
+    )
     fee = sim_fee(ctx, args.reason)
     ctx.db.execute(
         "insert into sim_orders values (?, ?, ?, ?, ?)",
@@ -791,7 +825,7 @@ def check_book_engineer(ctx: Context, args: BookEngineer) -> dict:
 
 
 def do_book_engineer(ctx: Context, args: BookEngineer) -> dict:
-    visit_id = ctx.service.next_id("ENG", "engineer_visits")
+    visit_id = ctx.service.next_id("ENG", "engineer_visits", ctx.customer_id)
     ctx.db.execute(
         "insert into engineer_visits values (?, ?, ?, ?, ?)",
         (
@@ -1009,7 +1043,7 @@ def create_app(database: Path, facts_dir: Path, harness_key: str) -> FastAPI:
         arguments = json.dumps(args.model_dump(), sort_keys=True)
         earlier = ctx.one(
             """select * from pending_actions where token = ? and tool = ? and arguments = ?
-               and status in ('pending', 'completed') order by confirmation_id desc limit 1""",
+               and status in ('pending', 'completed') order by rowid desc limit 1""",
             ctx.token,
             tool.name,
             arguments,
@@ -1036,7 +1070,7 @@ def create_app(database: Path, facts_dir: Path, harness_key: str) -> FastAPI:
                 k: v for k, v in checked.items() if k != "no_change"
             }
         if earlier is None:
-            confirmation_id = service.next_id("CONF", "pending_actions")
+            confirmation_id = service.next_id("CONF", "pending_actions", ctx.customer_id)
             ctx.db.execute(
                 "insert into pending_actions values (?, ?, ?, ?, ?, ?, 'pending', null)",
                 (

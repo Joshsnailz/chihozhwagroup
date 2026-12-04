@@ -683,7 +683,10 @@ def write_summary(
         ),
         "intervals": (
             "Each kind is one script played with a different customer each time, so its "
-            "interval covers the customers and not other ways of asking."
+            "interval covers the customers and not other ways of asking. The outage kind is "
+            "the exception: one customer asks about a different postcode in each task, so "
+            "its interval covers postcodes. That customer also has the first roaming task, "
+            "so an id the API gave out in an outage task can change what that task is shown."
         ),
         "false_claim": (
             "Found by a pattern written from this task set's own conversations. A change "
