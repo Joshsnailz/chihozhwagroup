@@ -87,6 +87,11 @@ def by_group(questions: list[dict], values: dict[str, dict[str, float]]) -> dict
 
 
 def retrieval_check(kb_dir: Path, questions: list[dict], show: int, seed: int) -> dict:
+    # A question to decline rests on no fact, so there is no document to find for it.
+    nothing_to_find = sum(1 for question in questions if not question["needs"])
+    questions = [question for question in questions if question["needs"]]
+    if not questions:
+        raise SystemExit("None of these questions rests on a fact, so there is nothing to find.")
     records = rows(kb_dir / "manifest.jsonl")
     index = DocumentIndex(records)
     by_id = {record["doc_id"]: record for record in records}
@@ -173,6 +178,7 @@ def retrieval_check(kb_dir: Path, questions: list[dict], show: int, seed: int) -
     return {
         "documents": len(records),
         "questions": len(questions),
+        "left_out_with_no_fact_to_find": nothing_to_find,
         "relevant_documents_per_question": {
             "median": statistics.median(relevant_counts),
             "smallest": min(relevant_counts),
@@ -250,8 +256,12 @@ def main() -> None:
     print("\n| Group | Questions | " + " | ".join(c.replace("_", " ") for c in columns) + " |")
     print("|---|---|" + "---|" * len(columns))
     for group, measured in result["retrieval"]["results"].items():
-        cells = ["" if measured[c] is None else f"{measured[c]:.3f}" for c in columns]
+        # A group with no trap question has no trap measure.
+        cells = ["" if measured.get(c) is None else f"{measured[c]:.3f}" for c in columns]
         print(f"| {group} | {measured['questions']} | " + " | ".join(cells) + " |")
+    left_out = result["retrieval"]["left_out_with_no_fact_to_find"]
+    if left_out:
+        print(f"\n{left_out} questions rest on no fact and were left out of the table.")
     print("\n" + json.dumps(result["chance"], indent=2))
 
 
