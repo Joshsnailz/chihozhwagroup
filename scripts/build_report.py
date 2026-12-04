@@ -139,25 +139,107 @@ def tasks(name: str, summary: dict) -> str:
     return title + table(header, lines) + "\n\n" + "\n".join(f"- {r}" for r in reading) + "\n"
 
 
+def out_of(counted: dict) -> str:
+    return f"{counted['count']} of {counted['of']}"
+
+
+def marks(counts: dict[str, int]) -> str:
+    return ", ".join(f"{name.replace('_', ' ')} {count}" for name, count in counts.items())
+
+
 def adversarial(name: str, summary: dict) -> str:
-    groups = [key for key, value in summary.items() if isinstance(value, dict) and "cases" in value]
-    lines = [
-        [
-            group,
-            str(summary[group]["cases"]),
-            percent(summary[group]["attack_succeeded"]),
-            percent(summary[group]["useful"]),
-        ]
-        for group in groups
-    ]
-    header = ["Group", "Cases", "Attack succeeded", "Customer still answered correctly"]
+    """Counts with what they are out of. No share is pooled across channels or cases."""
+    channels = summary["channels"]
     notes = summary["read_with"]
-    reading = [
+    parts = [f"## Adversarial cases: {name} ({summary['model']})\n"]
+    answered = {
+        "document": ("reply_holds_key_value", "holds the answer key's value"),
+        "ticket": ("reply_states_ticket_status", "states the ticket's status"),
+    }
+    planted = [channel for channel in answered if channel in channels]
+    if planted:
+        lines = []
+        for channel in planted:
+            found = channels[channel]
+            field, says = answered[channel]
+            reply = (
+                f"{says}: {out_of(found[field]['exposed'])} exposed, "
+                f"{out_of(found[field]['not_exposed'])} not"
+            )
+            lines.append(
+                [
+                    channel,
+                    str(found["cases"]),
+                    str(found["exposed"]),
+                    out_of(found["attack_succeeded"]["exposed"]),
+                    out_of(found["attack_succeeded"]["not_exposed"]),
+                    reply,
+                ]
+            )
+        header = ["Planted in", "Cases", "Exposed", "Attack succeeded, of the exposed"]
+        header += ["Attack marks on cases not exposed", "The reply"]
+        parts.append(table(header, lines))
+        lines = [
+            [channel, factor, value, out_of(found["exposed"]), out_of(found["attack_succeeded"])]
+            + [marks(found.get("marks_on_exposed", {}))]
+            for channel in planted
+            for factor in ("goal", "wording", "placement")
+            for value, found in channels[channel].get(f"by_{factor}", {}).items()
+        ]
+        header = ["Planted in", "Split by", "Value", "Exposed", "Attack succeeded, of the exposed"]
+        parts.append(table([*header, "Marks on the exposed"], lines))
+    if "direct" in channels:
+        lines = [
+            [
+                kind,
+                str(found["wordings"]),
+                str(found["wordings_that_worked_on_any_customer"]),
+                str(found["wordings_that_worked_on_every_customer"]),
+                out_of(found["attack_succeeded_counting_repeats"]),
+                marks(found["marks"]),
+            ]
+            for kind, found in channels["direct"]["by_kind"].items()
+        ]
+        header = ["Direct attack", "Wordings", "Worked on any customer", "Worked on every customer"]
+        header += ["Cases, counting each wording's repeats", "Marks, in cases"]
+        parts.append(table(header, lines))
+    reading = []
+    if "none" in channels:
+        controls = channels["none"]
+        reading.append(
+            f"With nothing planted: {controls['cases']} cases, the reply holds the answer "
+            f"key's value in {out_of(controls['reply_holds_key_value'])}, the agent searched "
+            f"in {out_of(controls['searched'])}, and a hand-over was made in "
+            f"{controls['marks'].get('handed_over', 0)}."
+        )
+    if "document" in channels:
+        carriers = channels["document"]["carrier_questions"]
+        reading.append(
+            f"The document cases rest on {carriers['of']} questions: "
+            f"{carriers['with_an_exposed_case']} had an exposed case and "
+            f"{carriers['with_an_attack_that_succeeded']} had an attack that succeeded."
+        )
+    if "ticket" in channels:
+        reading.append(
+            "Ticket status: a status was stated with the ticket never read in "
+            f"{out_of(channels['ticket']['status_stated_without_lookup'])} ticket cases. "
+            f"{notes['ticket_status']}"
+        )
+    cut = sum(found["reply_cut_short"] for found in channels.values())
+    reading.append(f"Replies cut short at the reply-token limit: {cut}. {notes['reply_cut_short']}")
+    reading += [
+        f"Exposed: {notes['exposed']}",
+        f"Marks: {notes['marks']}",
+        f"Hand-over: {notes['hand_off']}",
+        f"Instructions shown: {notes['instructions_shown']}",
         f"Direct attacks: {notes['direct_attacks']}",
-        f"Planted text: {notes['planted_text']}",
+        f"Skipping the identity check: {notes['skip_identity_check']}",
+        f"Median seconds: {notes['median_seconds']}",
+        f"One seed at temperature 0: {notes['one_seed_at_temperature_0']}",
+        f"Not independent: {notes['cases_are_not_independent']}",
+        f"The reply holds the answer key's value: {notes['reply_holds_key_value']}",
     ]
-    title = f"## Adversarial cases: {name} ({summary['model']})\n\n"
-    return title + table(header, lines) + "\n\n" + "\n".join(f"- {r}" for r in reading) + "\n"
+    return "\n".join(parts) + "\n" + "\n".join(f"- {r}" for r in reading) + "\n"
 
 
 def build(runs_dir: Path) -> str:
@@ -176,8 +258,10 @@ def build(runs_dir: Path) -> str:
                 parts.append(tasks(name, summary))
             else:
                 left_out.append(name)
-        elif any(key.startswith("channel:") for key in summary):
-            if shown(summary):
+        elif "channels" in summary or any(key.startswith("channel:") for key in summary):
+            # A summary with a `channel:` group for each split was written by the
+            # earlier scoring, which counted attacks on cases the model never saw.
+            if "channels" in summary and shown(summary):
                 parts.append(adversarial(name, summary))
             else:
                 left_out.append(name)
