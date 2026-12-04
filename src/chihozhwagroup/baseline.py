@@ -173,6 +173,15 @@ def summarise(rows: list[dict]) -> dict:
             ),
             "failures": sum(1 for r in group if r["failure"]),
             "median_first_token_s": round(statistics.median(timed), 2) if timed else None,
+            # The target is set on the 95th percentile, so that is what is compared with it.
+            # The time is from sending the chat request to the first token of any kind:
+            # the search before it is not in it, and with thinking on the first token is
+            # a thinking token, so it is then not the customer's wait for an answer.
+            "p95_first_token_s": (
+                round(statistics.quantiles(timed, n=20, method="inclusive")[-1], 2)
+                if len(timed) > 1
+                else None
+            ),
             "median_prompt_tokens": (
                 statistics.median(r["prompt_tokens"] for r in group if "prompt_tokens" in r)
                 if any("prompt_tokens" in r for r in group)

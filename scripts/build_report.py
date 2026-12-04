@@ -38,12 +38,21 @@ def answering(runs: dict[str, dict]) -> str:
                 percent(every["all_needs_retrieved"]),
                 percent(every["correct_when_all_needs_retrieved"]),
                 f"{every['median_first_token_s']} s",
+                # Runs made before the 95th percentile was kept do not have it.
+                f"{every['p95_first_token_s']} s" if every.get("p95_first_token_s") else "n/a",
                 str(every["failures"]),
             ]
         )
     header = ["Run", "Prompt", "Retriever", "Questions", "Correct", "Right action"]
-    header += ["Facts retrieved", "Correct when retrieved", "First token", "Failures"]
-    return "## Answering from the knowledge base\n\n" + table(header, lines)
+    header += ["Facts retrieved", "Correct when retrieved", "First token, median"]
+    header += ["First token, 95th percentile", "Failures"]
+    note = (
+        "\nFirst token is timed from the chat request, so the search before it is not "
+        "counted, and with thinking on it is the first thinking token. Runs made from "
+        "different builds of the knowledge base or the questions are not comparable: "
+        "each run's `run.json` holds the hashes of what it was made from.\n"
+    )
+    return "## Answering from the knowledge base\n\n" + table(header, lines) + note
 
 
 def interval(counted: dict) -> str:

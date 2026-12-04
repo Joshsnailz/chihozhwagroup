@@ -202,6 +202,11 @@ def test_the_summary_separates_retrieval_from_answering():
     assert result["all_needs_retrieved"] == 0.75
     assert result["correct_when_all_needs_retrieved"] == 0.5
     assert result["correct_when_not"] == 0.0
+    assert result["p95_first_token_s"] is None
+    timed = [row(True, True) | {"first_token_s": second} for second in range(1, 101)]
+    slow = baseline.summarise(timed)["all"]
+    assert slow["median_first_token_s"] == 50.5
+    assert slow["p95_first_token_s"] == 95.05
 
 
 def test_the_strict_prompt_differs_from_the_baseline_in_the_hand_off_rule_only(index):
