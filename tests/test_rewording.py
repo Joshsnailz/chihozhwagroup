@@ -1,5 +1,6 @@
 """Rewording: what must survive, the near misses, and the two model calls against a stand-in."""
 
+import argparse
 import json
 from pathlib import Path
 
@@ -152,6 +153,75 @@ def test_the_pilot_sample_has_every_type_and_both_splits_and_is_repeatable(rows)
     held_out = sum(1 for r in chosen if r["split"] == "held_out")
     assert 0.25 <= held_out / len(chosen) <= 0.35
     assert [r["id"] for r in chosen] == [r["id"] for r in sample(rows, 200, seed=1)]
+
+
+def test_only_the_questions_to_decline_are_chosen_when_asked_for(tmp_path):
+    kinds = [("lookup", "answer"), ("unknown_product", "decline"), ("hand_off", "hand_off")]
+    (tmp_path / "generation.jsonl").write_text(
+        "".join(
+            json.dumps({"id": f"q-{i}", "type": kind, "expected": expected, "subsets": []}) + "\n"
+            for i, (kind, expected) in enumerate(kinds)
+        )
+    )
+    asked = argparse.Namespace(
+        questions=tmp_path, set="generation.jsonl", subset=None, expected=None, sample=0, seed=1
+    )
+    assert [r["id"] for r in rewording.to_reword(asked)] == ["q-0", "q-1"]
+    asked.expected = "decline"
+    assert [r["id"] for r in rewording.to_reword(asked)] == ["q-1"]
+
+
+def test_writing_stops_when_the_options_leave_no_question(tmp_path):
+    (tmp_path / "retrieval.jsonl").write_text(
+        json.dumps({"id": "q-0", "type": "lookup", "expected": "answer", "subsets": []}) + "\n"
+    )
+    asked = argparse.Namespace(
+        questions=tmp_path, set="retrieval.jsonl", subset=None, expected="decline", sample=0, seed=1
+    )
+    with pytest.raises(SystemExit, match="No question in retrieval.jsonl"):
+        rewording.to_reword(asked)
+
+
+def test_checking_and_applying_stop_when_given_another_set_than_was_written(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    decline = {"id": "q-1", "type": "unknown_product", "expected": "decline", "plain": "x"}
+    (tmp_path / "generation.jsonl").write_text(json.dumps(decline) + "\n")
+    (tmp_path / "retrieval.jsonl").write_text(json.dumps(decline | {"id": "q-2"}) + "\n")
+    made = {"id": "q-1", "text": "y", "voice": "plain", "missing_slots": [], "added": []}
+    (out / "rewordings.jsonl").write_text(json.dumps(made) + "\n")
+    (out / "checks.jsonl").write_text(json.dumps({"id": "q-1", "picked": 0, "original": 0}) + "\n")
+    args = argparse.Namespace(questions=tmp_path, set="retrieval.jsonl", out=out, facts=FACTS)
+    for step in (rewording.check, rewording.apply):
+        with pytest.raises(SystemExit, match="1 of the 1 rewordings .* not in retrieval.jsonl"):
+            step(args)
+    assert not (out / "check.json").exists()
+    assert not (out / "reworded.jsonl").exists()
+    args.set = "generation.jsonl"
+    assert list(rewording.questions_of(args, [made])) == ["q-1"]
+
+
+def test_a_name_the_company_does_not_have_is_a_slot_of_its_question(catalogue):
+    row = {
+        "type": "unknown_product",
+        "key": "unknown-phone:Ardent Lite",
+        "plain": "How much storage does the Ardent Lite have?",
+        "entities": [],
+        "needs": [],
+    }
+    assert catalogue.slots(row) == ["Ardent Lite"]
+    assert missing_slots("How much space is on that Ardent phone?", catalogue.slots(row))
+    town = row | {
+        "key": "unknown-town:Stoke-on-Trent",
+        "plain": "Can I get fibre in Stoke-on-Trent?",
+    }
+    assert catalogue.slots(town) == ["Stoke-on-Trent"]
+    scope = row | {
+        "type": "out_of_scope",
+        "key": "out-of-scope:Are you hiring?",
+        "plain": "Are you hiring?",
+    }
+    assert catalogue.slots(scope) == []
 
 
 def test_summary_counts_a_question_as_accepted_only_when_both_checks_pass():

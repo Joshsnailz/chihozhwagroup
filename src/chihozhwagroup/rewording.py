@@ -24,6 +24,14 @@ and the question sets can be rebuilt from that file without a model.
     uv run python -m chihozhwagroup.rewording write --sample 200
     uv run python -m chihozhwagroup.rewording check
     uv run python -m chihozhwagroup.rewording apply
+
+The questions to decline are only in the generation set, so they are reworded apart
+from the retrieval set. Every step is given the set, because the default is the
+retrieval set, which holds none of them:
+
+    uv run python -m chihozhwagroup.rewording write --set generation.jsonl --expected decline --out data/rewording-declines
+    uv run python -m chihozhwagroup.rewording check --set generation.jsonl --out data/rewording-declines
+    uv run python -m chihozhwagroup.rewording apply --set generation.jsonl --out data/rewording-declines
 """
 
 import argparse
@@ -227,6 +235,13 @@ class Catalogue:
             # of a policy or a procedure is a description, and may be put another way.
             if name and name == small(name) and name in plain
         ]
+        # A question to decline because it names something the company does not sell or
+        # serve has no entity: the name is in its key, and it is what makes the question
+        # one to decline, so a rewording has to keep it.
+        if row["type"] == "unknown_product":
+            unknown = row["key"].partition(":")[2]
+            if unknown and unknown in plain:
+                found.append(unknown)
         for need in row["needs"]:
             item = need.get("item")
             if isinstance(item, str) and item.lower() in plain.lower() and item not in found:
@@ -417,13 +432,42 @@ def digest_of(model: str, base_url: str) -> str:
     return next(m["digest"] for m in tags if m["name"] == model)
 
 
-def write(args: argparse.Namespace) -> None:
-    catalogue = Catalogue(args.facts)
+def to_reword(args: argparse.Namespace) -> list[dict]:
+    """The questions the write step is asked for. Requests for a person stay as written."""
     rows = [r for r in read_rows(args.questions / args.set) if r["type"] not in LEFT_AS_WRITTEN]
     if args.subset:
         rows = [r for r in rows if args.subset in r.get("subsets", [])]
+    if args.expected:
+        rows = [r for r in rows if r["expected"] == args.expected]
     if args.sample:
         rows = sample(rows, args.sample, args.seed)
+    if not rows:
+        raise SystemExit(
+            f"No question in {args.set} is left to reword with these options. The questions "
+            "to decline are in generation.jsonl only, and a pilot sample holds none of them."
+        )
+    return rows
+
+
+def questions_of(args: argparse.Namespace, rewordings: list[dict]) -> dict[str, dict]:
+    """The questions the rewordings were made from, by id.
+
+    The check and apply steps read the question set again. Given another set than the
+    write step was, they would find none of the questions and write nothing, so that stops.
+    """
+    by_id = {r["id"]: r for r in read_rows(args.questions / args.set)}
+    missing = sum(1 for r in rewordings if r["id"] not in by_id)
+    if missing:
+        raise SystemExit(
+            f"{missing} of the {len(rewordings)} rewordings in {args.out} are of questions "
+            f"that are not in {args.set}. Give --set the file the write step was given."
+        )
+    return by_id
+
+
+def write(args: argparse.Namespace) -> None:
+    catalogue = Catalogue(args.facts)
+    rows = to_reword(args)
     out = args.out / "rewordings.jsonl"
     done = {r["id"] for r in read_rows(out)}
     args.out.mkdir(parents=True, exist_ok=True)
@@ -443,7 +487,9 @@ def write(args: argparse.Namespace) -> None:
             "prompt": stamp["prompt"],
             "num_ctx": NUM_CTX,
             "temperature": TEMPERATURE,
-        },
+        }
+        # Recorded only when asked for, so a record made before the option still matches.
+        | ({"expected": args.expected} if args.expected else {}),
         rows_already=len(done),
         name="write.json",
         base_url=args.base_url,
@@ -463,8 +509,9 @@ def write(args: argparse.Namespace) -> None:
 
 
 def check(args: argparse.Namespace) -> None:
+    rewordings = read_rows(args.out / "rewordings.jsonl")
+    by_id = questions_of(args, rewordings)
     catalogue = Catalogue(args.facts)
-    by_id = {r["id"]: r for r in read_rows(args.questions / args.set)}
     out = args.out / "checks.jsonl"
     done = {r["id"] for r in read_rows(out)}
     stamp = {"checker": args.checker, "checker_digest": digest_of(args.checker, args.base_url)}
@@ -479,7 +526,7 @@ def check(args: argparse.Namespace) -> None:
     )
     client = OllamaClient(args.checker, num_ctx=NUM_CTX, base_url=args.base_url)
     with out.open("a", encoding="utf-8") as handle:
-        for record in read_rows(args.out / "rewordings.jsonl"):
+        for record in rewordings:
             if record["id"] in done or not record["text"]:
                 continue
             if record["missing_slots"] or record["added"]:
@@ -542,7 +589,7 @@ def apply(args: argparse.Namespace) -> None:
         for r in rewordings
         if not r["missing_slots"] and not r["added"] and r["id"] in passed
     }
-    rows = [r for r in read_rows(args.questions / args.set) if r["id"] in accepted]
+    rows = [r for r in questions_of(args, rewordings).values() if r["id"] in accepted]
     reworded = [
         r | {"text": accepted[r["id"]]["text"], "style": accepted[r["id"]]["voice"]} for r in rows
     ]
@@ -564,6 +611,11 @@ def main() -> None:
     parser.add_argument("--out", type=data_path, default="data/rewording")
     parser.add_argument("--sample", type=int, default=0, help="reword only a pilot sample")
     parser.add_argument("--subset", help="reword only this subset of the generation set")
+    parser.add_argument(
+        "--expected",
+        choices=("answer", "decline"),
+        help="reword only the questions of the generation set with this expected action",
+    )
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--writer", default=WRITER)
     parser.add_argument("--checker", default=CHECKER)
