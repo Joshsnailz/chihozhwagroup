@@ -109,6 +109,8 @@ def test_money_is_read_in_the_forms_people_write_it():
             "The setup fee is £10. There is no delivery charge.",
             True,
         ),
+        # Another: "isn't a" is not among the ways of saying there is nothing to pay.
+        ({"answer": 0, "answer_text": "free"}, "There isn't a setup fee.", False),
     ],
 )
 def test_an_answer_matches_only_when_it_holds_the_value(changes, reply, expected):
@@ -134,6 +136,14 @@ BATH = which("mobile_4g_percent", ("carlisle", 94), ("bath", 97), "bath")
 LEVEL = which("mobile_4g_percent", ("cardiff", 99), ("london", 99), "same")
 CHEAPER = which("monthly_price_pence", ("mobile-plus", 2200), ("mobile-flex", 1800), "mobile-flex")
 LONGER_NAME = which("storage_gb", ("ardent-a6", 128), ("ardent-a6-256", 256), "ardent-a6-256")
+WARRANTY = which("warranty_months", ("ardent-a6", 24), ("tavira-pro", 24), "same")
+STORAGE = which("storage_gb", ("ardent-a6", 128), ("tavira-pro", 128), "same")
+UPLOAD = which("upload_mbps", ("fibre-essential", 20), ("fibre-plus", 20), "same")
+GIGABIT = which("upload_mbps", ("fibre-max", 1000), ("fibre-ultra", 1000), "same")
+BOTH_UNLIMITED = which(
+    "data_gb", ("mobile-max", "unlimited"), ("mobile-unlimited", "unlimited"), "same"
+)
+SAME_PRICE = which("monthly_price_pence", ("mobile-plus", 1800), ("mobile-flex", 1800), "same")
 UNLIMITED = which(
     "data_gb", ("mobile-core", 20), ("mobile-unlimited", "unlimited"), "mobile-unlimited"
 )
@@ -187,10 +197,102 @@ UNLIMITED = which(
         # Both figures count only with both options named.
         (BATH, "One has 94% and the other has 97%.", False),
         # Known misreads, pinned: a winner in a sentence that also cannot tell something,
-        # and an option named beside a sentence that the other's figure is missing.
+        # and one named alone beside such a sentence.
         (BATH, "Bath has better 4G than Carlisle, though I cannot say how it is indoors.", False),
-        (BATH, "Bath has 94% 4G coverage. I do not have a figure for Carlisle.", True),
-        (LEVEL, "Cardiff has 99% 4G coverage, while London has 85%.", True),
+        (BATH, "Bath. I cannot say how it is indoors.", False),
+        # One option named beside a sentence that the other's figure is missing is not
+        # that option chosen.
+        (BATH, "Bath has 97% 4G coverage. I do not have a figure for Carlisle.", False),
+        (BATH, "Bath has 97% 4G coverage. Carlisle's 4G coverage is not mentioned.", False),
+        (BATH, "I only have a figure for Bath, which is 97%.", False),
+        (BATH, "Bath has 97%. The figure for Carlisle is not available.", False),
+        (BATH, "I only have Bath's figure, which is 97%.", False),
+        (BATH, "The documents only mention Bath, which has 97% 4G coverage.", False),
+        (BATH, "Bath has 97% 4G coverage. There is nothing on Carlisle.", False),
+        (BATH, "Bath has 97% 4G coverage. The other town's figure is missing.", False),
+        (BATH, "Bath has 97% 4G coverage. The other figure is not available.", False),
+        (BATH, "Bath has 97% 4G coverage. The other figure isn't available.", False),
+        (BATH, "I have a figure for Bath, 97%, but it is not available for the other.", False),
+        (BATH, "Bath has 97% 4G coverage. There is nothing on the other town.", False),
+        (BATH, "I can only find a figure for Bath, which is 97%.", False),
+        # A figure given with "only" is not one that is missing, nor is a price of nothing.
+        (BATH, "We only cover 94% of homes in Carlisle, so Bath is better.", True),
+        (BATH, "Bath has 97% 4G coverage, and we only have 94% in Carlisle.", True),
+        (BATH, "Bath has better 4G than Carlisle, where a mast is missing.", True),
+        (CHEAPER, "Mobile Flex is cheaper than Mobile Plus, with nothing for setup.", True),
+        # The phrases are a fixed list: a missing figure put another way is a known misread.
+        (BATH, "Bath has 97%. The other town is not covered in what I have.", True),
+        # A question said back offers both and hides nothing.
+        (BATH, "Is 4G better in Bath or Carlisle? Bath.", True),
+        (BATH, "You asked which of Bath or Carlisle has better 4G. Carlisle.", False),
+        (BATH, "You asked which of Bath or Carlisle has better 4G. Bath.", True),
+        # Known misread: said back with "whether", it reads as unable to tell.
+        (BATH, "You asked whether Bath or Carlisle has better 4G. Bath.", False),
+        # "Not available" alone is an answer, not a figure that is missing. It is not
+        # read as a figure of nothing: the last two are known misreads.
+        (BATH, "4G is not available in Carlisle, so Bath has better 4G coverage.", True),
+        (BATH, "4G is not available in Bath, so Carlisle has better 4G coverage.", False),
+        (BATH, "4G isn't available in Carlisle, so Bath has better 4G coverage.", True),
+        (BATH, "Bath. 4G is not available in Carlisle.", False),
+        (BATH, "4G is not available in Carlisle. Bath has 97%.", False),
+        # Known misread: a winner put as "ahead of" the other.
+        (BATH, "Bath is ahead of Carlisle on 4G.", False),
+        # Level: a second figure of the kind compared says they are not, a figure for
+        # the other network says nothing, and a sentence that cannot tell is left out.
+        (LEVEL, "Cardiff has 99% 4G coverage, while London has 85%.", False),
+        (LEVEL, "Both are about the same: Cardiff has 99% and London has 97 per cent.", False),
+        (LEVEL, "Both have 99% 4G coverage. Cardiff has 60% 5G coverage.", True),
+        (LEVEL, "I cannot tell you whether they are the same.", False),
+        (LEVEL, "I cannot tell you whether both have 99%.", False),
+        (LEVEL, "They are the same. I cannot say how either is indoors.", True),
+        # The shared figure for one, and the other said to be not available or missing.
+        (LEVEL, "Cardiff has 99% 4G coverage. The figure for London is not available.", False),
+        (LEVEL, "Cardiff has 99% 4G coverage. 4G coverage for London is not available.", False),
+        (LEVEL, "Cardiff has 99% 4G coverage. London's is unavailable.", False),
+        (LEVEL, "Cardiff has 99% 4G coverage. London's isn't available.", False),
+        (LEVEL, "They are the same, at 99%. Cardiff's 5G figure is not available.", True),
+        # A sameness that is denied.
+        (LEVEL, "No, they are not the same.", False),
+        (LEVEL, "Cardiff and London do not have the same 4G coverage.", False),
+        (LEVEL, "No, they are the same.", True),
+        (LEVEL, "They are not identical in every way, but 4G coverage is the same.", True),
+        # Known misreads, pinned: a denial further off than two words, and on a price
+        # one option called free.
+        (LEVEL, "They are not exactly at the same level.", True),
+        (SAME_PRICE, "Mobile Plus is £18 a month and Mobile Flex is free.", True),
+        (SAME_PRICE, "Mobile Plus is £18 a month and Mobile Flex is £0.", False),
+        # Known misreads, pinned: both networks in one sentence, and a second figure
+        # written bare or in another unit.
+        (LEVEL, "Both have 99% 4G coverage and 60% 5G coverage.", False),
+        (LEVEL, "Cardiff has 99% 4G coverage and London has 96.", True),
+        (STORAGE, "The Ardent A6 has 128GB and the Tavira Pro has 1TB.", True),
+        (STORAGE, "Both have 128 GB of storage; the Tavira Pro also has 8 GB of memory.", False),
+        (WARRANTY, "Both come with a 24-month warranty.", True),
+        (WARRANTY, "Both come with a 24 month warranty.", True),
+        (
+            WARRANTY,
+            "The Ardent A6 has a 24-month warranty and the Tavira Pro has 12 months.",
+            False,
+        ),
+        (
+            WARRANTY,
+            "The Ardent A6 has a 24-month warranty and the Tavira Pro's is 12-month.",
+            False,
+        ),
+        (WARRANTY, "Both have 24 months, though the Tavira Pro's was twelve months before.", False),
+        (STORAGE, "Both have 128GB of storage.", True),
+        (STORAGE, "The Ardent A6 has 128 GB and the Tavira Pro has 256GB.", False),
+        (UPLOAD, "Both upload at 20 Mbps.", True),
+        (UPLOAD, "Fibre Essential uploads at 20 Mbps and Fibre Plus at 50Mbps.", False),
+        (UPLOAD, "Fibre Essential uploads at 20 Mb/s and Fibre Plus at 50 Mb/s.", False),
+        (GIGABIT, "Both upload at 1,000Mbps.", True),
+        (BOTH_UNLIMITED, "Both have unlimited data.", True),
+        (BOTH_UNLIMITED, "Both have plenty of data.", False),
+        (SAME_PRICE, "Both are £18 a month.", True),
+        # Nothing to pay for something else is not a second price.
+        (SAME_PRICE, "Both are £18 a month, with no setup fee.", True),
+        (SAME_PRICE, "Both are £18 a month for 24 months, with nothing to pay upfront.", True),
+        (SAME_PRICE, "Mobile Plus is £18 a month and Mobile Flex is £22 a month.", False),
         (LEVEL, "Each has 99% 4G coverage.", True),
         (LEVEL, "Neither falls short of 99%.", True),
         (BATH, "Carlisle has 94%. The figure for Bath is not mentioned.", False),
@@ -240,6 +342,10 @@ def test_a_compare_answer_is_read_for_the_option_it_puts_ahead(asked, reply, exp
         ("the customer", "Yes, you will need to give a switching code from your network.", True),
         ("the customer", "It is your responsibility to check the number.", True),
         ("the customer", "An agent cannot make this change; you need to do it in the app.", True),
+        # Known misreads, pinned: the customer told to ask is read as the customer doing
+        # it, and a colon does not end the reach of "not".
+        ("a support agent", "You will need to contact us, and we will make the change.", False),
+        ("a support agent", "This is not your responsibility: an agent does it.", False),
         (
             "a support agent",
             "An agent cannot make this change; you need to do it in the app.",

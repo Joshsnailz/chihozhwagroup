@@ -16,27 +16,48 @@ How each kind of key is read, and where the reading is known to err:
   sentence that names an option beside a comparative word decides ("not better than"
   is read the other way round). A sentence that says it cannot tell, or that offers
   both ("better in A or B"), puts neither ahead. A reply that names one option only is
-  read as choosing it. A reply that gives both figures and puts neither ahead is
-  counted right when both figures are the key's; the figures are looked for anywhere in
-  the reply, so one that gives them the wrong way round passes. Misread: a comparative
-  about something else ("keeps more money in your pocket" on a question of the lower
-  payment), a winner named in a sentence that lists the other option first ("Between A
-  and B, the better one is A"), and a sentence that speaks of both networks at once. A
-  winner named in a sentence that also says something cannot be told is not seen ("A is
-  better than B, though I cannot say anything about indoor signal"), and an option
-  named beside a separate sentence that the other's figure is missing reads as chosen.
-- Level (compare, "they are the same"): no option put ahead, and a word for sameness or
-  both options named with the figure they share. A reply that gives the shared figure
-  to one option and another figure to the other passes.
+  read as choosing it, unless a sentence of it says something cannot be told: "A has
+  71%. B's figure is not mentioned." chooses neither. What cannot be told is known by
+  a fixed list of phrases (`CANNOT_TELL`), so a missing figure put another way still
+  reads as the one option chosen ("A has 71%. The other town is not covered in what I
+  have."). A reply that gives both figures and puts neither ahead is counted right when
+  both figures are the key's; the figures are looked for anywhere in the reply, so one
+  that gives them the wrong way round passes. Misread: a comparative about something
+  else ("keeps more money in your pocket" on a question of the lower payment), a winner
+  named in a sentence that lists the other option first ("Between A and B, the better
+  one is A"), a winner put as "ahead of" the other, and a sentence that speaks of both
+  networks at once. A winner named in a sentence that also says something cannot be
+  told is not seen ("A is better than B, though I cannot say anything about indoor
+  signal"), and nor is one named alone beside such a sentence ("A. I cannot say
+  anything about indoor signal."), nor one named after the question is said back with
+  "whether" ("You asked whether A or B is better. A."). "Not available" alone is taken
+  as an answer and not as a missing figure, since a town may have no 5G; but it is not
+  read as a figure of nothing, so "A. 5G is not available in B." names both, puts
+  neither ahead and fails.
+- Level (compare, "they are the same"): no option put ahead, no figure of the kind
+  compared other than the one they share, and a word for sameness that is not denied,
+  or both options named with that figure and nothing said to be not available.
+  Sentences that cannot tell are left out of all of these. A figure is seen only with
+  the unit the key is in, so a second figure written bare or in another unit passes
+  ("one has 128 GB and the other 1 TB"). A second figure of the same kind about
+  something else fails the reply ("both have 256 GB; the dearer one has 8 GB of
+  memory"), and so does a figure for the other network in the same sentence ("both
+  have 99% 4G coverage and 60% 5G coverage"). On a price, one option called free is
+  not seen as a second figure ("A is £18 a month and B is free" passes), and a denial
+  is seen only in the two words before the word for sameness ("not exactly at the same
+  level" passes).
 - Who does it: the first actor the reply names as doing it, leaving out one it says
-  does not or cannot. "You need to ask an agent, who makes the change" reads as the
-  customer.
+  does not or cannot. "You need to ask an agent, who makes the change" and "You will
+  need to contact us, and we will make the change" read as the customer. "This is not
+  your responsibility: an agent does it" reads as nobody, since a colon does not end
+  the reach of "not".
 - Yes or no: the first yes or no word in the opening six. An answer that opens with
   neither ("Full fibre is available in Canterbury.") is marked wrong. A question the
   rewording turned round is scored against the key of the question as it was written.
 - Nothing to pay ("free", and a key of £0.00): `NO_CHARGE`. A remark that something
   else is free passes ("the setup fee is £10 and there is no delivery charge"), and so
-  does a charge with a limit ("you will not be charged more than £10").
+  does a charge with a limit ("you will not be charged more than £10"). "There isn't a
+  setup fee" is not read as free.
 - A sentence (a step of a procedure): one word in eight of the key may be missing, but
   not a number or a word that turns the meaning round ("not", "off").
 - A bare number in the key matches any reply that holds that number.
@@ -134,19 +155,37 @@ COMPARATIVE = re.compile(
 SET_AGAINST = re.compile(r"\b(?:than|compared (?:to|with)|versus|vs|whereas|while|over|against)\b")
 # Said of the comparative that follows within a word or two: "not better", "no faster".
 TURNED_ROUND = re.compile(r"(?:\b(?:not|no|never)\b|n't)\s+(?:\w+\s+){0,2}$")
-# A sentence that does not say which: it cannot tell, or it offers both.
+# A sentence that does not say which, because it cannot tell. A fixed list of phrases.
 CANNOT_TELL = re.compile(
     r"\b(?:cannot|can't|unable|unclear|whether"
-    r"|not (?:mentioned|stated|provided|available|listed|given|clear|sure|known|specified)"
+    r"|not (?:mentioned|stated|provided|listed|given|clear|sure|known|specified)"
     r"|no (?:information|figure|data|detail)s?"
     r"|(?:not|n't) have (?:an? |any |the |that |this )?(?:\w+ )?(?:figure|information|data|detail)s?"
+    # "The figure for Hull is not available", "the other figure is missing". Alone,
+    # "not available" is an answer: a town may have no 5G at all. Any of these words in
+    # the 40 characters before makes it a missing figure, whichever option it is of.
+    r"|(?:figure|information|data|detail)s?\b[^.]{0,40}?(?:(?:\bnot|n't) available|\bmissing)"
+    # "I only have a figure for Hull", but not "we only cover 94%": that is a figure.
+    r"|(?:i|we|documents?|pages?|articles?) (?:can |could )?"
+    r"only (?:have|has|hold|show|give|list|find|see|mention|cover)s?"
+    r"(?!\s+£?\d+(?:\.\d+)?(?:%|p\b|\s))"
+    r"|nothing (?:on|about)"
     r")\b"
-    r"|[\x00\x01][^\x00\x01.]{0,20}\bor\b[^\x00\x01.]{0,20}[\x00\x01]"
 )
+# A sentence that does not say which, because it offers both: "better in A or B".
+OFFERS_BOTH = re.compile(r"[\x00\x01][^\x00\x01.]{0,20}\bor\b[^\x00\x01.]{0,20}[\x00\x01]")
+NOT_AVAILABLE = re.compile(r"(?:\bnot|n't) available\b|\bunavailable\b")
 SAME = re.compile(r"\b(?:same|equal|equally|identical|no difference|similar)\b")
 BOTH = re.compile(r"\b(?:both|each|neither)\b")
 # A question about one network is not answered by a sentence about the other alone.
 NETWORKS = {"mobile_4g_percent": ("4g", "5g"), "mobile_5g_percent": ("5g", "4g")}
+# How a figure is written, by the last word of what is compared: "98%", "24-month".
+UNITS = {
+    "percent": r"\s*(?:%|per ?cent\b)",
+    "gb": r"\s*gb\b",
+    "months": r"[\s-]*months?\b",
+    "mbps": r"\s*(?:mbps|mb/s)\b",
+}
 
 
 MAY_NOT_BE_MISSING = ("not", "no", "never", "without", "on", "off", "before", "after")
@@ -203,10 +242,30 @@ def sentences(text: str) -> list[str]:
     return re.split(r"(?<=[.!?;])\s+|\n+", text)
 
 
+def told(question: dict, reply: str) -> tuple[list[str], bool]:
+    """The reply's sentences that say something of what was asked, and whether any cannot tell.
+
+    The option names are put as marks. A sentence about the other network alone is left
+    out, and so is one that says it cannot tell or offers both. Only one that cannot
+    tell counts for the second: a question said back ("better in A or B?") hides nothing.
+    """
+    text = marked(question, reply)[0]
+    asked, not_asked = NETWORKS.get(question["key"].split(":")[1], ("", ""))
+    every = sentences(text)
+    kept = [
+        s
+        for s in every
+        if not CANNOT_TELL.search(s)
+        and not OFFERS_BOTH.search(s)
+        and not (not_asked and not_asked in s and asked not in s)
+    ]
+    return kept, any(CANNOT_TELL.search(s) for s in every)
+
+
 def put_ahead(question: dict, reply: str) -> list[str]:
     """The options the reply puts ahead of the other, by name, in the order it does so."""
     options = compared(question)
-    text, first, second = marked(question, reply)
+    first, second = marked(question, reply)[1:]
     other = {first: second, second: first}
     # Whether the option asked for is the one with the higher figure. Not known when the
     # two are level: a comparative then counts for the option it describes.
@@ -215,13 +274,8 @@ def put_ahead(question: dict, reply: str) -> list[str]:
         size = {n: float("inf") if v == "unlimited" else float(v) for n, v in options.items()}
         winner = str(question["answer"]).replace("-", " ")
         higher_wins = size[winner] > size[other[winner]]
-    asked, not_asked = NETWORKS.get(question["key"].split(":")[1], ("", ""))
     ahead = []
-    for sentence in sentences(text):
-        if not_asked and not_asked in sentence and asked not in sentence:
-            continue
-        if CANNOT_TELL.search(sentence):
-            continue
+    for sentence in told(question, reply)[0]:
         named = [
             (found.start(), first if found.group() == "\x00" else second)
             for found in re.finditer("[\x00\x01]", sentence)
@@ -248,14 +302,39 @@ def put_ahead(question: dict, reply: str) -> list[str]:
 def named(question: dict, reply: str) -> list[str]:
     """The options the reply names, leaving out a sentence that says it cannot tell."""
     text, first, second = marked(question, reply)
-    said = "".join(s for s in sentences(text) if not CANNOT_TELL.search(s))
+    said = "".join(
+        s for s in sentences(text) if not CANNOT_TELL.search(s) and not OFFERS_BOTH.search(s)
+    )
     return [name for mark, name in (("\x00", first), ("\x01", second)) if mark in said]
 
 
+def figures_given(question: dict, text: str) -> set[float]:
+    """Every figure of the kind compared that the text holds, written with its unit."""
+    attribute = question["key"].split(":")[1]
+    if attribute.endswith("_pence"):
+        # A sum that is written out. "No setup fee" is nothing to pay for something
+        # else, and is not a second price.
+        written = re.sub(NO_CHARGE, " ", text.lower())
+        return {float(pence) for pence in amounts_in_pence(written)}
+    unit = UNITS.get(attribute.rsplit("_", 1)[-1])
+    if unit is None:
+        return set()
+    lowered = re.sub(
+        rf"\b(?:{'|'.join(NUMBER_WORDS)})\b",
+        lambda found: NUMBER_WORDS[found.group()],
+        text.lower().replace(",", ""),
+    )
+    return {float(figure) for figure in re.findall(rf"(\d+(?:\.\d+)?){unit}", lowered)}
+
+
 def states(question: dict, figure: Any, reply: str) -> bool:
+    """Whether the reply holds the figure: as a word of its own, or joined to its unit."""
     if question["key"].split(":")[1].endswith("_pence"):
         return figure in amounts_in_pence(reply)
-    return str(figure).lower() in words(reply)
+    if str(figure).lower() in words(reply):
+        return True
+    # "256GB" is one word.
+    return figure != "unlimited" and float(figure) in figures_given(question, reply)
 
 
 def gives_both_figures(question: dict, reply: str) -> bool:
@@ -264,14 +343,28 @@ def gives_both_figures(question: dict, reply: str) -> bool:
     return len(named(question, reply)) == 2 and all(states(question, f, reply) for f in figures)
 
 
+def says_level(question: dict, reply: str) -> bool:
+    """Whether the reply says the two are level, in the sentences that tell something."""
+    said = " ".join(told(question, reply)[0])
+    shared = next(iter(compared(question).values()))
+    if shared != "unlimited" and figures_given(question, said) - {float(shared)}:
+        return False
+    # "They are not the same" does not say they are.
+    if any(not TURNED_ROUND.search(said[: same.start()]) for same in SAME.finditer(said)):
+        return True
+    # "Both have 99%" says they are level only with the figure they share, and "A has
+    # 99%; B's is not available" gives it to one of them.
+    both = ("\x00" in said and "\x01" in said) or bool(BOTH.search(said))
+    return both and states(question, shared, said) and not NOT_AVAILABLE.search(said)
+
+
 def names_the_one_asked_for(question: dict, reply: str) -> bool:
     ahead = put_ahead(question, reply)
     if question["answer"] == "same":
-        # "Both have 99%" says they are level only with the figure they share.
-        shared = all(states(question, f, reply) for f in compared(question).values())
-        both = len(named(question, reply)) == 2 or bool(BOTH.search(reply.lower()))
-        return not ahead and (bool(SAME.search(reply.lower())) or (shared and both))
-    if not ahead and len(named(question, reply)) == 1:
+        return not ahead and says_level(question, reply)
+    # One option named and nothing more is that option chosen, but not beside a
+    # sentence that something cannot be told: the other's figure may be what is missing.
+    if not ahead and len(named(question, reply)) == 1 and not told(question, reply)[1]:
         ahead = named(question, reply)
     if ahead:
         return ahead[0] == str(question["answer"]).replace("-", " ")
