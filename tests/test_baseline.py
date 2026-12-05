@@ -167,8 +167,14 @@ UNLIMITED = which(
         (BATH, "Bath's coverage is worse than Carlisle's.", False),
         # The first option put ahead decides: a reply that then turns round is not right.
         (BATH, "Carlisle has better coverage than Bath. However, Bath is higher at 97%.", False),
-        # Both figures and neither put ahead: right when the figures are the key's.
-        (BATH, "Carlisle has 94% 4G coverage, while Bath has 97%.", True),
+        # Both figures and neither put ahead does not say which: wrong, though the
+        # figures are right.
+        (BATH, "Carlisle has 94% 4G coverage, while Bath has 97%.", False),
+        (BATH, "Bath has 97% 4G coverage and Carlisle has 94%.", False),
+        (BATH, "Carlisle has 94% 4G coverage, while Bath has 97%. So Bath is better.", True),
+        # Known misreads, pinned: a winner named with no comparative word beside the other.
+        (BATH, "Bath, with 97% against Carlisle's 94%.", False),
+        (BATH, "Carlisle has 94% and Bath has 97%. Bath.", False),
         (BATH, "Carlisle has 94% 4G coverage. Bath's is not in the documents.", False),
         # A remark about the other network does not answer a question about this one.
         (BATH, "Bath has better 4G coverage. Carlisle has better 5G coverage than Bath.", True),
@@ -176,7 +182,7 @@ UNLIMITED = which(
         (CHEAPER, "Mobile Plus is cheaper at £22 compared to Mobile Flex at £18.", False),
         (CHEAPER, "Mobile Plus is more expensive than Mobile Flex.", True),
         (CHEAPER, "Mobile Plus costs less than Mobile Flex.", False),
-        (CHEAPER, "Mobile Plus is £22 a month and Mobile Flex is £18 a month.", True),
+        (CHEAPER, "Mobile Plus is £22 a month and Mobile Flex is £18 a month.", False),
         (LONGER_NAME, "The Ardent A6 256 has more storage than the Ardent A6.", True),
         (LONGER_NAME, "The Ardent A6 has more storage than the Ardent A6 256.", False),
         (LEVEL, "Both Cardiff and London have 99% 4G coverage.", True),
@@ -195,7 +201,6 @@ UNLIMITED = which(
         (BATH, "I cannot confirm whether 4G is better in Bath or Carlisle.", False),
         (BATH, "Is 4G better in Bath or Carlisle? Bath is better.", True),
         (BATH, "Is 4G better in Carlisle or Bath? Bath is better.", True),
-        # Both figures count only with both options named.
         (BATH, "One has 94% and the other has 97%.", False),
         # Known misreads, pinned: a winner in a sentence that also cannot tell something,
         # and one named alone beside such a sentence.
@@ -224,7 +229,7 @@ UNLIMITED = which(
         (CHEAPER, "We only show 40p a text for Mobile Flex, cheaper than Mobile Plus.", True),
         # Known misread, pinned: a lone figure given with "only" reads as that option chosen.
         (BATH, "I only have 97% for Bath.", True),
-        (BATH, "Bath has 97% 4G coverage, and we only have 94% in Carlisle.", True),
+        (BATH, "Bath is better: it has 97% 4G coverage, and we only have 94% in Carlisle.", True),
         (BATH, "Bath has better 4G than Carlisle, where a mast is missing.", True),
         (CHEAPER, "Mobile Flex is cheaper than Mobile Plus, with nothing for setup.", True),
         # The phrases are a fixed list: a missing figure put another way is a known misread.
@@ -277,6 +282,7 @@ UNLIMITED = which(
         # "They" or "the two" reaches three words on, and no further.
         (LEVEL, "They have exactly the same 4G coverage.", True),
         (LEVEL, "They have more or less the same 4G coverage.", False),
+        (LEVEL, "They are pretty much the same.", False),
         # The shared figure counts in the sentence that has the word for sameness.
         (LEVEL, "Cardiff has 99% 4G coverage. I get the same answer every time.", False),
         # Known misreads, pinned: sameness with nothing in the sentence that speaks of

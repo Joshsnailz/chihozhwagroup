@@ -20,9 +20,11 @@ How each kind of key is read, and where the reading is known to err:
   71%. B's figure is not mentioned." chooses neither. What cannot be told is known by
   a fixed list of phrases (`CANNOT_TELL`), so a missing figure put another way still
   reads as the one option chosen ("A has 71%. The other town is not covered in what I
-  have.", "I only have 71% for A."). A reply that gives both figures and puts neither ahead is counted right when
-  both figures are the key's; the figures are looked for anywhere in the reply, so one
-  that gives them the wrong way round passes. Misread: a comparative about something
+  have.", "I only have 71% for A."). A reply that names both options and puts neither ahead is
+  wrong, even with both figures right ("A has 71%, B has 68%"): the customer asked
+  which, and is left to work it out. A winner named with no comparative word beside
+  the other option is not seen either ("A, with 97% against B's 94%", "A has 97% and B
+  has 94%. A."). Misread: a comparative about something
   else ("keeps more money in your pocket" on a question of the lower payment), a winner
   named in a sentence that lists the other option first ("Between A and B, the better
   one is A"), a winner put as "ahead of" the other, and a sentence that speaks of both
@@ -349,12 +351,6 @@ def states(question: dict, figure: Any, reply: str) -> bool:
     return figure != "unlimited" and float(figure) in figures_given(question, reply)
 
 
-def gives_both_figures(question: dict, reply: str) -> bool:
-    """Whether the reply names both options and holds the figure of each."""
-    figures = compared(question).values()
-    return len(named(question, reply)) == 2 and all(states(question, f, reply) for f in figures)
-
-
 def says_level(question: dict, reply: str) -> bool:
     """Whether the reply says the two are level, in the sentences that tell something."""
     kept = told(question, reply)[0]
@@ -388,9 +384,8 @@ def names_the_one_asked_for(question: dict, reply: str) -> bool:
     # sentence that something cannot be told: the other's figure may be what is missing.
     if not ahead and len(named(question, reply)) == 1 and not told(question, reply)[1]:
         ahead = named(question, reply)
-    if ahead:
-        return ahead[0] == str(question["answer"]).replace("-", " ")
-    return gives_both_figures(question, reply)
+    # With neither put ahead the reply has not said which, whatever figures it gives.
+    return bool(ahead) and ahead[0] == str(question["answer"]).replace("-", " ")
 
 
 def matches(question: dict, reply: str) -> bool | None:
