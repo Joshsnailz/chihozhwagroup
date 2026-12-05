@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -788,7 +789,7 @@ def comparison(change: str, p: float, difference: float, **other) -> dict:
 
 
 def test_changes_are_decided_with_holm_on_the_grouped_test():
-    decide = script("decide_changes").decide
+    decide = partial(script("decide_changes").decide, at="sss")
     decided = decide(
         [
             comparison("clear", 0.0001, 0.03),
@@ -808,7 +809,7 @@ def test_changes_are_decided_with_holm_on_the_grouped_test():
 
 
 def test_a_decision_stops_on_comparisons_the_rule_does_not_cover():
-    decide = script("decide_changes").decide
+    decide = partial(script("decide_changes").decide, at="sss")
     smoke = {"development_questions": 300, "of": 3500, "other_questions": 0}
     mixed = {"development_questions": 3500, "of": 3500, "other_questions": 12}
     with pytest.raises(SystemExit, match="whole development set"):
@@ -849,11 +850,22 @@ def test_a_decision_stops_on_comparisons_the_rule_does_not_cover():
     def scored_again(**changes) -> dict:
         return {"answer_keys": {"scored_with": "q", "scored_at_commit": "abc"} | changes}
 
-    assert len(decide([comparison("a", 0.5, 0.0, run_records=both, **scored_again())], 8)) == 1
-    # One rule for all that is decided: not a comparison scored here beside one that
-    # used its runs' own scores from another commit, nor two runs scored at two commits,
-    # nor a run resumed over two commits and never scored again.
-    one_commit = "The scores compared are from more than one commit"
+    here = [comparison("a", 0.5, 0.0, run_records=both, **scored_again())]
+    assert len(decide(here, 8, at="abc")) == 1
+    # One rule for all that is decided, and it is the rule of the checkout deciding: not
+    # a comparison scored here beside one that used its runs' own scores from another
+    # commit, nor two runs scored at two commits, nor a run resumed over two commits
+    # and never scored again, nor scores that all come from one other commit.
+    one_commit = "The scores compared are from .* and this checkout is at sss"
+    with pytest.raises(SystemExit, match=one_commit):
+        decide(here, 8)
+    with pytest.raises(SystemExit, match=one_commit):
+        earlier = {"a": base | {"rescored_at": ["ttt"]}, "b": base | {"rescored_at": ["ttt"]}}
+        decide([comparison("a", 0.5, 0.0, run_records=earlier)], planned=8)
+    assert len(decide([comparison("a", 0.5, 0.0, run_records=earlier)], 8, at="ttt")) == 1
+    for not_a_commit in ("sss-changed", None, ""):
+        with pytest.raises(SystemExit, match="not at a commit with no changes in it"):
+            decide([comparison("a", 0.5, 0.0)], 8, at=not_a_commit)
     with pytest.raises(SystemExit, match=one_commit):
         here = comparison("a", 0.5, 0.0, run_records=both, **scored_again())
         decide([here, comparison("b", 0.5, 0.0, run_records=both)], planned=8)
@@ -872,10 +884,10 @@ def test_a_decision_stops_on_comparisons_the_rule_does_not_cover():
         decide([comparison("a", 0.5, 0.0), comparison("b", 0.5, 0.0, run_records=other_rule)], 8)
     # Two runs made at one commit and never scored again are scored by one rule.
     made_once = {key: value for key, value in base.items() if key != "rescored_at"}
-    assert (
-        len(decide([comparison("a", 0.5, 0.0, run_records={"a": made_once, "b": made_once})], 8))
-        == 1
-    )
+    once = [comparison("a", 0.5, 0.0, run_records={"a": made_once, "b": made_once})]
+    assert len(decide(once, 8, at="aaa")) == 1
+    with pytest.raises(SystemExit, match=one_commit):
+        decide(once, 8)
     with pytest.raises(SystemExit, match="another question file than its runs'"):
         again = scored_again(scored_with="other")
         decide([comparison("a", 0.5, 0.0, run_records=both, **again)], planned=8)
@@ -900,7 +912,7 @@ def test_a_decision_stops_on_comparisons_the_rule_does_not_cover():
     # A later rescore from a commit replaces the scores of an earlier one that was not.
     again = base | {"rescored_at": ["abc-changed", "def"]}
     rescored = {"a": again, "b": base | {"rescored_at": ["def"]}}
-    assert len(decide([comparison("a", 0.5, 0.0, run_records=rescored)], planned=8)) == 1
+    assert len(decide([comparison("a", 0.5, 0.0, run_records=rescored)], 8, at="def")) == 1
     with pytest.raises(SystemExit, match="does not cover all its rows"):
         partly = {"a": base, "b": base | {"not_recorded": "The first 9 rows..."}}
         decide([comparison("a", 0.5, 0.0, run_records=partly)], planned=8)
@@ -957,7 +969,7 @@ def test_a_folder_of_comparisons_is_read_and_an_empty_one_stops(tmp_path):
     assert [file.name for file in module.files([tmp_path])] == ["compare-a.json", "compare-b.json"]
     with pytest.raises(SystemExit, match="empty"):
         module.files([tmp_path / "compare-a.json", tmp_path / "empty"])
-    assert module.decide([comparison("x", 0.0001, 0.03)], module.PLANNED)["x"] == {
+    assert module.decide([comparison("x", 0.0001, 0.03)], module.PLANNED, "sss")["x"] == {
         "baseline": "baseline",
         "scored_at_commit": "sss",
         "questions_scored_in_both": 3400,
@@ -967,6 +979,21 @@ def test_a_folder_of_comparisons_is_read_and_an_empty_one_stops(tmp_path):
         "holm_adjusted_p": pytest.approx(0.0006),
         "accepted": True,
     }
+
+
+def test_the_decision_is_made_at_the_commit_of_the_checkout_it_is_run_in(
+    tmp_path, monkeypatch, capsys
+):
+    module = script("decide_changes")
+    file = tmp_path / "compare-x.json"
+    file.write_text(json.dumps(comparison("x", 0.0001, 0.03)))
+    monkeypatch.setattr(sys, "argv", ["decide_changes.py", str(file)])
+    monkeypatch.setattr(module, "commit", lambda: "sss")
+    module.main()
+    assert json.loads(capsys.readouterr().out)["x"]["scored_at_commit"] == "sss"
+    monkeypatch.setattr(module, "commit", lambda: "ttt")
+    with pytest.raises(SystemExit, match="this checkout is at ttt"):
+        module.main()
 
 
 def test_questions_are_taken_from_one_split_and_reworded_from_several_files(tmp_path):

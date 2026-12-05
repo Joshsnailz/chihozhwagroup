@@ -106,7 +106,7 @@ def test_two_records_can_share_a_folder_under_different_names(tmp_path):
     assert (tmp_path / "run.json").exists() and (tmp_path / "judge.json").exists()
 
 
-def test_a_rescore_is_noted_in_the_record_and_kept_when_the_run_resumes(tmp_path, monkeypatch):
+def test_a_rescored_run_resumes_only_from_the_commit_that_scored_it(tmp_path, monkeypatch):
     assert provenance.mark_rescored(tmp_path) is None
     monkeypatch.setattr(provenance, "commit", lambda: "aaa")
     provenance.record(tmp_path, models={}, inputs={}, settings={})
@@ -114,12 +114,37 @@ def test_a_rescore_is_noted_in_the_record_and_kept_when_the_run_resumes(tmp_path
     assert provenance.mark_rescored(tmp_path)["rescored_at"] == ["bbb"]
     again = provenance.record(tmp_path, models={}, inputs={}, settings={})
     assert again["rescored_at"] == ["bbb"]
+    assert again["commits"] == ["aaa", "bbb"]
     assert json.loads((tmp_path / "run.json").read_text())["rescored_at"] == ["bbb"]
-    # The last entry is always the code the scores now come from.
+    # Rows added from another commit, the one the run was started at included, or from
+    # a checkout with changes in it, would be scored by another rule than the rest.
+    before = (tmp_path / "run.json").read_text()
+    for other in ("aaa", "ccc", "bbb-changed", None):
+        monkeypatch.setattr(provenance, "commit", lambda other=other: other)
+        with pytest.raises(SystemExit, match="scored again at bbb, and this checkout is at"):
+            provenance.record(tmp_path, models={}, inputs={}, settings={})
+    assert (tmp_path / "run.json").read_text() == before
+    # A record of another name in the folder has no scores of its own to mix.
+    provenance.record(tmp_path, models={}, inputs={}, settings={}, name="judge.json")
+    # The last entry is always the code the scores now come from, and the only commit
+    # the run resumes from.
     monkeypatch.setattr(provenance, "commit", lambda: "ccc")
     provenance.mark_rescored(tmp_path)
+    assert provenance.record(tmp_path, models={}, inputs={}, settings={})["rescored_at"] == [
+        "bbb",
+        "ccc",
+    ]
     monkeypatch.setattr(provenance, "commit", lambda: "bbb")
+    with pytest.raises(SystemExit, match="scored again at ccc, and this checkout is at bbb"):
+        provenance.record(tmp_path, models={}, inputs={}, settings={})
     assert provenance.mark_rescored(tmp_path)["rescored_at"] == ["ccc", "bbb"]
+    # A mark made with changes in the checkout is no commit to resume from, even from
+    # that same checkout.
+    for unknown in ("ddd-changed", None):
+        monkeypatch.setattr(provenance, "commit", lambda unknown=unknown: unknown)
+        provenance.mark_rescored(tmp_path)
+        with pytest.raises(SystemExit, match="scored again at"):
+            provenance.record(tmp_path, models={}, inputs={}, settings={})
 
 
 def test_the_record_holds_what_the_run_ran_on(tmp_path, monkeypatch):

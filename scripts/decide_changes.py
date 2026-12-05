@@ -19,9 +19,10 @@ rows, or a record without its models, inputs or settings, if a change was run on
 question or wording files than the baseline, if a comparison's runs were scored again by
 another question file than their own or by code that is not a commit (`compare_runs.py
 --one-key`), if a run was made, or last scored again, from a checkout with changes in it,
-if the scores compared are not all from one commit (the scoring rule changes between
-commits, so every run is scored again at one commit before any is compared), or if a
-change appears twice.
+if the scores compared are not all from the commit this script is run at (the scoring
+rule changes between commits, so every run is scored again from the checkout the
+decision is made in, with no changes in it, before any is compared), or if a change
+appears twice.
 
 The planned changes are the six that can raise the score on the generation questions:
 dense retrieval, hybrid retrieval, reranking, chunking, thinking on, and the strict
@@ -38,6 +39,7 @@ from pathlib import Path
 from statsmodels.stats.multitest import multipletests
 
 from chihozhwagroup.config import data_path
+from chihozhwagroup.provenance import commit
 
 ALPHA = 0.05
 PLANNED = 6
@@ -47,9 +49,15 @@ OWN_SCORES = "each run's own scores"
 NEEDED = ("runs", "run_records", "covers", "questions", "grouped_sign_flip_p")
 
 
-def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
+def decide(comparisons: list[dict], planned: int, at: str | None) -> dict[str, dict]:
+    """The decision on each comparison. `at` is the commit of the checkout deciding."""
     if not comparisons:
         raise SystemExit("No comparison was given, so there is nothing to decide.")
+    if not at or at.endswith("-changed"):
+        raise SystemExit(
+            "This checkout is not at a commit with no changes in it, so the rule the "
+            "scores have to be from is not known."
+        )
     for comparison in comparisons:
         missing = [key for key in NEEDED if key not in comparison]
         if missing:
@@ -114,8 +122,10 @@ def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
         scored_at = comparison.get("answer_keys", {}).get("scored_at_commit")
         if scored_with != OWN_SCORES and (not scored_at or scored_at.endswith("-changed")):
             raise SystemExit(f"{name} was scored again by code that is not a commit.")
-    # One scoring rule for everything that is decided: the rule changes between commits,
-    # and the same replies scored at two commits differ by more than a change may add.
+    # One scoring rule for everything that is decided, and it is this checkout's: the
+    # rule changes between commits, and the same replies scored at two commits differ by
+    # more than a change may add. One shared commit is not enough, since comparisons
+    # scored wholly by an earlier rule share one too.
     rules = set()
     for comparison in comparisons:
         keys = comparison.get("answer_keys", {})
@@ -125,11 +135,11 @@ def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
         for side in ("a", "b"):
             run = comparison["run_records"][side]
             rules.add(tuple(run.get("rescored_at", [])[-1:] or run["commits"]))
-    if len(rules) > 1 or any(len(rule) != 1 for rule in rules):
+    if rules != {(at,)}:
         raise SystemExit(
-            f"The scores compared are from more than one commit ({sorted(map(list, rules))}). "
-            "Score every run again from one checkout with no changes in it "
-            "(baseline --rescore), then compare them again."
+            f"The scores compared are from {sorted(map(list, rules))}, and this checkout "
+            f"is at {at}. Score every run again from this checkout (baseline --rescore), "
+            "then compare them again."
         )
     for name, comparison in zip(names, comparisons, strict=True):
         covers = comparison["covers"]
@@ -147,7 +157,7 @@ def decide(comparisons: list[dict], planned: int) -> dict[str, dict]:
         decided[name] = {
             "baseline": comparison["runs"]["a"],
             # The one commit whose scoring rule every score decided on is from.
-            "scored_at_commit": next(iter(rules))[0],
+            "scored_at_commit": at,
             "questions_scored_in_both": comparison["questions"],
             "difference_b_minus_a": comparison["difference_b_minus_a"],
             "difference_95_interval": comparison["difference_95_interval"],
@@ -174,7 +184,7 @@ def main() -> None:
     parser.add_argument("--planned", type=int, default=PLANNED)
     args = parser.parse_args()
     loaded = [json.loads(file.read_text(encoding="utf-8")) for file in files(args.comparisons)]
-    print(json.dumps(decide(loaded, args.planned), indent=2))
+    print(json.dumps(decide(loaded, args.planned, commit()), indent=2))
 
 
 if __name__ == "__main__":

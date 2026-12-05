@@ -4,6 +4,11 @@ Each run folder gets a `run.json`. It is written when the run starts. When a run
 resumed, the record is made again and compared: if a model, an input file or a setting
 is different, the run stops, because its earlier rows came from something else. The
 commit is recorded and not compared, since code may be committed while a long run waits.
+
+The scoring rule is part of the code, so rows added on a resume are scored by the rule
+of the checkout that resumes. A run whose rows were scored again (`rescored_at`) is
+resumed only from the commit that last scored them, with no changes in it: otherwise
+its rows would stand under one mark and two rules.
 """
 
 import hashlib
@@ -202,7 +207,15 @@ def record(
                 f"{out_dir} was started with something different: {', '.join(changed)}. "
                 "Start a new run folder, or put back what changed."
             )
-        commits = [*earlier.get("commits", []), commit()]
+        head = commit()
+        scored = earlier.get("rescored_at", [])[-1:]
+        if scored and (not head or head.endswith("-changed") or scored[0] != head):
+            raise SystemExit(
+                f"{out_dir} was scored again at {scored[0]}, and this checkout is at {head}. "
+                "Rows added now would be scored by another rule than the rest. Score the "
+                "run again from this checkout, with no changes in it, and then resume it."
+            )
+        commits = [*earlier.get("commits", []), head]
     else:
         commits = [commit()]
         if rows_already:
