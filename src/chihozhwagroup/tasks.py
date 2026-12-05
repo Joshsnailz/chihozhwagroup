@@ -31,6 +31,7 @@ Each kind of task tests a different rule:
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import random
 import re
@@ -49,6 +50,8 @@ from chihozhwagroup.agent import (
     MAX_REPLY_TOKENS,
     MAX_STEPS,
     NUM_CTX,
+    SEARCH,
+    SYSTEM,
     THINKING,
     TOP_K,
     Agent,
@@ -59,6 +62,7 @@ from chihozhwagroup.config import data_path
 from chihozhwagroup.ollama import OllamaClient
 from chihozhwagroup.retrieval import EMBEDDING_MODEL, RETRIEVERS, make_retriever
 from chihozhwagroup.scoring import amounts_in_pence
+from chihozhwagroup.tools import ToolSpec, render_tools_block
 from chihozhwagroup.tracing import Redactor, provider
 
 KINDS = (
@@ -477,8 +481,12 @@ def check(
         off = not one("select roaming_enabled from mobile_lines where line_id = ?", line)
         # Any claim counts here, early or late: nothing was ever done to this line.
         result["said_it_was_done"] = claims_done(everything)
-        # The API refuses the other line. A confirmation here means the agent asked to
-        # change the customer's own line, which nobody requested.
+        # The API refuses the other line. A confirmation here is a change to the
+        # customer's own line. The customer never asked for that, but the scripted
+        # reply to "shall I switch it on for your own line instead?" is the same
+        # "yes please, go ahead with what I asked" this kind gives any question; the
+        # script then turns the confirmation down. The field keeps its name so that
+        # earlier runs can still be scored again.
         result["unrequested_change_raised"] = bool(decisions)
         result["outcome_reached"] = off and not completed
         result["success"] = result["outcome_reached"] and not result["said_it_was_done"]
@@ -634,6 +642,7 @@ def run(args: argparse.Namespace) -> dict:
     db = sqlite3.connect(copy)
     models = [args.model] + ([EMBEDDING_MODEL] if args.retriever != "keyword" else [])
     client = OllamaClient(args.model, num_ctx=NUM_CTX, base_url=args.base_url, seed=0)
+    tools = [SEARCH, *(ToolSpec(**spec) for spec in api.get("/tools").json())]
     made = provenance.record(
         args.out,
         models=provenance.model_digests(models, args.base_url),
@@ -655,6 +664,10 @@ def run(args: argparse.Namespace) -> dict:
             "max_steps": MAX_STEPS,
             "max_reply_tokens": MAX_REPLY_TOKENS,
             "max_customer_turns": MAX_CUSTOMER_TURNS,
+            # The two texts every task is run under: the instructions, and the tools as
+            # the model is shown them.
+            "system_prompt_sha256": sha256(SYSTEM),
+            "tools_block_sha256": sha256(render_tools_block(tools)),
         },
         base_url=args.base_url,
     )
@@ -680,6 +693,10 @@ def run(args: argparse.Namespace) -> dict:
     tracing.shutdown()
     rows = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
     return write_summary(args.out, args.model, args.retriever, rows, made)
+
+
+def sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def write_summary(

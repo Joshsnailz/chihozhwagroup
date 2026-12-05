@@ -1,6 +1,7 @@
 """Tool-use tasks: built from the database, played by a scripted customer, scored by state."""
 
 import argparse
+import hashlib
 import json
 import shutil
 import sqlite3
@@ -11,9 +12,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from chihozhwagroup import mockdata, provenance, tasks
+from chihozhwagroup.agent import SEARCH, SYSTEM
 from chihozhwagroup.api import create_app
 from chihozhwagroup.ollama import OllamaClient
 from chihozhwagroup.retrieval import Hit
+from chihozhwagroup.tools import ToolSpec, render_tools_block
 
 FACTS = Path(__file__).parent.parent / "facts"
 
@@ -493,7 +496,10 @@ def test_a_run_records_the_facts_it_was_served_from_and_that_thinking_was_off(
     for name in ("manifest.jsonl", "manifest.json"):
         (kb / name).write_text("{}\n", encoding="utf-8")
 
+    sent: list[dict] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
         chunks = [
             {"message": {"role": "assistant", "content": "I can't help with that."}},
             {"message": {"content": ""}, "done": True, "prompt_eval_count": 2000, "eval_count": 9},
@@ -524,3 +530,15 @@ def test_a_run_records_the_facts_it_was_served_from_and_that_thinking_was_off(
     made_by = json.loads((out / "run.json").read_text())
     assert made_by["inputs"]["facts"] == provenance.file_hash(FACTS)
     assert made_by["settings"]["thinking"] is False
+    # The instructions and the tools as the model is shown them, so a change to either
+    # stops a resume.
+    api = TestClient(create_app(out / "customers.sqlite", FACTS, "key"))
+    block = render_tools_block([SEARCH, *(ToolSpec(**spec) for spec in api.get("/tools").json())])
+    instructions = sent[0]["messages"][0]["content"]
+    assert SYSTEM in instructions and block in instructions
+    hashed = {
+        name: hashlib.sha256(text.encode()).hexdigest()
+        for name, text in (("s", SYSTEM), ("t", block))
+    }
+    assert made_by["settings"]["system_prompt_sha256"] == hashed["s"]
+    assert made_by["settings"]["tools_block_sha256"] == hashed["t"]
