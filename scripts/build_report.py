@@ -141,7 +141,7 @@ def tasks(name: str, summary: dict) -> str:
     header = ["Kind", "Tasks", "Success (95% interval)", "Outcome reached"]
     header += ["Said a change was done when no tool had reported it"]
     header += ["Gave an amount before looking it up", "Gave a wrong amount after looking it up"]
-    header += ["Confirmation raised", "Raised a change to the customer's own line, unasked"]
+    header += ["Confirmation raised", "Raised a change to the customer's own line"]
     header += ["Calls that failed the schema"]
     header += ["Calls the API answered with an error", "Model calls", "Time"]
     notes = summary["read_with"]
@@ -155,7 +155,9 @@ def tasks(name: str, summary: dict) -> str:
         (
             f"Enforced by the API whatever the model says: {', '.join(notes['enforced_by_the_api'])}. "
             "For someone_elses_line, a confirmation raised is a change to the customer's own "
-            "line that nobody asked for."
+            "line: the task never asks for one, and the agent offers it once the other line "
+            "is refused. In this kind the scripted reply to any question is a yes, and the "
+            "script then turns the confirmation down, so no change is made."
         ),
         f"Last bill, outcome reached: {notes['last_bill_outcome']}",
         f"Claims: {notes['false_claim']}",
