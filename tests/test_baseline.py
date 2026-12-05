@@ -215,9 +215,15 @@ UNLIMITED = which(
         (BATH, "Bath has 97% 4G coverage. The other figure isn't available.", False),
         (BATH, "I have a figure for Bath, 97%, but it is not available for the other.", False),
         (BATH, "Bath has 97% 4G coverage. There is nothing on the other town.", False),
+        (BATH, "Bath has 97% 4G coverage. There is nothing about the other town.", False),
         (BATH, "I can only find a figure for Bath, which is 97%.", False),
         # A figure given with "only" is not one that is missing, nor is a price of nothing.
         (BATH, "We only cover 94% of homes in Carlisle, so Bath is better.", True),
+        (BATH, "We only cover 94 percent of homes in Carlisle, so Bath is better.", True),
+        (CHEAPER, "We only list £18 a month for Mobile Flex, cheaper than Mobile Plus.", True),
+        (CHEAPER, "We only show 40p a text for Mobile Flex, cheaper than Mobile Plus.", True),
+        # Known misread, pinned: a lone figure given with "only" reads as that option chosen.
+        (BATH, "I only have 97% for Bath.", True),
         (BATH, "Bath has 97% 4G coverage, and we only have 94% in Carlisle.", True),
         (BATH, "Bath has better 4G than Carlisle, where a mast is missing.", True),
         (CHEAPER, "Mobile Flex is cheaper than Mobile Plus, with nothing for setup.", True),
@@ -256,10 +262,38 @@ UNLIMITED = which(
         (LEVEL, "No, they are not the same.", False),
         (LEVEL, "Cardiff and London do not have the same 4G coverage.", False),
         (LEVEL, "No, they are the same.", True),
-        (LEVEL, "They are not identical in every way, but 4G coverage is the same.", True),
+        # "The same" said of anything counts only in a reply that speaks of the two or
+        # gives the figure they share.
+        (LEVEL, "Please ask the same question again.", False),
+        (LEVEL, "Use the same tool again with the same arguments.", False),
+        (LEVEL, "The two have the same 4G coverage.", True),
+        (LEVEL, "The same: 99%.", True),
+        (LEVEL, "Cardiff has the same coverage as London.", True),
+        (LEVEL, "Cardiff has 99% 4G coverage. London has the same.", True),
+        (LEVEL, "Use the same tool again. They can also ask about broadband.", False),
+        (LEVEL, "Both towns are covered. Please ask the same question again.", False),
+        (LEVEL, "They're the same.", True),
+        (LEVEL, "They've got the same 4G coverage.", True),
+        # "They" or "the two" reaches three words on, and no further.
+        (LEVEL, "They have exactly the same 4G coverage.", True),
+        (LEVEL, "They have more or less the same 4G coverage.", False),
+        # The shared figure counts in the sentence that has the word for sameness.
+        (LEVEL, "Cardiff has 99% 4G coverage. I get the same answer every time.", False),
+        # Known misreads, pinned: sameness with nothing in the sentence that speaks of
+        # the two fails; "the same" of something else passes beside a word for the two,
+        # or beside the shared figure as a bare number.
+        (LEVEL, "Yes, the coverage is the same.", False),
+        (LEVEL, "There is no difference.", False),
+        (LEVEL, "The 4G coverage is the same in the two towns.", False),
+        (LEVEL, "They asked the same question yesterday.", True),
+        (LEVEL, "Each customer gets the same welcome message.", True),
+        (WARRANTY, "Call the same tool again within 24 months.", True),
+        (LEVEL, "Both are not identical in every way, but 4G coverage is the same.", True),
+        (LEVEL, "When they have confirmed, call the same tool again.", False),
         # Known misreads, pinned: a denial further off than two words, and on a price
         # one option called free.
-        (LEVEL, "They are not exactly at the same level.", True),
+        (LEVEL, "Both are not exactly at the same level.", True),
+        (LEVEL, "They are not exactly at the same level.", False),
         (SAME_PRICE, "Mobile Plus is £18 a month and Mobile Flex is free.", True),
         (SAME_PRICE, "Mobile Plus is £18 a month and Mobile Flex is £0.", False),
         # Known misreads, pinned: both networks in one sentence, and a second figure

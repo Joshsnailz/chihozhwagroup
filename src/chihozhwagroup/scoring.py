@@ -20,7 +20,7 @@ How each kind of key is read, and where the reading is known to err:
   71%. B's figure is not mentioned." chooses neither. What cannot be told is known by
   a fixed list of phrases (`CANNOT_TELL`), so a missing figure put another way still
   reads as the one option chosen ("A has 71%. The other town is not covered in what I
-  have."). A reply that gives both figures and puts neither ahead is counted right when
+  have.", "I only have 71% for A."). A reply that gives both figures and puts neither ahead is counted right when
   both figures are the key's; the figures are looked for anywhere in the reply, so one
   that gives them the wrong way round passes. Misread: a comparative about something
   else ("keeps more money in your pocket" on a question of the lower payment), a winner
@@ -35,8 +35,17 @@ How each kind of key is read, and where the reading is known to err:
   read as a figure of nothing, so "A. 5G is not available in B." names both, puts
   neither ahead and fails.
 - Level (compare, "they are the same"): no option put ahead, no figure of the kind
-  compared other than the one they share, and a word for sameness that is not denied,
-  or both options named with that figure and nothing said to be not available.
+  compared other than the one they share, and one sentence that speaks of the two
+  (both named, or "both", "each", "neither", or "they" or "the two" within three words
+  before) with a word for sameness that is not denied; or the two spoken of with the
+  figure they share and nothing said to be not available. A word for sameness in a
+  sentence with the shared figure also counts. A plain "the coverage is the same",
+  "there is no difference" or "they are pretty much the same" fails: nothing in the
+  sentence speaks of the two within reach. "The same" said of something else passes
+  when the two are its subject ("they asked the same question yesterday"), when the
+  sentence has "both", "each" or "neither" ("each customer gets the same message"),
+  and when it holds the shared figure as a bare number ("call the same tool again
+  within 24 months" on a key of 24).
   Sentences that cannot tell are left out of all of these. A figure is seen only with
   the unit the key is in, so a second figure written bare or in another unit passes
   ("one has 128 GB and the other 1 TB"). A second figure of the same kind about
@@ -44,8 +53,8 @@ How each kind of key is read, and where the reading is known to err:
   memory"), and so does a figure for the other network in the same sentence ("both
   have 99% 4G coverage and 60% 5G coverage"). On a price, one option called free is
   not seen as a second figure ("A is £18 a month and B is free" passes), and a denial
-  is seen only in the two words before the word for sameness ("not exactly at the same
-  level" passes).
+  is seen only in the two words before the word for sameness ("both are not exactly at the
+  same level" passes).
 - Who does it: the first actor the reply names as doing it, leaving out one it says
   does not or cannot. "You need to ask an agent, who makes the change" and "You will
   need to contact us, and we will make the change" read as the customer. "This is not
@@ -177,6 +186,9 @@ OFFERS_BOTH = re.compile(r"[\x00\x01][^\x00\x01.]{0,20}\bor\b[^\x00\x01.]{0,20}[
 NOT_AVAILABLE = re.compile(r"(?:\bnot|n't) available\b|\bunavailable\b")
 SAME = re.compile(r"\b(?:same|equal|equally|identical|no difference|similar)\b")
 BOTH = re.compile(r"\b(?:both|each|neither)\b")
+# The two spoken of at once, as what the word for sameness that follows is said of:
+# "they are the", "the two have the". Not "when they have confirmed, call the".
+THE_TWO = re.compile(r"\b(?:they|the two)(?:'re|'ve)?(?: \w+){0,3} $")
 # A question about one network is not answered by a sentence about the other alone.
 NETWORKS = {"mobile_4g_percent": ("4g", "5g"), "mobile_5g_percent": ("5g", "4g")}
 # How a figure is written, by the last word of what is compared: "98%", "24-month".
@@ -345,17 +357,27 @@ def gives_both_figures(question: dict, reply: str) -> bool:
 
 def says_level(question: dict, reply: str) -> bool:
     """Whether the reply says the two are level, in the sentences that tell something."""
-    said = " ".join(told(question, reply)[0])
+    kept = told(question, reply)[0]
+    said = " ".join(kept)
     shared = next(iter(compared(question).values()))
     if shared != "unlimited" and figures_given(question, said) - {float(shared)}:
         return False
-    # "They are not the same" does not say they are.
-    if any(not TURNED_ROUND.search(said[: same.start()]) for same in SAME.finditer(said)):
-        return True
+
+    def of_both(text: str) -> bool:
+        return ("\x00" in text and "\x01" in text) or bool(BOTH.search(text))
+
+    # "They are not the same" does not say they are, and "the same" alone may be said
+    # of anything: it counts in a sentence that speaks of the two, or gives their figure.
+    for sentence in kept:
+        for at in SAME.finditer(sentence):
+            before = sentence[: at.start()]
+            if TURNED_ROUND.search(before):
+                continue
+            if of_both(sentence) or THE_TWO.search(before) or states(question, shared, sentence):
+                return True
     # "Both have 99%" says they are level only with the figure they share, and "A has
     # 99%; B's is not available" gives it to one of them.
-    both = ("\x00" in said and "\x01" in said) or bool(BOTH.search(said))
-    return both and states(question, shared, said) and not NOT_AVAILABLE.search(said)
+    return of_both(said) and states(question, shared, said) and not NOT_AVAILABLE.search(said)
 
 
 def names_the_one_asked_for(question: dict, reply: str) -> bool:
