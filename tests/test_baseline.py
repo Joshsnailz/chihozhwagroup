@@ -543,9 +543,11 @@ def test_a_hand_off_on_a_question_to_decline_is_its_own_count():
 
 def test_the_run_record_holds_what_every_request_carries():
     client = OllamaClient("subject", num_ctx=8192, transport=says("{}"))
-    sent = baseline.sent_with(argparse.Namespace(prompt="baseline"), client)
+    sent = baseline.sent_with(argparse.Namespace(prompt="baseline", thinking=False), client)
     assert (sent["temperature"], sent["thinking"], sent["max_reply_tokens"]) == (0.0, False, 300)
-    strict = baseline.sent_with(argparse.Namespace(prompt="strict-hand-off"), client)
+    strict = baseline.sent_with(
+        argparse.Namespace(prompt="strict-hand-off", thinking=False), client
+    )
     # The prompt's text is recorded, so an edit under the same name shows.
     assert strict["system_prompt_sha256"] != sent["system_prompt_sha256"]
     assert strict["reply_schema_sha256"] == sent["reply_schema_sha256"]
@@ -556,7 +558,144 @@ def test_a_request_asks_for_thinking_as_the_record_says(index):
     reply = json.dumps({"action": "answer", "answer": "It is £16 a month."})
     client = OllamaClient("subject", num_ctx=8192, transport=says(reply, seen))
     baseline.answer(client, index, question(), baseline.PROMPTS["baseline"])
-    assert seen[0]["think"] is baseline.THINKING
+    assert seen[0]["think"] is False
+    assert seen[0]["options"]["num_predict"] == baseline.MAX_REPLY_TOKENS == 300
+
+
+def thinks(thinking: str, text: str, seen: list[dict], reason: str = "stop") -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content)
+        seen.append(sent)
+        # As measured: where the reply comes, the thinking is counted with the prompt and
+        # the reply alone as output; where the thinking is cut off at the limit, the
+        # prompt is counted alone and the output is the limit.
+        counted = (
+            {"prompt_eval_count": 900, "eval_count": sent["options"]["num_predict"]}
+            if reason == "length"
+            else {"prompt_eval_count": 1100, "eval_count": 20}
+        )
+        chunks = [
+            {"message": {"role": "assistant", "content": "", "thinking": thinking}, "done": False},
+            {"message": {"role": "assistant", "content": text}, "done": False},
+            {"message": {"content": ""}, "done": True, "done_reason": reason} | counted,
+        ]
+        return httpx.Response(200, content="\n".join(json.dumps(c) for c in chunks).encode())
+
+    return httpx.MockTransport(handler)
+
+
+def test_a_run_that_thinks_is_given_room_for_it_and_keeps_what_it_thought(index):
+    seen: list[dict] = []
+    reply = json.dumps({"action": "answer", "reply": "It is £16 a month."})
+    client = OllamaClient("subject", num_ctx=8192, transport=thinks("Core is £16.", reply, seen))
+    row = baseline.answer(client, index, question(), think=True)
+    assert seen[0]["think"] is True
+    # The limit covers the thinking, so it is the reply's own and the thinking's together.
+    assert seen[0]["options"]["num_predict"] == 300 + baseline.THINKING_TOKENS
+    assert baseline.reply_limit(True) == 300 + baseline.THINKING_TOKENS
+    assert baseline.reply_limit(False) == 300
+    assert row["thinking"] == "Core is £16." and row["correct"] is True
+    assert row["first_token_s"] <= row["first_reply_token_s"]
+    # The thinking is not read as the reply.
+    assert "Core is £16." not in row["raw"] and row["reply"] == "It is £16 a month."
+    # A run that does not think keeps neither, so its rows are as they always were.
+    client = OllamaClient("subject", num_ctx=8192, transport=says(reply))
+    plain = baseline.answer(client, index, question())
+    assert "thinking" not in plain and "first_reply_token_s" not in plain
+    # Thinking that ran into the limit left no reply: a failure, and counted wrong.
+    client = OllamaClient(
+        "subject", num_ctx=8192, transport=thinks("Core is", "", [], reason="length")
+    )
+    cut = baseline.answer(client, index, question(), think=True)
+    assert (cut["failure"], cut["correct"], cut["done_reason"]) == (
+        "unreadable_reply",
+        False,
+        "length",
+    )
+    assert cut["first_reply_token_s"] is None and cut["thinking"] == "Core is"
+    assert (cut["prompt_tokens"], cut["output_tokens"]) == (900, 300 + baseline.THINKING_TOKENS)
+
+
+def test_thinking_changes_nothing_else_that_the_model_is_sent(index):
+    reply = json.dumps({"action": "answer", "reply": "It is £16 a month."})
+    sent: dict[bool, dict] = {}
+    for think in (False, True):
+        seen: list[dict] = []
+        client = OllamaClient("subject", num_ctx=8192, transport=thinks("Hm.", reply, seen))
+        baseline.answer(client, index, question(), baseline.PROMPTS["strict-hand-off"], 3, think)
+        (sent[think],) = seen
+    off, on = sent[False], sent[True]
+    assert (off["think"], on["think"]) == (False, True)
+    assert (off["options"]["num_predict"], on["options"]["num_predict"]) == (300, 2348)
+    # The instruction, the documents, the question, the schema, the seed and every other
+    # setting are the same in both.
+    assert off | {"think": True, "options": on["options"]} == on
+    assert off["options"] | {"num_predict": 2348} == on["options"]
+    assert off["format"] == baseline.SCHEMA and off["options"]["seed"] == 0
+    assert off["messages"][0]["content"] == baseline.PROMPTS["strict-hand-off"]
+    assert off["messages"][1]["content"].count("[Document ") == 3
+
+
+def test_a_run_sends_what_its_record_says_about_thinking(kb_dir, tmp_path, monkeypatch):
+    questions = tmp_path / "questions.jsonl"
+    questions.write_text(json.dumps(question(subsets=["smoke"], key="k", traps=[])) + "\n")
+    reply = json.dumps({"action": "answer", "reply": "It is £16 a month."})
+    monkeypatch.setattr(baseline.provenance, "model_digests", lambda names, url: {"subject": "d"})
+    monkeypatch.setattr(baseline.provenance, "environment", lambda url, models: {"python": "3"})
+    monkeypatch.setattr(baseline.provenance, "commit", lambda: "abc")
+    for thinking in (True, False):
+        seen: list[dict] = []
+        client = OllamaClient("subject", num_ctx=8192, transport=thinks("Hm.", reply, seen))
+        monkeypatch.setattr(baseline, "OllamaClient", lambda *a, client=client, **k: client)
+        out = tmp_path / f"run-{thinking}"
+        args = argparse.Namespace(
+            questions=questions, subset=None, wording=None, split=None, limit=0, out=out,
+            model="subject", retriever="keyword", base_url="http://localhost:1", kb=kb_dir,
+            prompt="baseline", top_k=5, thinking=thinking,
+        )  # fmt: skip
+        summary = baseline.run(args)
+        recorded = json.loads((out / "run.json").read_text())["settings"]
+        # The request carries what the record says, read from the request itself.
+        assert recorded["thinking"] is seen[0]["think"] is thinking
+        assert recorded["max_reply_tokens"] == seen[0]["options"]["num_predict"]
+        assert recorded["max_reply_tokens"] == (2348 if thinking else 300)
+        assert summary["thinking"] is thinking
+        row = json.loads((out / "results.jsonl").read_text())
+        assert ("thinking" in row) is thinking and ("first_reply_token_s" in row) is thinking
+
+
+def test_the_summary_times_the_reply_of_a_run_that_thinks_and_counts_what_was_cut_off():
+    def row(**more):
+        return {
+            "type": "lookup", "wording": "template", "expected": "answer", "correct": True,
+            "right_action": True, "failure": None, "first_token_s": 1.0, "done_reason": "stop",
+        } | more  # fmt: skip
+
+    plain = baseline.summarise([row(), row(done_reason="length")])["all"]
+    assert plain["stopped_at_the_output_limit"] == 1
+    assert "median_first_reply_token_s" not in plain and "p95_first_reply_token_s" not in plain
+    thought = [row(first_reply_token_s=float(second)) for second in range(1, 101)]
+    thought.append(row(first_reply_token_s=None, done_reason="length", failure="unreadable_reply"))
+    result = baseline.summarise(thought)["all"]
+    # The first token is the thinking's; the reply's is kept beside it. The row with no
+    # reply has no time for one and is in the count of those cut off.
+    assert (result["median_first_token_s"], result["median_first_reply_token_s"]) == (1.0, 50.5)
+    assert result["p95_first_reply_token_s"] == 95.05
+    assert (result["stopped_at_the_output_limit"], result["failures"]) == (1, 1)
+
+
+def test_the_run_record_says_whether_the_run_thought():
+    client = OllamaClient("subject", num_ctx=8192, transport=says("{}"))
+    on = argparse.Namespace(
+        prompt="baseline", thinking=True, model="m", retriever="keyword", top_k=5
+    )
+    off = argparse.Namespace(**(vars(on) | {"thinking": False}))
+    sent = baseline.sent_with(on, client)
+    assert (sent["thinking"], sent["max_reply_tokens"]) == (True, 300 + baseline.THINKING_TOKENS)
+    assert baseline.settings(on)["thinking"] is True and baseline.settings(off)["thinking"] is False
+    # Nothing else that is recorded differs, the instruction included.
+    differs = {k for k, v in sent.items() if baseline.sent_with(off, client)[k] != v}
+    assert differs == {"thinking", "max_reply_tokens"}
 
 
 def test_runs_made_from_different_question_files_are_not_compared_as_they_stand(tmp_path):
@@ -652,7 +791,7 @@ def test_a_run_writes_what_every_request_carried_into_its_record(kb_dir, tmp_pat
     args = argparse.Namespace(
         questions=questions, subset=None, wording=None, split=None, limit=0, out=out,
         model="subject", retriever="keyword", base_url="http://localhost:1", kb=kb_dir,
-        prompt="baseline", top_k=5,
+        prompt="baseline", top_k=5, thinking=False,
     )  # fmt: skip
     baseline.run(args)
     settings = json.loads((out / "run.json").read_text())["settings"]
@@ -669,6 +808,14 @@ def test_a_run_writes_what_every_request_carried_into_its_record(kb_dir, tmp_pat
     (out / "run.json").write_text(json.dumps(made | {"commits": ["old", "later-changed"]}))
     with pytest.raises(SystemExit, match=r"started at \(old\)"):
         baseline.run(args)
+    # A run is not resumed with thinking switched on: its earlier rows did not think.
+    args.thinking = True
+    (out / "run.json").write_text(json.dumps(made | {"settings": settings}))
+    with pytest.raises(
+        SystemExit, match=r"different: settings\.max_reply_tokens, settings\.thinking\. "
+    ):
+        baseline.run(args)
+    args.thinking = False
     # A setting that really changed still gets the plain message.
     args.top_k = 3
     (out / "run.json").write_text(json.dumps(made | {"settings": settings}))
@@ -1138,6 +1285,12 @@ def test_rescoring_keeps_the_run_record_and_says_it_was_rescored(tmp_path, monke
         "hybrid",
         3,
     )
+    # The record is from before thinking was kept, so the summary does not claim either way.
+    assert "thinking" not in summary
+    # One that has it is shown with it.
+    record["settings"]["thinking"] = True
+    (out / "run.json").write_text(json.dumps(record | {"rescored_at": ["abc"]}))
+    assert baseline.rescore(args)["thinking"] is True
 
 
 def test_rescoring_stops_on_a_question_file_the_run_was_not_made_from(tmp_path):

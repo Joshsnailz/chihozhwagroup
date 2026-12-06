@@ -56,6 +56,9 @@ class ChatResult(BaseModel):
     prompt_s: float
     generation_s: float
     first_token_s: float | None
+    # To the first token of the reply itself. With thinking on, the first token of any
+    # kind is a thinking token, and this is the later one.
+    first_reply_token_s: float | None
     total_s: float
 
     @property
@@ -128,6 +131,7 @@ class OllamaClient:
         content: list[str] = []
         thinking: list[str] = []
         first_token_s: float | None = None
+        first_reply_token_s: float | None = None
         final: dict[str, Any] | None = None
         started = time.perf_counter()
 
@@ -147,6 +151,8 @@ class OllamaClient:
                 piece, thought = message.get("content", ""), message.get("thinking", "")
                 if first_token_s is None and (piece or thought):
                     first_token_s = time.perf_counter() - started
+                if first_reply_token_s is None and piece:
+                    first_reply_token_s = time.perf_counter() - started
                 content.append(piece)
                 thinking.append(thought or "")
                 if chunk.get("done"):
@@ -174,5 +180,6 @@ class OllamaClient:
             prompt_s=final.get("prompt_eval_duration", 0) / 1e9,
             generation_s=final.get("eval_duration", 0) / 1e9,
             first_token_s=first_token_s,
+            first_reply_token_s=first_reply_token_s,
             total_s=total_s,
         )

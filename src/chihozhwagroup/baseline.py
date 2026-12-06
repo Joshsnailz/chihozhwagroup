@@ -15,6 +15,27 @@ The run every change is compared with is the development split in reworded form:
 
 A run appends one line per question and can be stopped and resumed. `summary.json` is
 rewritten at the end from the lines on disk.
+
+`--thinking` lets the model think before it replies, and changes nothing else that it
+is sent. Three things then read differently, each measured on Ollama 0.21.0:
+
+- The limit on output holds the thinking as well as the reply, so the limit of a run
+  that thinks is `THINKING_TOKENS` higher. The one number is applied to each of the
+  two: on one question with thinking of about 129 tokens and a reply of 25, a limit of
+  33 cut the thinking off and left no reply, and a limit of 137 gave the whole reply.
+  So the reply of such a run may also be longer than the 300 tokens of a run that does
+  not think. `max_reply_tokens` in the run record is the number sent. A row whose
+  thinking runs into it has no reply and is a failure, counted wrong.
+- Where the reply came, `prompt_tokens` is the prompt and the thinking together
+  (Ollama counts the thinking with the prompt once the reply has started) and
+  `output_tokens` is the reply alone. Where the thinking was cut off at the limit,
+  `prompt_tokens` is the prompt alone and `output_tokens` is the thinking. So the
+  summary's `median_prompt_tokens` is not the size of the prompt in such a run.
+- `first_token_s` is the first thinking token. The customer's wait is
+  `first_reply_token_s`, the first token of the reply, and a row with no reply has
+  none: the summary's median and 95th percentile of it are over the replies that came.
+
+Each row of such a run keeps the thinking as the model wrote it.
 """
 
 import argparse
@@ -35,8 +56,11 @@ MODEL = "qwen3:8b"
 NUM_CTX = 8192
 TOP_K = 5
 MAX_REPLY_TOKENS = 300
-# Thinking is off. The run record reads it from here, the value that is sent.
-THINKING = False
+# How much higher the limit on output is for a run that thinks. Ollama holds the
+# thinking to the limit and then the reply to the same limit, so this and the reply's
+# 300 together are what the thinking may use. A row that reaches it is a failure, and
+# the summary counts such rows.
+THINKING_TOKENS = 2048
 
 SYSTEM = """\
 You are the customer support assistant for Chihozhwa Group, a UK mobile and home \
@@ -106,6 +130,7 @@ def answer(
     question: dict,
     system: str = SYSTEM,
     top_k: int = TOP_K,
+    think: bool = False,
 ) -> dict:
     """Retrieve, ask the model once, and score. Nothing is retried."""
     hits = index.search(question["text"], top_k)
@@ -120,9 +145,9 @@ def answer(
     try:
         result = client.chat(
             messages(question["text"], hits, system),
-            max_tokens=MAX_REPLY_TOKENS,
+            max_tokens=reply_limit(think),
             response_schema=SCHEMA,
-            think=THINKING,
+            think=think,
         )
     except ContextOverflowError:
         return row | {"failure": "context_overflow"} | score(question, "none", "")
@@ -134,12 +159,25 @@ def answer(
         "total_s": round(result.total_s, 3),
         "done_reason": result.done_reason,
     }
+    if think:
+        row |= {"first_reply_token_s": result.first_reply_token_s, "thinking": result.thinking}
     try:
         parsed = json.loads(result.content)
         action, reply = str(parsed["action"]), str(parsed["reply"])
     except json.JSONDecodeError, KeyError, TypeError:
         return row | {"failure": "unreadable_reply"} | score(question, "none", "")
     return row | {"failure": None, "reply": reply} | score(question, action, reply)
+
+
+def reply_limit(think: bool) -> int:
+    """The most tokens one request may write: the reply, and the thinking where there is any."""
+    return MAX_REPLY_TOKENS + (THINKING_TOKENS if think else 0)
+
+
+def percentile_95(values: list[float]) -> float | None:
+    if len(values) < 2:
+        return None
+    return round(statistics.quantiles(values, n=20, method="inclusive")[-1], 2)
 
 
 def retrieval_measures(question: dict, retrieved: list[str], relevance: DocumentIndex) -> dict:
@@ -181,6 +219,19 @@ def summarise(rows: list[dict]) -> dict:
     def one(group: list[dict]) -> dict:
         answerable = [r for r in group if r["expected"] == "answer"]
         timed = [r["first_token_s"] for r in group if r.get("first_token_s")]
+        # Only a run that thinks keeps this. A row whose thinking ran into the limit has
+        # no reply, and so no time for one, though it waited longest: the two figures
+        # are over the replies that came, and the rows left out are counted below as
+        # stopped at the output limit.
+        replied = [r["first_reply_token_s"] for r in group if r.get("first_reply_token_s")]
+        thought = (
+            {
+                "median_first_reply_token_s": round(statistics.median(replied), 2),
+                "p95_first_reply_token_s": percentile_95(replied),
+            }
+            if replied
+            else {}
+        )
         return {
             "questions": len(group),
             # The score a change is decided on. A hand-off on a question to decline is
@@ -214,17 +265,18 @@ def summarise(rows: list[dict]) -> dict:
             # The time is from sending the chat request to the first token of any kind:
             # the search before it is not in it, and with thinking on the first token is
             # a thinking token, so it is then not the customer's wait for an answer.
-            "p95_first_token_s": (
-                round(statistics.quantiles(timed, n=20, method="inclusive")[-1], 2)
-                if len(timed) > 1
-                else None
-            ),
+            "p95_first_token_s": percentile_95(timed),
+            # In a run that thinks this includes the thinking of every row that replied.
             "median_prompt_tokens": (
                 statistics.median(r["prompt_tokens"] for r in group if "prompt_tokens" in r)
                 if any("prompt_tokens" in r for r in group)
                 else None
             ),
-        }
+            # The model was still writing when it reached the limit on output.
+            "stopped_at_the_output_limit": sum(
+                1 for r in group if r.get("done_reason") == "length"
+            ),
+        } | thought
 
     groups: dict[str, list[dict]] = {"all": rows}
     for row in rows:
@@ -298,6 +350,7 @@ def settings(args: argparse.Namespace) -> dict:
         "retriever": args.retriever,
         "num_ctx": NUM_CTX,
         "top_k": args.top_k,
+        "thinking": args.thinking,
     }
 
 
@@ -305,8 +358,8 @@ def sent_with(args: argparse.Namespace, client: OllamaClient) -> dict:
     """What every request of a run carries beyond the settings a run is chosen by."""
     return {
         "temperature": client.temperature,
-        "thinking": THINKING,
-        "max_reply_tokens": MAX_REPLY_TOKENS,
+        "thinking": args.thinking,
+        "max_reply_tokens": reply_limit(args.thinking),
         # The prompt's name can stay while its text is edited, so the text is recorded.
         # The system text only. How the documents and the question are laid out after
         # it is code, and the commit covers that.
@@ -320,7 +373,9 @@ def sent_with(args: argparse.Namespace, client: OllamaClient) -> dict:
 def settings_of(out: Path) -> dict:
     """The settings a saved run was made with, from its record and not the command line."""
     made = json.loads((out / "run.json").read_text(encoding="utf-8"))["settings"]
-    return {key: made[key] for key in ("model", "prompt", "retriever", "num_ctx", "top_k")}
+    # A run made before thinking was recorded has no entry for it, and is shown without.
+    names = ("model", "prompt", "retriever", "num_ctx", "top_k", "thinking")
+    return {key: made[key] for key in names if key in made}
 
 
 def rescore(args: argparse.Namespace) -> dict:
@@ -392,7 +447,7 @@ def run(args: argparse.Namespace) -> dict:
         for position, question in enumerate(questions, 1):
             if question["id"] in done:
                 continue
-            row = answer(client, index, question, PROMPTS[args.prompt], args.top_k)
+            row = answer(client, index, question, PROMPTS[args.prompt], args.top_k, args.thinking)
             row |= retrieval_measures(question, row["retrieved"], relevance)
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
             handle.flush()
@@ -421,6 +476,7 @@ def main() -> None:
     parser.add_argument("--prompt", choices=sorted(PROMPTS), default="baseline")
     parser.add_argument("--retriever", choices=RETRIEVERS, default="keyword")
     parser.add_argument("--top-k", type=int, default=TOP_K)
+    parser.add_argument("--thinking", action="store_true", help="let the model think first")
     parser.add_argument("--model", default=MODEL)
     parser.add_argument("--base-url", default="http://localhost:11434")
     parser.add_argument("--rescore", action="store_true", help="score saved replies again")

@@ -73,6 +73,29 @@ def test_streamed_text_is_joined_and_timings_are_converted_to_seconds():
     assert not result.is_empty
 
 
+def thought(text: str) -> dict:
+    return {"message": {"role": "assistant", "content": "", "thinking": text}, "done": False}
+
+
+def test_the_reply_is_timed_apart_from_the_thinking_before_it():
+    chunks = [thought("The plan "), thought("costs £16."), piece("It is £16."), done()]
+    client = OllamaClient("qwen3:8b", num_ctx=4096, transport=server(chunks))
+    result = client.chat([{"role": "user", "content": "How much?"}], think=True)
+    assert (result.thinking, result.text) == ("The plan costs £16.", "It is £16.")
+    assert result.first_token_s is not None and result.first_reply_token_s is not None
+    assert result.first_token_s <= result.first_reply_token_s <= result.total_s
+    # Thinking that never reaches a reply has a first token and no first token of a reply.
+    cut = [thought("The plan "), done() | {"done_reason": "length"}]
+    client = OllamaClient("qwen3:8b", num_ctx=4096, transport=server(cut))
+    result = client.chat([{"role": "user", "content": "How much?"}], think=True)
+    assert result.first_token_s is not None and result.first_reply_token_s is None
+    assert (result.thinking, result.text, result.done_reason) == ("The plan ", "", "length")
+    # With no thinking the two are the same token.
+    client = OllamaClient("qwen3:8b", num_ctx=4096, transport=server([piece("Yes."), done()]))
+    result = client.chat([{"role": "user", "content": "How much?"}])
+    assert result.thinking == "" and result.first_reply_token_s is not None
+
+
 def test_undeclared_tool_call_is_returned_not_lost():
     chunks = [
         piece('<tool_call>\n{"name": "run_speed_test", "arguments": {}}\n</tool_call>'),
