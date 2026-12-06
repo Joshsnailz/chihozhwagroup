@@ -99,7 +99,7 @@ def decide(comparisons: list[dict], planned: int, at: str | None) -> dict[str, d
     if any(record["a"][part] != records[0]["a"][part] for record in records for part in RECORDED):
         raise SystemExit("The baseline's models, inputs or settings differ between comparisons.")
     # A change is run on the baseline's questions in the baseline's wording. The other
-    # inputs may be what the change is (a rebuilt knowledge base for chunking).
+    # inputs may be what the change is (a reranker's folder).
     for name, record in zip(names, records, strict=True):
         asked = [
             {

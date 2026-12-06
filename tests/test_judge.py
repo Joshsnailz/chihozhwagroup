@@ -124,3 +124,18 @@ def test_the_prompts_hash_changes_with_any_prompt(monkeypatch):
     before = judge.prompts_hash()
     monkeypatch.setattr(judge, "GROUNDED_USER", judge.GROUNDED_USER + " ")
     assert judge.prompts_hash() != before
+
+
+def test_the_judge_reads_the_section_a_run_by_section_showed(tmp_path):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "terms.md").write_text("# Terms\n\n## 1. One\n\nfirst\n\n## 2. Two\n\nsecond\n")
+    (docs / "a.txt").write_text("whole")
+    texts: dict = {}
+    row = {"retrieved": ["docs/terms.md", "docs/a.txt", "docs/terms.md"]}
+    whole = judge.shown_documents(tmp_path, row, texts)
+    assert whole[0] == whole[2] and "first" in whole[0] and "second" in whole[0]
+    assert whole[1] == "whole"
+    cut = judge.shown_documents(tmp_path, row | {"retrieved_sections": [2, 0, 1]}, texts)
+    assert cut[0] == "# Terms\n\n## 2. Two\n\nsecond" and cut[1] == "whole"
+    assert cut[2] == "# Terms\n\n## 1. One\n\nfirst"

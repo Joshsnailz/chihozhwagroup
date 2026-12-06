@@ -44,6 +44,16 @@ def says(text: str, seen: list[dict] | None = None) -> httpx.MockTransport:
     return httpx.MockTransport(handler)
 
 
+def asked(**changes) -> argparse.Namespace:
+    """The runner's options as the command line gives them when nothing is asked for."""
+    plain = {
+        "subset": None, "wording": None, "split": None, "limit": 0, "model": "subject",
+        "retriever": "keyword", "base_url": "http://localhost:1", "prompt": "baseline",
+        "top_k": 5, "thinking": False, "rerank": None, "rerank_depth": None, "sections": False,
+    }  # fmt: skip
+    return argparse.Namespace(**(plain | changes))
+
+
 def question(**changes) -> dict:
     base = {
         "id": "q-1",
@@ -543,11 +553,9 @@ def test_a_hand_off_on_a_question_to_decline_is_its_own_count():
 
 def test_the_run_record_holds_what_every_request_carries():
     client = OllamaClient("subject", num_ctx=8192, transport=says("{}"))
-    sent = baseline.sent_with(argparse.Namespace(prompt="baseline", thinking=False), client)
+    sent = baseline.sent_with(asked(), client)
     assert (sent["temperature"], sent["thinking"], sent["max_reply_tokens"]) == (0.0, False, 300)
-    strict = baseline.sent_with(
-        argparse.Namespace(prompt="strict-hand-off", thinking=False), client
-    )
+    strict = baseline.sent_with(asked(prompt="strict-hand-off"), client)
     # The prompt's text is recorded, so an edit under the same name shows.
     assert strict["system_prompt_sha256"] != sent["system_prompt_sha256"]
     assert strict["reply_schema_sha256"] == sent["reply_schema_sha256"]
@@ -648,11 +656,7 @@ def test_a_run_sends_what_its_record_says_about_thinking(kb_dir, tmp_path, monke
         client = OllamaClient("subject", num_ctx=8192, transport=thinks("Hm.", reply, seen))
         monkeypatch.setattr(baseline, "OllamaClient", lambda *a, client=client, **k: client)
         out = tmp_path / f"run-{thinking}"
-        args = argparse.Namespace(
-            questions=questions, subset=None, wording=None, split=None, limit=0, out=out,
-            model="subject", retriever="keyword", base_url="http://localhost:1", kb=kb_dir,
-            prompt="baseline", top_k=5, thinking=thinking,
-        )  # fmt: skip
+        args = asked(questions=questions, out=out, kb=kb_dir, thinking=thinking)
         summary = baseline.run(args)
         recorded = json.loads((out / "run.json").read_text())["settings"]
         # The request carries what the record says, read from the request itself.
@@ -686,10 +690,7 @@ def test_the_summary_times_the_reply_of_a_run_that_thinks_and_counts_what_was_cu
 
 def test_the_run_record_says_whether_the_run_thought():
     client = OllamaClient("subject", num_ctx=8192, transport=says("{}"))
-    on = argparse.Namespace(
-        prompt="baseline", thinking=True, model="m", retriever="keyword", top_k=5
-    )
-    off = argparse.Namespace(**(vars(on) | {"thinking": False}))
+    on, off = asked(thinking=True), asked()
     sent = baseline.sent_with(on, client)
     assert (sent["thinking"], sent["max_reply_tokens"]) == (True, 300 + baseline.THINKING_TOKENS)
     assert baseline.settings(on)["thinking"] is True and baseline.settings(off)["thinking"] is False
@@ -788,11 +789,7 @@ def test_a_run_writes_what_every_request_carried_into_its_record(kb_dir, tmp_pat
     monkeypatch.setattr(baseline.provenance, "environment", lambda url, models: {"python": "3"})
     monkeypatch.setattr(baseline.provenance, "commit", lambda: "abc")
     out = tmp_path / "run"
-    args = argparse.Namespace(
-        questions=questions, subset=None, wording=None, split=None, limit=0, out=out,
-        model="subject", retriever="keyword", base_url="http://localhost:1", kb=kb_dir,
-        prompt="baseline", top_k=5, thinking=False,
-    )  # fmt: skip
+    args = asked(questions=questions, out=out, kb=kb_dir)
     baseline.run(args)
     settings = json.loads((out / "run.json").read_text())["settings"]
     assert settings == settings | baseline.sent_with(args, client) | {"seed": 0}
@@ -838,9 +835,13 @@ def test_the_report_row_has_a_cell_for_each_heading_and_shows_the_decline_counts
     assert len(set(cells)) == 1
     assert "| 24, 2, 0 of 27, and 1 with no reply to read |" in text
     assert "| 72.9% | 74.0% | 82.0% |" in text
-    # A summary made before the counts were kept shows that it has none.
+    # A summary made before the counts were kept shows that it has none, and one made
+    # before the search was timed has no wait with the search in it.
     old = {k: v for k, v in every.items() if "decline" not in k}
-    assert text.count("n/a") == 0 and report.answering({"old": {"all": old}}).count("n/a") == 2
+    assert text.count("n/a") == 1 and report.answering({"old": {"all": old}}).count("n/a") == 3
+    timed = every | {"p95_search_and_first_token_s": 5.1}
+    with_search = report.answering({"reranked": {"all": timed}})
+    assert "| 2.7 s | 4.3 s | 5.1 s | 0 |" in with_search and with_search.count("n/a") == 0
 
 
 def test_the_strict_prompt_differs_from_the_baseline_in_the_hand_off_rule_only(index):
@@ -1027,7 +1028,7 @@ def test_a_decision_stops_on_comparisons_the_rule_does_not_cover():
     with pytest.raises(SystemExit, match="different question or wording files"):
         third = one | {"inputs": one["inputs"] | {"wording_3": "x"}}
         decide([comparison("a", 0.5, 0.0, run_records={"a": third, "b": one})], planned=8)
-    # The knowledge base may differ: a change to chunking rebuilds it.
+    # Another input may differ: it can be what the change is.
     rebuilt = one | {"inputs": one["inputs"] | {"kb": "other"}}
     assert len(decide([comparison("a", 0.5, 0.0, run_records={"a": one, "b": rebuilt})], 8)) == 1
     # Scored again by one question file: decided only when that file is the runs' own,

@@ -171,6 +171,13 @@ def test_the_record_holds_what_the_run_ran_on(tmp_path, monkeypatch):
     assert made["environments"][0]["ollama"] == "0.21.0"
     assert made["environments"][0]["quantisation"] == {"subject:8b": "Q4_K_M"}
     assert made["environments"][0]["python"]
+    # The versions of what the search, the reranker and the client run on.
+    import importlib.metadata
+
+    assert made["environments"][0]["packages"] == {
+        name: importlib.metadata.version(name)
+        for name in ("httpx", "bm25s", "numpy", "onnxruntime", "tokenizers")
+    }
     # A resume that does not ask Ollama again keeps what was recorded, and one on a
     # different Ollama adds to it.
     quiet = provenance.record(tmp_path, models={"subject:8b": "1"}, inputs={}, settings={})

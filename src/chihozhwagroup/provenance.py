@@ -66,7 +66,8 @@ def environment(base_url: str, models: dict[str, str]) -> dict[str, Any]:
             if model["name"] in models or model["name"].removesuffix(":latest") in models
         },
         "packages": {
-            name: importlib.metadata.version(name) for name in ("httpx", "bm25s", "numpy")
+            name: importlib.metadata.version(name)
+            for name in ("httpx", "bm25s", "numpy", "onnxruntime", "tokenizers")
         },
     }
 

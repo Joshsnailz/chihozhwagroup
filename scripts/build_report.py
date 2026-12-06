@@ -42,6 +42,26 @@ def lenient(every: dict) -> str:
     return "n/a" if score is None else percent(score)
 
 
+def searched_with(summary: dict) -> str:
+    """The search of a run in words: its retriever, and what was put over or under it."""
+    told = summary.get("retriever", "keyword")
+    if summary.get("by_section"):
+        told += ", by section"
+    if summary.get("reranker"):
+        told += f", best {summary['rerank_depth']} reranked by {summary['reranker']}"
+    return told
+
+
+def facts_retrieved(every: dict) -> str:
+    """The share of questions whose facts were all in what was shown. For a run by
+    section it is a range: a section is credited with all its document states at the
+    top of it, and whole documents alone are counted at the bottom."""
+    surely = every.get("all_needs_retrieved_from_whole_documents")
+    if surely is None:
+        return percent(every["all_needs_retrieved"])
+    return f"{percent(surely)} to {percent(every['all_needs_retrieved'])}"
+
+
 def answering(runs: dict[str, dict]) -> str:
     lines = []
     for name, summary in runs.items():
@@ -49,18 +69,23 @@ def answering(runs: dict[str, dict]) -> str:
         lines.append(
             [
                 name,
-                summary.get("prompt", "baseline"),
-                summary.get("retriever", "keyword"),
+                summary.get("prompt", "baseline")
+                + (", thinking" if summary.get("thinking") else ""),
+                searched_with(summary),
                 str(every["questions"]),
                 percent(every["correct"]),
                 lenient(every),
                 percent(every["right_action"]),
                 declines(every),
-                percent(every["all_needs_retrieved"]),
+                facts_retrieved(every),
                 percent(every["correct_when_all_needs_retrieved"]),
                 f"{every['median_first_token_s']} s",
                 # Runs made before the 95th percentile was kept do not have it.
                 f"{every['p95_first_token_s']} s" if every.get("p95_first_token_s") else "n/a",
+                # Runs made before the search was timed do not have it.
+                f"{every['p95_search_and_first_token_s']} s"
+                if every.get("p95_search_and_first_token_s")
+                else "n/a",
                 str(every["failures"]),
             ]
         )
@@ -68,7 +93,8 @@ def answering(runs: dict[str, dict]) -> str:
     header += ["Correct, with a hand-off on a question to decline counted right", "Right action"]
     header += ["Questions to decline: declined, handed off, answered"]
     header += ["Facts retrieved", "Correct when retrieved", "First token, median"]
-    header += ["First token, 95th percentile", "Failures"]
+    header += ["First token, 95th percentile", "Search and first token, 95th percentile"]
+    header += ["Failures"]
     note = (
         "\nCorrect and Right action count a hand-off on a question the agent should "
         "decline as wrong. The facts hand some such questions to the support team, so "
@@ -77,7 +103,12 @@ def answering(runs: dict[str, dict]) -> str:
         "all the questions scored, not of the questions to decline. The second is not "
         "an upper bound: where a hand-off is right, a decline is wrong.\n"
         "\nFirst token is timed from the chat request, so the search before it is not "
-        "counted, and with thinking on it is the first thinking token. Runs made from "
+        "counted, and with thinking on it is the first thinking token. Search and first "
+        "token is the customer's wait with the search in it, which is what a reranked run "
+        "is to be read by; runs made before the search was timed do not have it. For a run by "
+        "section, Facts retrieved is a range (the answer key does not say which section "
+        "of a document states a fact) and Correct when retrieved rests on the top of it. "
+        "Runs made from "
         "different builds of the knowledge base or the questions are not comparable: "
         "each run's `run.json` holds the hashes of what it was made from.\n"
     )

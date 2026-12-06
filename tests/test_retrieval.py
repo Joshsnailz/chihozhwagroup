@@ -1,0 +1,711 @@
+"""Reranking and search by section. The first search and the cross-encoder are stood in for."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+import httpx
+import numpy as np
+import pytest
+from tokenizers import Tokenizer, models, pre_tokenizers, processors
+
+from chihozhwagroup import baseline, retrieval
+from chihozhwagroup import config as retrieval_config
+from chihozhwagroup.ollama import OllamaClient
+from chihozhwagroup.questions import DocumentIndex
+from chihozhwagroup.retrieval import Hit, KeywordIndex, RerankedIndex, Reranker, sections
+
+WORDS = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "roaming", "bill", "spain", "price", "the", "a"]
+
+
+class Session:
+    """Stands in for the model: a pair scores the number of its tokens that the question
+    and the document share, read from the ids and the mask it is given."""
+
+    def __init__(self, inputs: tuple[str, ...] = ("input_ids", "attention_mask")) -> None:
+        self.inputs, self.given = inputs, []
+
+    def get_inputs(self) -> list:
+        return [type("Input", (), {"name": name})() for name in self.inputs]
+
+    def run(self, _, given: dict) -> list:
+        self.given.append(given)
+        logits = []
+        for ids, mask in zip(given["input_ids"], given["attention_mask"], strict=True):
+            kept = [int(i) for i, m in zip(ids, mask, strict=True) if m]
+            end = kept.index(3)
+            logits.append([float(len(set(kept[1:end]) & set(kept[end + 1 : -1])))])
+        return [np.asarray(logits, dtype=np.float32)]
+
+
+SOURCE = "repository: someone/tiny-reranker\nrevision: abc123\n"
+
+
+def reranker_folder(out: Path, words: list[str]) -> Path:
+    """A folder as `Reranker` loads it, with a tokenizer of whole words from `words`."""
+    tokenizer = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer.post_processor = processors.TemplateProcessing(
+        single="[CLS] $A [SEP]",
+        pair="[CLS] $A [SEP] $B:1 [SEP]:1",
+        special_tokens=[("[CLS]", words.index("[CLS]")), ("[SEP]", words.index("[SEP]"))],
+    )
+    out.mkdir()
+    tokenizer.save(str(out / "tokenizer.json"))
+    (out / "model.onnx").write_bytes(b"stand-in")
+    (out / "SOURCE").write_text(SOURCE)
+    return out
+
+
+@pytest.fixture
+def folder(tmp_path, monkeypatch) -> Path:
+    monkeypatch.setattr(retrieval.onnxruntime, "InferenceSession", lambda *a, **k: Session())
+    return reranker_folder(tmp_path / "tiny-reranker", WORDS)
+
+
+def test_a_reranker_scores_each_pair_and_pads_the_short_ones(folder):
+    reranker = Reranker(folder, batch=2)
+    texts = ["the bill", "roaming price spain", "a price", "spain the roaming a bill"]
+    assert reranker.scores("roaming spain", texts) == [0.0, 2.0, 0.0, 2.0]
+    assert reranker.name == "tiny-reranker"
+    # Two batches of two, each padded to its longer pair and masked where padded.
+    first, second = reranker.session.given
+    assert first["input_ids"].tolist() == [[2, 4, 6, 3, 8, 5, 3, 0], [2, 4, 6, 3, 4, 7, 6, 3]]
+    assert first["attention_mask"].tolist() == [[1, 1, 1, 1, 1, 1, 1, 0], [1] * 8]
+    assert second["input_ids"].shape == (2, 10) and first["input_ids"].dtype == np.int64
+    # This model takes no token types, so none are sent.
+    assert set(first) == {"input_ids", "attention_mask"}
+    assert (reranker.pairs, reranker.cut) == (4, 0)
+
+
+def test_a_reranker_is_given_what_its_model_asks_for(folder, monkeypatch):
+    asked = ("input_ids", "attention_mask", "token_type_ids")
+    monkeypatch.setattr(retrieval.onnxruntime, "InferenceSession", lambda *a, **k: Session(asked))
+    reranker = Reranker(folder)
+    reranker.scores("roaming", ["the bill", "price"])
+    # The document's tokens are marked as the second text, and the padding as neither.
+    assert reranker.session.given[0]["token_type_ids"].tolist() == [
+        [0, 0, 0, 1, 1, 1],
+        [0, 0, 0, 1, 1, 0],
+    ]
+
+
+def test_a_pair_too_long_for_the_model_is_cut_at_the_documents_end_and_counted(folder, monkeypatch):
+    monkeypatch.setattr(retrieval, "RERANKER_TOKENS", 8)
+    reranker = Reranker(folder)
+    scores = reranker.scores("roaming spain", ["the a the a bill price roaming", "bill"])
+    sent = reranker.session.given[0]["input_ids"].tolist()
+    # The question is whole and the document lost its end: "roaming" was past the cut.
+    assert sent[0] == [2, 4, 6, 3, 8, 9, 8, 3]
+    assert scores == [0.0, 0.0]
+    assert (reranker.pairs, reranker.cut) == (2, 1)
+
+
+def test_a_reranker_folder_without_its_files_stops(tmp_path):
+    with pytest.raises(SystemExit, match=r"model\.onnx is not there, so .* is not a reranker"):
+        Reranker(tmp_path)
+
+
+def test_short_pairs_are_padded_with_the_tokenizers_own_padding_token(tmp_path, monkeypatch):
+    monkeypatch.setattr(retrieval.onnxruntime, "InferenceSession", lambda *a, **k: Session())
+    # A tokenizer that pads with <pad>, and not at 0.
+    other = ["[UNK]", "<pad>", "[CLS]", "[SEP]", "roaming", "bill", "spain", "price", "the", "a"]
+    reranker = Reranker(reranker_folder(tmp_path / "other", other))
+    assert reranker.pad == 1
+    assert reranker.scores("roaming", ["the bill", "price"]) == [0.0, 0.0]
+    assert reranker.session.given[0]["input_ids"].tolist() == [
+        [2, 4, 3, 8, 5, 3],
+        [2, 4, 3, 7, 3, 1],
+    ]
+    # One that has both pads with [PAD].
+    both = ["<pad>", "[UNK]", "[CLS]", "[SEP]", "roaming", "bill", "spain", "[PAD]", "the", "a"]
+    assert Reranker(reranker_folder(tmp_path / "both", both)).pad == 7
+    # One that has neither cannot be padded, and says so.
+    neither = ["[UNK]", "[CLS]", "[SEP]", "roaming"]
+    with pytest.raises(SystemExit, match=r"has no \[PAD\] or <pad> token"):
+        Reranker(reranker_folder(tmp_path / "neither", neither))
+
+
+def test_the_document_is_cut_and_never_the_question_even_when_the_question_is_longer(
+    folder, monkeypatch
+):
+    monkeypatch.setattr(retrieval, "RERANKER_TOKENS", 8)
+    reranker = Reranker(folder)
+    # Four tokens of question, three of document, and room for eight with the three marks.
+    reranker.scores("roaming spain price bill", ["the a the"])
+    assert reranker.session.given[0]["input_ids"].tolist() == [[2, 4, 6, 7, 5, 3, 8, 3]]
+    assert (reranker.cut, reranker.questions_cut) == (1, 0)
+
+
+def test_a_question_longer_than_half_the_room_is_cut_to_half_and_counted(folder, monkeypatch):
+    monkeypatch.setattr(retrieval, "RERANKER_TOKENS", 8)
+    reranker = Reranker(folder)
+    assert reranker.fitted("roaming spain price bill") == "roaming spain price bill"
+    # One token over half is cut to half, not left a token long.
+    assert reranker.fitted("roaming spain price bill the").split() == [
+        "roaming", "spain", "price", "bill",
+    ]  # fmt: skip
+    assert reranker.fitted("roaming spain price bill the a").split() == [
+        "roaming", "spain", "price", "bill",
+    ]  # fmt: skip
+    # Without the cut the tokenizer cannot fit such a pair at all.
+    assert reranker.scores("roaming spain price bill the a", ["bill", "spain a"]) == [1.0, 1.0]
+    sent = reranker.session.given[0]["input_ids"].tolist()
+    assert sent == [[2, 4, 6, 7, 5, 3, 5, 3], [2, 4, 6, 7, 5, 3, 6, 3]]
+    # Two calls to fitted and one to scores with a long question.
+    assert reranker.questions_cut == 3 and reranker.cut == 1
+
+
+def test_the_real_reranker_puts_the_matching_document_first():
+    """The weights themselves, where they have been fetched. Everything above stands in for them."""
+    try:
+        real = retrieval_config.data_path("data/models/ms-marco-MiniLM-L6-v2")
+    except SystemExit:
+        pytest.skip("the data drive is not mounted")
+    if not (real / "model.onnx").exists():
+        pytest.skip("the reranker has not been fetched")
+    reranker = Reranker(real)
+    texts = [
+        "Roaming in Spain is free on every plan.",
+        "The bill is sent on the first of the month.",
+        "Full fibre is available in Derby.",
+    ]
+    scores = reranker.scores("When do I get my bill?", texts)
+    assert max(range(3), key=scores.__getitem__) == 1
+    # The same pairs one at a time give the same scores: padding does not move them.
+    alone = [Reranker(real, batch=1).scores("When do I get my bill?", [text])[0] for text in texts]
+    assert scores == pytest.approx(alone, abs=1e-4)
+
+
+class First:
+    """A first search that returns what it is told to, and records how deep it was asked."""
+
+    def __init__(self, hits: list[Hit]) -> None:
+        self.hits, self.asked = hits, []
+
+    def search(self, query: str, k: int = 5) -> list[Hit]:
+        self.asked.append(k)
+        return self.hits[:k]
+
+
+class Scores:
+    def __init__(self, by_text: dict[str, float]) -> None:
+        self.by_text = by_text
+
+    def scores(self, query: str, texts: list[str]) -> list[float]:
+        return [self.by_text[text] for text in texts]
+
+
+def test_reranking_reorders_the_first_searchs_best_and_nothing_beyond_them():
+    hits = [Hit(f"docs/{name}.md", name, 9.0 - i) for i, name in enumerate("abcdef")]
+    first = First(hits)
+    scores = Scores({"a": 0.1, "b": 0.9, "c": 0.9, "d": 0.5, "e": 7.0, "f": 8.0})
+    index = RerankedIndex(first, scores, depth=4)  # type: ignore[arg-type]
+    found = index.search("anything", 3)
+    # e and f score highest and are never seen: the first search put them fifth and sixth.
+    # b and c tie, and go by path.
+    assert [hit.path for hit in found] == ["docs/b.md", "docs/c.md", "docs/d.md"]
+    # By path whatever order the first search had them in.
+    turned = RerankedIndex(First([hits[2], hits[1], hits[3], hits[0]]), scores, depth=4)  # type: ignore[arg-type]
+    assert [hit.path for hit in turned.search("anything", 2)] == ["docs/b.md", "docs/c.md"]
+    assert [hit.score for hit in found] == [0.9, 0.9, 0.5]
+    assert first.asked == [4]
+    # Asked for more than the depth, the first search is asked for that many.
+    assert len(index.search("anything", 6)) == 6 and first.asked == [4, 6]
+    # A section stays with its hit.
+    cut = [Hit("docs/t.md", "two", 2.0, 2), Hit("docs/t.md", "one", 1.0, 1)]
+    again = RerankedIndex(First(cut), Scores({"one": 0.0, "two": 0.0}))  # type: ignore[arg-type]
+    assert [(hit.section, hit.text) for hit in again.search("x", 2)] == [(1, "one"), (2, "two")]
+    again = RerankedIndex(First(cut), Scores({"one": 0.0, "two": 1.0}))  # type: ignore[arg-type]
+    assert [hit.section for hit in again.search("x", 2)] == [2, 1]
+
+
+TERMS = """# Terms: mobile
+
+These terms apply to mobile services.
+
+## 1. Cooling-off period
+
+A new plan can be cancelled within 14 days.
+
+## 2. Early termination charge
+
+Leaving early costs 80% of the remaining monthly price.
+"""
+
+
+def test_a_document_is_cut_at_its_section_headings_and_each_keeps_the_opening():
+    first, second = sections(TERMS)
+    assert first == (
+        "# Terms: mobile\n\nThese terms apply to mobile services.\n\n"
+        "## 1. Cooling-off period\n\nA new plan can be cancelled within 14 days."
+    )
+    assert second.startswith("# Terms: mobile\n\nThese terms apply to mobile services.\n\n## 2. ")
+    assert "Cooling-off" not in second and second.endswith("monthly price.")
+    # One heading, or none, or a deeper or shallower one, leaves the document whole.
+    for whole in (
+        "# Roaming\n\n## At a glance\n\nFree in the EU.",
+        "Roaming is free in the EU.",
+        "# A\n\n### One\n\ntext\n\n### Two\n\ntext",
+        "# A\n\ntext\n\n# B\n\ntext",
+        "Costs ## 1 and ## 2 are on one line.",
+    ):
+        assert sections(whole) == [whole]
+    # A document that opens on a section has nothing above its sections.
+    assert sections("## One\n\na\n\n## Two\n\nb") == ["## One\n\na", "## Two\n\nb"]
+
+
+def test_search_by_section_finds_the_section_under_the_documents_path(tmp_path):
+    docs = tmp_path / "docs" / "terms"
+    docs.mkdir(parents=True)
+    (docs / "mobile.md").write_text(TERMS)
+    (docs / "roaming.md").write_text("# Roaming\n\nRoaming in Spain is free on every plan.")
+    (tmp_path / "manifest.jsonl").write_text(json.dumps({"never": "read"}))
+    whole = KeywordIndex(tmp_path)
+    assert (len(whole.texts), whole.documents_cut) == (2, 0)
+    assert [hit.section for hit in whole.search("early termination charge", 2)] == [0, 0]
+    # Asked for more than there is, a search gives all there is.
+    assert len(whole.search("early termination charge", 50)) == 2
+    cut = KeywordIndex(tmp_path, by_section=True)
+    assert (len(cut.texts), cut.documents_cut) == (3, 1)
+    best = cut.search("early termination charge", 3)
+    assert (best[0].path, best[0].section) == ("docs/terms/mobile.md", 2)
+    assert best[0].text.startswith("# Terms: mobile") and "Cooling-off" not in best[0].text
+    # The other section of the same document is a hit of its own, under the same path.
+    assert {(hit.path, hit.section) for hit in best} == {
+        ("docs/terms/mobile.md", 1),
+        ("docs/terms/mobile.md", 2),
+        ("docs/terms/roaming.md", 0),
+    }
+
+
+def test_sections_are_offered_with_keyword_search_only(tmp_path):
+    with pytest.raises(SystemExit, match="keyword search only"):
+        retrieval.make_retriever("hybrid", tmp_path, by_section=True)
+
+
+# The runner with a reranker, and by section.
+
+
+def small_kb(tmp_path: Path) -> Path:
+    """Three documents, one of them with two sections, and a manifest of what each states."""
+    docs = tmp_path / "kb" / "docs" / "terms"
+    docs.mkdir(parents=True)
+    (docs / "mobile.md").write_text(TERMS)
+    (docs / "roaming.md").write_text("# Roaming\n\nRoaming in Spain is free on every plan.")
+    (docs / "bill.md").write_text("# The bill\n\nThe bill is sent on the first of the month.")
+    states = {
+        "mobile": [("policy.cooling-off.days", 14), ("policy.early-termination.percent", 80)],
+        "roaming": [("roaming.spain.price", 0)],
+        "bill": [("policy.bill.day", 1)],
+    }
+    manifest = [
+        {
+            "path": f"docs/terms/{name}.md",
+            "states": [{"atom": a, "value": v, "true_today": True, "part": None} for a, v in told],
+        }
+        for name, told in states.items()
+    ]
+    kb = tmp_path / "kb"
+    (kb / "manifest.jsonl").write_text("\n".join(json.dumps(m) for m in manifest) + "\n")
+    (kb / "manifest.json").write_text("{}")
+    return kb
+
+
+def need(atom: str, value: object) -> dict:
+    return {"atom": atom, "value": value, "item": None, "announced": False}
+
+
+def a_question(**changes) -> dict:
+    asked = {
+        "id": "q-1", "text": "What is the early termination charge?", "type": "lookup",
+        "split": "development", "expected": "answer", "answer": 80, "answer_text": "80%",
+        "needs": [need("policy.early-termination.percent", 80)], "subsets": [], "key": "k",
+        "traps": [],
+    }  # fmt: skip
+    return asked | changes
+
+
+def replies(seen: list[dict]) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        said = json.dumps({"action": "answer", "reply": "It is 80%."})
+        chunks = [
+            {"message": {"role": "assistant", "content": said}, "done": False},
+            {"message": {"content": ""}, "done": True, "prompt_eval_count": 500, "eval_count": 9},
+        ]
+        return httpx.Response(200, content="\n".join(json.dumps(c) for c in chunks).encode())
+
+    return httpx.MockTransport(handler)
+
+
+def run(tmp_path: Path, monkeypatch, name: str, questions: list[dict], **options) -> tuple:
+    """One run of the runner on the small knowledge base: its record, rows, summary, requests."""
+    kb = tmp_path / "kb" if (tmp_path / "kb").exists() else small_kb(tmp_path)
+    file = tmp_path / "questions.jsonl"
+    file.write_text("\n".join(json.dumps(q) for q in questions) + "\n")
+    seen: list[dict] = []
+    client = OllamaClient("subject", num_ctx=8192, transport=replies(seen))
+    monkeypatch.setattr(baseline, "OllamaClient", lambda *a, **k: client)
+    monkeypatch.setattr(baseline.provenance, "model_digests", lambda names, url: {"subject": "d"})
+    monkeypatch.setattr(baseline.provenance, "environment", lambda url, models: {"python": "3"})
+    monkeypatch.setattr(baseline.provenance, "commit", lambda: "abc")
+    plain = {
+        "subset": None, "wording": None, "split": None, "limit": 0, "model": "subject",
+        "retriever": "keyword", "base_url": "http://localhost:1", "prompt": "baseline",
+        "top_k": 2, "thinking": False, "rerank": None, "rerank_depth": None, "sections": False,
+    }  # fmt: skip
+    out = tmp_path / name
+    args = argparse.Namespace(**(plain | {"questions": file, "kb": kb, "out": out} | options))
+    summary = baseline.run(args)
+    rows = [json.loads(line) for line in (out / "results.jsonl").read_text().splitlines()]
+    return json.loads((out / "run.json").read_text()), rows, summary, seen
+
+
+def test_a_plain_run_records_and_shows_nothing_of_the_two_changes(tmp_path, monkeypatch):
+    record, rows, summary, seen = run(tmp_path, monkeypatch, "plain", [a_question()])
+    for name in (
+        "reranker", "rerank_depth", "reranker_source", "reranker_tokens", "by_section",
+        "documents_cut_into_sections", "index_entries",
+    ):  # fmt: skip
+        assert name not in record["settings"] and name not in summary
+    assert "reranker" not in record["inputs"]
+    (row,) = rows
+    assert "retrieved_sections" not in row and "pairs_cut_for_the_reranker" not in row
+    assert "all_needs_retrieved_from_whole_documents" not in row
+    assert row["search_s"] >= 0 and "median_search_s" in summary["all"]
+    assert "p95_search_s" in summary["all"] and "p95_search_and_first_token_s" in summary["all"]
+    assert "all_needs_retrieved_from_whole_documents" not in summary["all"]
+    # As many documents as asked for, each named by its path alone.
+    shown = seen[0]["messages"][1]["content"]
+    assert len(row["retrieved"]) == 2 and shown.count("[Document ") == 2
+    assert shown.startswith("[Document 1: docs/terms/mobile.md]\n# Terms: mobile")
+    assert "Cooling-off" in shown and "section" not in shown.split("\n")[0]
+
+
+def test_a_run_by_section_shows_the_section_and_bounds_what_it_is_credited_with(
+    tmp_path, monkeypatch
+):
+    second = a_question(
+        id="q-2", text="Is roaming in Spain free?", needs=[need("roaming.spain.price", 0)]
+    )
+    record, rows, summary, seen = run(
+        tmp_path, monkeypatch, "cut", [a_question(), second], sections=True, top_k=1
+    )
+    assert record["settings"]["by_section"] is True and summary["by_section"] is True
+    # One document of three is cut in two, so the index has four entries.
+    for told in (record["settings"], summary):
+        assert (told["documents_cut_into_sections"], told["index_entries"]) == (1, 4)
+    first, other = rows
+    assert (first["retrieved"], first["retrieved_sections"]) == (["docs/terms/mobile.md"], [2])
+    shown = seen[0]["messages"][1]["content"]
+    assert shown.startswith("[Document 1: docs/terms/mobile.md, section 2]\n# Terms: mobile")
+    # The section is shown and the rest of its document is not.
+    assert "Early termination" in shown and "Cooling-off" not in shown
+    # The document states the fact, so the section is credited with it; counted by whole
+    # documents alone, nothing here is sure to hold it.
+    assert first["all_needs_retrieved"] is True
+    assert first["all_needs_retrieved_from_whole_documents"] is False
+    # A whole document counts in both, and its row has no sections to list.
+    assert "retrieved_sections" not in other
+    assert other["all_needs_retrieved"] is other["all_needs_retrieved_from_whole_documents"] is True
+    every = summary["all"]
+    assert (every["all_needs_retrieved"], every["all_needs_retrieved_from_whole_documents"]) == (
+        1.0,
+        0.5,
+    )
+    # Scored again, the run is still told as one by section.
+    again = baseline.rescore(
+        argparse.Namespace(questions=tmp_path / "questions.jsonl", out=tmp_path / "cut")
+    )
+    assert (again["by_section"], again["documents_cut_into_sections"], again["index_entries"]) == (
+        True,
+        1,
+        4,
+    )
+    assert again["all"]["all_needs_retrieved_from_whole_documents"] == 0.5
+    # A run is not resumed with the search changed under it.
+    with pytest.raises(SystemExit, match=r"different: settings\.by_section"):
+        run(tmp_path, monkeypatch, "cut", [a_question(), second], top_k=1)
+
+
+def test_what_a_section_is_credited_with_is_bounded_by_the_whole_documents(tmp_path):
+    kb = small_kb(tmp_path)
+    manifest = [json.loads(line) for line in (kb / "manifest.jsonl").read_text().splitlines()]
+    relevance = DocumentIndex([record | {"doc_id": record["path"]} for record in manifest])
+    two = a_question(
+        needs=[need("policy.early-termination.percent", 80), need("roaming.spain.price", 0)]
+    )
+    paths = ["docs/terms/mobile.md", "docs/terms/roaming.md"]
+    assert "all_needs_retrieved_from_whole_documents" not in baseline.retrieval_measures(
+        two, paths, relevance
+    )
+    both_whole = baseline.retrieval_measures(two, paths, relevance, [0, 0])
+    assert both_whole["all_needs_retrieved_from_whole_documents"] is True
+    one_cut = baseline.retrieval_measures(two, paths, relevance, [2, 0])
+    assert one_cut["all_needs_retrieved"] is True
+    assert one_cut["all_needs_retrieved_from_whole_documents"] is False
+    other_cut = baseline.retrieval_measures(two, paths, relevance, [0, 3])
+    assert other_cut["all_needs_retrieved_from_whole_documents"] is False
+
+
+def test_a_reranked_run_shows_the_rerankers_best_and_records_the_reranker(
+    folder, tmp_path, monkeypatch
+):
+    # The stand-in scores a document by the words it shares with the question, of the
+    # few words it knows: "bill" is one, so the bill page comes first for this question
+    # though keyword search puts it last.
+    asks = a_question(
+        text="early termination charge on the bill", needs=[need("policy.bill.day", 1)]
+    )
+    _, plain, _, _ = run(tmp_path, monkeypatch, "plain", [asks])
+    assert "docs/terms/bill.md" not in plain[0]["retrieved"][:1]
+    record, rows, summary, _ = run(
+        tmp_path, monkeypatch, "reranked", [asks], rerank=folder, rerank_depth=3, top_k=1
+    )
+    (row,) = rows
+    assert row["retrieved"] == ["docs/terms/bill.md"] and row["all_needs_retrieved"] is True
+    assert row["pairs_cut_for_the_reranker"] == 0 and row["search_s"] >= 0
+    assert (record["settings"]["reranker"], record["settings"]["rerank_depth"]) == (
+        "tiny-reranker",
+        3,
+    )
+    assert (summary["reranker"], summary["rerank_depth"]) == ("tiny-reranker", 3)
+    assert record["inputs"]["reranker"] == baseline.provenance.file_hash(folder)
+    # Where the reranker is from, as its folder says, and how much of a pair it is given.
+    assert record["settings"]["reranker_source"] == SOURCE.strip() == summary["reranker_source"]
+    assert record["settings"]["reranker_tokens"] == retrieval.RERANKER_TOKENS == 512
+    again = baseline.rescore(
+        argparse.Namespace(questions=tmp_path / "questions.jsonl", out=tmp_path / "reranked")
+    )
+    assert (again["reranker"], again["rerank_depth"], again["reranker_source"]) == (
+        "tiny-reranker",
+        3,
+        SOURCE.strip(),
+    )
+    assert summary["all"]["questions_with_a_pair_cut_for_the_reranker"] == 0
+    # Other weights under the same name are another reranker: the run is not resumed.
+    (folder / "model.onnx").write_bytes(b"other weights")
+    with pytest.raises(SystemExit, match=r"different: inputs\.reranker"):
+        run(tmp_path, monkeypatch, "reranked", [asks], rerank=folder, rerank_depth=3, top_k=1)
+    (folder / "model.onnx").write_bytes(b"stand-in")
+    # So is another depth.
+    with pytest.raises(SystemExit, match=r"different: settings\.rerank_depth"):
+        run(tmp_path, monkeypatch, "reranked", [asks], rerank=folder, rerank_depth=2, top_k=1)
+
+
+def test_pairs_cut_for_the_reranker_are_counted_in_the_row_they_were_cut_in(
+    folder, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(retrieval, "RERANKER_TOKENS", 12)
+    questions = [a_question(), a_question(id="q-2", text="bill")]
+    _, rows, summary, _ = run(tmp_path, monkeypatch, "cut", questions, rerank=folder)
+    # Three documents each time; every one is longer than twelve tokens with the question.
+    assert [row["pairs_cut_for_the_reranker"] for row in rows] == [3, 3]
+    assert summary["all"]["questions_with_a_pair_cut_for_the_reranker"] == 2
+
+
+def test_options_that_cannot_run_stop_before_anything_is_written(folder, tmp_path, monkeypatch):
+    asks = [a_question()]
+    stops = {
+        "depth-alone": ({"rerank_depth": 7}, "--rerank-depth is given without --rerank"),
+        "too-shallow": (
+            {"rerank": folder, "rerank_depth": 1},
+            "--rerank-depth 1 is below --top-k 2",
+        ),
+        "no-folder": ({"rerank": tmp_path / "missing"}, "is not a folder"),
+        "no-weights": ({"rerank": tmp_path}, r"model\.onnx is not there"),
+        "fused": ({"sections": True, "retriever": "hybrid"}, "keyword search only"),
+    }
+    for name, (options, message) in stops.items():
+        with pytest.raises(SystemExit, match=message):
+            run(tmp_path, monkeypatch, name, asks, **options)
+        assert not (tmp_path / name / "run.json").exists()
+    # A folder with no note of where its files are from is not a reranker to run with.
+    (folder / "SOURCE").rename(folder / "elsewhere")
+    with pytest.raises(SystemExit, match="where this reranker is from is not known"):
+        run(tmp_path, monkeypatch, "no-note", asks, rerank=folder)
+    assert not (tmp_path / "no-note" / "run.json").exists()
+    (folder / "elsewhere").rename(folder / "SOURCE")
+    # The depth is the default where none is given, and is recorded as used.
+    record, _, _, _ = run(tmp_path, monkeypatch, "default-depth", asks, rerank=folder)
+    assert record["settings"]["rerank_depth"] == retrieval.RERANK_DEPTH == 50
+
+
+def test_the_depth_recorded_is_the_depth_the_search_is_asked_for(folder, tmp_path, monkeypatch):
+    asked: list[int] = []
+    search = retrieval.KeywordIndex.search
+
+    def counted(self, query: str, k: int = 5):
+        asked.append(k)
+        return search(self, query, k)
+
+    monkeypatch.setattr(retrieval.KeywordIndex, "search", counted)
+    record, _, _, _ = run(
+        tmp_path, monkeypatch, "deep", [a_question()], rerank=folder, rerank_depth=7
+    )
+    assert asked == [7] and record["settings"]["rerank_depth"] == 7
+    asked.clear()
+    record, _, _, _ = run(tmp_path, monkeypatch, "default", [a_question()], rerank=folder)
+    assert asked == [50] and record["settings"]["rerank_depth"] == 50
+
+
+def test_a_run_counts_the_questions_cut_for_the_reranker(folder, tmp_path, monkeypatch):
+    monkeypatch.setattr(retrieval, "RERANKER_TOKENS", 8)
+    long = a_question(id="q-long", key="long", text="roaming spain price bill the a")
+    short = a_question(text="roaming spain")
+    _, rows, summary, _ = run(tmp_path, monkeypatch, "long", [short, long], rerank=folder)
+    assert "question_cut_for_the_reranker" not in rows[0]
+    assert rows[1]["question_cut_for_the_reranker"] is True
+    assert summary["all"]["questions_cut_for_the_reranker"] == 1
+
+
+def test_the_summary_gives_the_wait_for_the_search_and_the_first_token_together():
+    def row(search: float, first: float | None) -> dict:
+        return {
+            "type": "lookup", "wording": "template", "expected": "answer", "correct": True,
+            "right_action": True, "failure": None, "search_s": search, "first_token_s": first,
+        }  # fmt: skip
+
+    rows = [row(second / 1000, 1.0) for second in range(1, 101)] + [row(9.0, None)]
+    every = baseline.summarise(rows)["all"]
+    # Thousandths of a second are kept for the search: keyword search takes less than a hundredth.
+    assert (every["median_search_s"], every["p95_search_s"]) == (0.051, 0.096)
+    # The row with no first token is in the search figures and not in the sum.
+    assert every["p95_search_and_first_token_s"] == 1.1
+    # A run made before the search was timed has none of the three.
+    before = [{k: v for k, v in one.items() if k != "search_s"} for one in rows]
+    assert not {"median_search_s", "p95_search_s", "p95_search_and_first_token_s"} & set(
+        baseline.summarise(before)["all"]
+    )
+
+
+def test_the_text_a_hit_showed_is_read_back_by_path_and_section(tmp_path):
+    kb = small_kb(tmp_path)
+    whole = retrieval.shown_text(kb, "docs/terms/mobile.md")
+    assert whole == TERMS.strip() and "Cooling-off" in whole
+    second = retrieval.shown_text(kb, "docs/terms/mobile.md", 2)
+    assert second == sections(TERMS.strip())[1] and "Cooling-off" not in second
+
+
+def load(name: str):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        name, Path(__file__).parent.parent / "scripts" / f"{name}.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_report_names_what_was_put_over_or_under_the_search():
+    report = load("build_report")
+    assert report.searched_with({}) == "keyword"
+    assert report.searched_with({"retriever": "hybrid"}) == "hybrid"
+    assert (
+        report.searched_with({"retriever": "keyword", "by_section": True}) == "keyword, by section"
+    )
+    told = report.searched_with({"retriever": "keyword", "reranker": "tiny", "rerank_depth": 50})
+    assert told == "keyword, best 50 reranked by tiny"
+    assert report.facts_retrieved({"all_needs_retrieved": 0.829}) == "82.9%"
+    by_section = {"all_needs_retrieved": 0.823, "all_needs_retrieved_from_whole_documents": 0.814}
+    assert report.facts_retrieved(by_section) == "81.4% to 82.3%"
+    every = {
+        "questions": 300, "correct": 0.7, "right_action": 0.8, "all_needs_retrieved": 0.8,
+        "correct_when_all_needs_retrieved": 0.85, "median_first_token_s": 2.7,
+        "p95_first_token_s": 4.3, "failures": 0,
+    }  # fmt: skip
+    text = report.answering({"run": {"all": every, "prompt": "baseline", "thinking": True}})
+    assert "| run | baseline, thinking | keyword |" in text
+
+
+def test_a_reranker_is_fetched_into_a_folder_with_a_note_of_where_it_is_from(tmp_path):
+    fetcher = load("fetch_reranker")
+    asked: list[str] = []
+    files = {"onnx/model.onnx": b"weights", "tokenizer.json": b"{}"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        path = request.url.path.split("/resolve/abc123/")[1]
+        return httpx.Response(200, content=files[path]) if path in files else httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    out = tmp_path / "models" / "tiny"
+    note = fetcher.fetch("someone/tiny", "abc123", "onnx/model.onnx", out, client)
+    assert asked == [
+        "https://huggingface.co/someone/tiny/resolve/abc123/onnx/model.onnx",
+        "https://huggingface.co/someone/tiny/resolve/abc123/tokenizer.json",
+    ]
+    assert (out / "model.onnx").read_bytes() == b"weights"
+    assert (out / "tokenizer.json").read_bytes() == b"{}"
+    assert (out / "SOURCE").read_text() == note
+    assert note.splitlines()[:2] == ["repository: someone/tiny", "revision: abc123"]
+    assert "model.onnx: onnx/model.onnx sha256 " + hashlib.sha256(b"weights").hexdigest() in note
+    # A folder that is there is not written over, and a file that cannot be had leaves none.
+    with pytest.raises(SystemExit, match="already there"):
+        fetcher.fetch("someone/tiny", "abc123", "onnx/model.onnx", out, client)
+    with pytest.raises(SystemExit, match="gave 404 for onnx/other.onnx"):
+        fetcher.fetch("someone/tiny", "abc123", "onnx/other.onnx", tmp_path / "none", client)
+    assert not (tmp_path / "none").exists() and not (tmp_path / "none.part").exists()
+
+
+def test_a_reranker_is_compared_on_development_questions_only(tmp_path, monkeypatch):
+    compare = load("compare_retrievers")
+    argv = ["compare_retrievers.py", "--questions", str(tmp_path / "q.jsonl")]
+    monkeypatch.setattr("sys.argv", [*argv, "--rerank", str(tmp_path)])
+    with pytest.raises(SystemExit, match="development questions only"):
+        compare.main()
+    monkeypatch.setattr("sys.argv", [*argv, "--rerank", str(tmp_path), "--split", "held_out"])
+    with pytest.raises(SystemExit, match="development questions only"):
+        compare.main()
+    # More is not reranked than the result's name says.
+    shallow = ["--rerank", str(tmp_path), "--split", "development", "--rerank-depth", "5"]
+    monkeypatch.setattr("sys.argv", [*argv, *shallow, "--depths", "5", "10"])
+    with pytest.raises(SystemExit, match="below the deepest of --depths"):
+        compare.main()
+
+
+def test_the_questions_a_comparison_measures_are_chosen_and_told(tmp_path):
+    compare = load("compare_retrievers")
+    asked = [
+        a_question(id="q-1", key="a"),
+        a_question(id="q-2", key="b", type="compare"),
+        a_question(id="q-3", key="c", split="held_out"),
+        a_question(id="q-4", key="d", needs=[]),
+        a_question(id="q-5", key="e"),
+    ]
+    kept = compare.chosen(asked, "development", {"b"}, 0, 1)
+    assert [q["id"] for q in kept] == ["q-1", "q-5"]
+    assert [q["id"] for q in compare.chosen(asked, None, set(), 0, 1)] == [
+        "q-1",
+        "q-2",
+        "q-3",
+        "q-5",
+    ]
+    drawn = compare.chosen(asked, None, set(), 2, 1)
+    assert len(drawn) == 2 and drawn == compare.chosen(list(reversed(asked)), None, set(), 2, 1)
+    kb = small_kb(tmp_path)
+    file = tmp_path / "questions.jsonl"
+    file.write_text("\n".join(json.dumps(q) for q in asked) + "\n")
+    args = argparse.Namespace(
+        questions=file, kb=kb, split="development", not_in=file, sample=0, seed=1, depths=[5],
+        rerank=[], rerank_depth=50,
+    )  # fmt: skip
+    told = compare.measured_on(args, asked[:2])
+    assert (
+        told["questions"]
+        == baseline.provenance.file_hash(file)
+        == told["answer_keys_left_out_from"]
+    )
+    assert (told["questions_measured"], told["of_each_kind"]) == (2, {"compare": 1, "lookup": 1})
+    assert (told["split"], told["rerankers"], told["rerank_depth"]) == ("development", {}, None)
+    folder = tmp_path / "some-reranker"
+    folder.mkdir()
+    (folder / "model.onnx").write_bytes(b"weights")
+    args.rerank, args.rerank_depth = [folder], 20
+    told = compare.measured_on(args, asked[:2])
+    assert told["rerankers"] == {"some-reranker": baseline.provenance.file_hash(folder)}
+    assert told["rerank_depth"] == 20

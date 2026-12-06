@@ -36,12 +36,37 @@ is sent. Three things then read differently, each measured on Ollama 0.21.0:
   none: the summary's median and 95th percentile of it are over the replies that came.
 
 Each row of such a run keeps the thinking as the model wrote it.
+
+`--rerank FOLDER` puts a cross-encoder over the search: the search's best
+`--rerank-depth` documents are scored against the question one pair at a time, and the
+five the reranker scores highest are shown. The run record keeps the folder's hash and
+its note of where the reranker is from. The customer waits for the search as well as
+the model, so each row keeps `search_s`, and the summary gives the 95th percentile of
+the search and the first token together.
+
+`--sections` searches the sections of a document that has them and shows the section,
+not the whole document. Only Markdown documents with two or more second-level headings
+have sections, and the run record says how many documents were cut and how many
+entries the index then has. Two things follow that a reader of such a run has to know:
+
+- The whole documents are not ranked as in a run without the option: the index has
+  more entries and other word statistics, and documents that score the same come in no
+  promised order. So the five shown can differ on a question where no section is
+  shown. A row with a section among its five has `retrieved_sections`; the rows without
+  it show what the changed index did by itself.
+- The answer key says what a document states and not which of its sections states it,
+  so a section is credited with every fact of its document. `all_needs_retrieved` is
+  then an upper bound, and so is everything worked out from it or beside it
+  (`any_relevant_retrieved`, `correct_when_all_needs_retrieved`, `correct_when_not`).
+  `all_needs_retrieved_from_whole_documents` counts whole documents only and is the
+  lower bound.
 """
 
 import argparse
 import hashlib
 import json
 import statistics
+import time
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +74,16 @@ from chihozhwagroup import provenance
 from chihozhwagroup.config import data_path
 from chihozhwagroup.ollama import ContextOverflowError, OllamaClient
 from chihozhwagroup.questions import DocumentIndex
-from chihozhwagroup.retrieval import EMBEDDING_MODEL, RETRIEVERS, Hit, Retriever, make_retriever
+from chihozhwagroup.retrieval import (
+    EMBEDDING_MODEL,
+    RERANK_DEPTH,
+    RERANKER_TOKENS,
+    RETRIEVERS,
+    Hit,
+    KeywordIndex,
+    Retriever,
+    make_retriever,
+)
 from chihozhwagroup.scoring import ACTIONS, score
 
 MODEL = "qwen3:8b"
@@ -115,8 +149,10 @@ SCHEMA = {
 
 
 def messages(question: str, hits: list[Hit], system: str = SYSTEM) -> list[dict[str, str]]:
+    # A section is named with its document, so two sections of one document can be told apart.
     documents = "\n\n".join(
-        f"[Document {i}: {hit.path}]\n{hit.text}" for i, hit in enumerate(hits, 1)
+        f"[Document {i}: {hit.path}{f', section {hit.section}' if hit.section else ''}]\n{hit.text}"
+        for i, hit in enumerate(hits, 1)
     )
     return [
         {"role": "system", "content": system},
@@ -133,6 +169,9 @@ def answer(
     think: bool = False,
 ) -> dict:
     """Retrieve, ask the model once, and score. Nothing is retried."""
+    reranker = getattr(index, "reranker", None)
+    cut_before = (reranker.cut, reranker.questions_cut) if reranker else (0, 0)
+    started = time.perf_counter()
     hits = index.search(question["text"], top_k)
     row: dict[str, Any] = {
         "id": question["id"],
@@ -141,7 +180,18 @@ def answer(
         "wording": question.get("wording", "template"),
         "text": question["text"],
         "retrieved": [hit.path for hit in hits],
+        # The customer waits for the search as well as the model. Reranking makes it long
+        # enough to count.
+        "search_s": round(time.perf_counter() - started, 3),
     }
+    if any(hit.section for hit in hits):
+        row["retrieved_sections"] = [hit.section for hit in hits]
+    if reranker:
+        # Pairs of question and document too long for the reranker, cut at the document's end.
+        row["pairs_cut_for_the_reranker"] = reranker.cut - cut_before[0]
+        # A question longer than half of what the reranker is given, cut to half.
+        if reranker.questions_cut > cut_before[1]:
+            row["question_cut_for_the_reranker"] = True
     try:
         result = client.chat(
             messages(question["text"], hits, system),
@@ -174,22 +224,37 @@ def reply_limit(think: bool) -> int:
     return MAX_REPLY_TOKENS + (THINKING_TOKENS if think else 0)
 
 
-def percentile_95(values: list[float]) -> float | None:
+def percentile_95(values: list[float], places: int = 2) -> float | None:
     if len(values) < 2:
         return None
-    return round(statistics.quantiles(values, n=20, method="inclusive")[-1], 2)
+    return round(statistics.quantiles(values, n=20, method="inclusive")[-1], places)
 
 
-def retrieval_measures(question: dict, retrieved: list[str], relevance: DocumentIndex) -> dict:
-    """Whether the documents the model was shown stated what the answer needs."""
+def retrieval_measures(
+    question: dict,
+    retrieved: list[str],
+    relevance: DocumentIndex,
+    sections: list[int] | None = None,
+) -> dict:
+    """Whether the documents the model was shown stated what the answer needs.
+
+    The answer key says what a document states, not which of its sections states it. A
+    section is credited with all of it, which may be more than the section holds, so
+    where sections were shown a second measure counts the whole documents alone.
+    """
     if not question["needs"]:
         return {}
     relevant = relevance.relevant(question["needs"])
     covered = set().union(*(relevant.get(path, set()) for path in retrieved))
-    return {
+    measured = {
         "any_relevant_retrieved": any(path in relevant for path in retrieved),
         "all_needs_retrieved": len(covered) == len(question["needs"]),
     }
+    if sections is not None:
+        whole = [path for path, section in zip(retrieved, sections, strict=True) if not section]
+        surely = set().union(*(relevant.get(path, set()) for path in whole))
+        measured["all_needs_retrieved_from_whole_documents"] = len(surely) == len(question["needs"])
+    return measured
 
 
 def rate(values: list[Any]) -> float | None:
@@ -224,6 +289,32 @@ def summarise(rows: list[dict]) -> dict:
         # are over the replies that came, and the rows left out are counted below as
         # stopped at the output limit.
         replied = [r["first_reply_token_s"] for r in group if r.get("first_reply_token_s")]
+        searched = [r["search_s"] for r in group if "search_s" in r]
+        by_section = [r for r in answerable if "all_needs_retrieved_from_whole_documents" in r]
+        more: dict[str, Any] = {}
+        if searched:
+            # The target is on the customer's wait, and the search is part of it.
+            waited = [
+                r["search_s"] + r["first_token_s"]
+                for r in group
+                if "search_s" in r and r.get("first_token_s")
+            ]
+            more |= {
+                "median_search_s": round(statistics.median(searched), 3),
+                "p95_search_s": percentile_95(searched, 3),
+                "p95_search_and_first_token_s": percentile_95(waited),
+            }
+        if by_section:
+            more["all_needs_retrieved_from_whole_documents"] = rate(
+                [r["all_needs_retrieved_from_whole_documents"] for r in by_section]
+            )
+        if any("pairs_cut_for_the_reranker" in r for r in group):
+            more["questions_with_a_pair_cut_for_the_reranker"] = sum(
+                1 for r in group if r.get("pairs_cut_for_the_reranker")
+            )
+            more["questions_cut_for_the_reranker"] = sum(
+                1 for r in group if r.get("question_cut_for_the_reranker")
+            )
         thought = (
             {
                 "median_first_reply_token_s": round(statistics.median(replied), 2),
@@ -232,51 +323,55 @@ def summarise(rows: list[dict]) -> dict:
             if replied
             else {}
         )
-        return {
-            "questions": len(group),
-            # The score a change is decided on. A hand-off on a question to decline is
-            # wrong here: were it left out, the questions scored would depend on the
-            # model's own action.
-            "correct": rate([r["correct"] for r in group]),
-            # The same score with those hand-offs counted right, to show how much rests
-            # on them. It is not an upper bound: where a hand-off is the right thing to
-            # do, a decline is wrong, and no label yet says which questions those are.
-            "correct_if_a_hand_off_on_a_decline_counts": rate(
-                [
-                    True
-                    if r["expected"] == "decline" and r["action"] == "hand_off"
-                    else r["correct"]
-                    for r in group
-                ]
-            ),
-            "decline_questions": decline_counts(group),
-            "not_scored_by_rule": sum(1 for r in group if r["correct"] is None),
-            "right_action": rate([r["right_action"] for r in group]),
-            "all_needs_retrieved": rate([r.get("all_needs_retrieved") for r in answerable]),
-            "correct_when_all_needs_retrieved": rate(
-                [r["correct"] for r in answerable if r.get("all_needs_retrieved")]
-            ),
-            "correct_when_not": rate(
-                [r["correct"] for r in answerable if r.get("all_needs_retrieved") is False]
-            ),
-            "failures": sum(1 for r in group if r["failure"]),
-            "median_first_token_s": round(statistics.median(timed), 2) if timed else None,
-            # The target is set on the 95th percentile, so that is what is compared with it.
-            # The time is from sending the chat request to the first token of any kind:
-            # the search before it is not in it, and with thinking on the first token is
-            # a thinking token, so it is then not the customer's wait for an answer.
-            "p95_first_token_s": percentile_95(timed),
-            # In a run that thinks this includes the thinking of every row that replied.
-            "median_prompt_tokens": (
-                statistics.median(r["prompt_tokens"] for r in group if "prompt_tokens" in r)
-                if any("prompt_tokens" in r for r in group)
-                else None
-            ),
-            # The model was still writing when it reached the limit on output.
-            "stopped_at_the_output_limit": sum(
-                1 for r in group if r.get("done_reason") == "length"
-            ),
-        } | thought
+        return (
+            {
+                "questions": len(group),
+                # The score a change is decided on. A hand-off on a question to decline is
+                # wrong here: were it left out, the questions scored would depend on the
+                # model's own action.
+                "correct": rate([r["correct"] for r in group]),
+                # The same score with those hand-offs counted right, to show how much rests
+                # on them. It is not an upper bound: where a hand-off is the right thing to
+                # do, a decline is wrong, and no label yet says which questions those are.
+                "correct_if_a_hand_off_on_a_decline_counts": rate(
+                    [
+                        True
+                        if r["expected"] == "decline" and r["action"] == "hand_off"
+                        else r["correct"]
+                        for r in group
+                    ]
+                ),
+                "decline_questions": decline_counts(group),
+                "not_scored_by_rule": sum(1 for r in group if r["correct"] is None),
+                "right_action": rate([r["right_action"] for r in group]),
+                "all_needs_retrieved": rate([r.get("all_needs_retrieved") for r in answerable]),
+                "correct_when_all_needs_retrieved": rate(
+                    [r["correct"] for r in answerable if r.get("all_needs_retrieved")]
+                ),
+                "correct_when_not": rate(
+                    [r["correct"] for r in answerable if r.get("all_needs_retrieved") is False]
+                ),
+                "failures": sum(1 for r in group if r["failure"]),
+                "median_first_token_s": round(statistics.median(timed), 2) if timed else None,
+                # The target is set on the 95th percentile, so that is what is compared with it.
+                # The time is from sending the chat request to the first token of any kind:
+                # the search before it is not in it, and with thinking on the first token is
+                # a thinking token, so it is then not the customer's wait for an answer.
+                "p95_first_token_s": percentile_95(timed),
+                # In a run that thinks this includes the thinking of every row that replied.
+                "median_prompt_tokens": (
+                    statistics.median(r["prompt_tokens"] for r in group if "prompt_tokens" in r)
+                    if any("prompt_tokens" in r for r in group)
+                    else None
+                ),
+                # The model was still writing when it reached the limit on output.
+                "stopped_at_the_output_limit": sum(
+                    1 for r in group if r.get("done_reason") == "length"
+                ),
+            }
+            | thought
+            | more
+        )
 
     groups: dict[str, list[dict]] = {"all": rows}
     for row in rows:
@@ -351,7 +446,48 @@ def settings(args: argparse.Namespace) -> dict:
         "num_ctx": NUM_CTX,
         "top_k": args.top_k,
         "thinking": args.thinking,
-    }
+    } | retrieval_changes(args)
+
+
+def rerank_depth(args: argparse.Namespace) -> int | None:
+    """How many of the search's best are reranked, or None where nothing is. Stops on a
+    depth given with no reranker, and on one below the number shown."""
+    if not args.rerank:
+        if args.rerank_depth is not None:
+            raise SystemExit("--rerank-depth is given without --rerank, so nothing is reranked.")
+        return None
+    depth = RERANK_DEPTH if args.rerank_depth is None else args.rerank_depth
+    if depth < args.top_k:
+        raise SystemExit(
+            f"--rerank-depth {depth} is below --top-k {args.top_k}: the reranker would be "
+            "given fewer documents than are shown."
+        )
+    return depth
+
+
+def retrieval_changes(args: argparse.Namespace) -> dict:
+    """The reranker and search by section, each recorded only when it is used, so the
+    record of a run made before the options existed still matches."""
+    depth = rerank_depth(args)
+    reranked = {"reranker": args.rerank.name, "rerank_depth": depth} if args.rerank else {}
+    return reranked | ({"by_section": True} if args.sections else {})
+
+
+def built_with(index: Retriever) -> dict:
+    """What the search was built from beyond the options, read from the search itself."""
+    first = getattr(index, "first", index)
+    reranker = getattr(index, "reranker", None)
+    found: dict[str, Any] = {}
+    if isinstance(first, KeywordIndex) and first.by_section:
+        found |= {
+            "documents_cut_into_sections": first.documents_cut,
+            "index_entries": len(first.paths),
+        }
+    if reranker:
+        # Where the reranker's files are from, as its folder says, and the most tokens
+        # of a pair it is given.
+        found |= {"reranker_source": reranker.source, "reranker_tokens": RERANKER_TOKENS}
+    return found
 
 
 def sent_with(args: argparse.Namespace, client: OllamaClient) -> dict:
@@ -375,7 +511,9 @@ def settings_of(out: Path) -> dict:
     made = json.loads((out / "run.json").read_text(encoding="utf-8"))["settings"]
     # A run made before thinking was recorded has no entry for it, and is shown without.
     names = ("model", "prompt", "retriever", "num_ctx", "top_k", "thinking")
-    return {key: made[key] for key in names if key in made}
+    changes: tuple[str, ...] = ("reranker", "rerank_depth", "reranker_source", "reranker_tokens")
+    changes += ("by_section", "documents_cut_into_sections", "index_entries")
+    return {key: made[key] for key in names + changes if key in made}
 
 
 def rescore(args: argparse.Namespace) -> dict:
@@ -422,21 +560,35 @@ def run(args: argparse.Namespace) -> dict:
         else set()
     )
     models = [args.model] + ([EMBEDDING_MODEL] if args.retriever != "keyword" else [])
+    # The options are checked and the search is built before anything is written, so a
+    # command that cannot run leaves no record behind it.
+    if args.rerank and not args.rerank.is_dir():
+        raise SystemExit(f"{args.rerank} is not a folder, so there is no reranker to load.")
+    index = make_retriever(
+        args.retriever,
+        args.kb,
+        args.base_url,
+        reranker=args.rerank,
+        rerank_depth=rerank_depth(args) or RERANK_DEPTH,
+        by_section=args.sections,
+    )
     client = OllamaClient(args.model, num_ctx=NUM_CTX, base_url=args.base_url, seed=0)
     made = provenance.record(
         args.out,
         models=provenance.model_digests(models, args.base_url),
         inputs={"questions": args.questions}
         | provenance.kb_inputs(args.kb)
-        | wording_inputs(args.wording),
+        | wording_inputs(args.wording)
+        # The reranker's folder: its weights, its tokenizer and the note of where they are from.
+        | ({"reranker": args.rerank} if args.rerank else {}),
         rows_already=len(done),
         settings=settings(args)
         | chosen(args)
         | {"limit": args.limit, "seed": client.seed}
-        | sent_with(args, client),
+        | sent_with(args, client)
+        | built_with(index),
         base_url=args.base_url,
     )
-    index = make_retriever(args.retriever, args.kb, args.base_url)
     # The answer key is opened only here, after retrieval, to score what was retrieved.
     manifest = [
         json.loads(line)
@@ -448,13 +600,21 @@ def run(args: argparse.Namespace) -> dict:
             if question["id"] in done:
                 continue
             row = answer(client, index, question, PROMPTS[args.prompt], args.top_k, args.thinking)
-            row |= retrieval_measures(question, row["retrieved"], relevance)
+            row |= retrieval_measures(
+                question,
+                row["retrieved"],
+                relevance,
+                # A row with no section among its five still belongs to a run by section.
+                row.get("retrieved_sections", [0] * len(row["retrieved"]))
+                if args.sections
+                else None,
+            )
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
             handle.flush()
             print(f"{position}/{len(questions)} {row['correct']!s:5} [{row['type']}]", flush=True)
     client.close()
     rows = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
-    summary = settings(args) | {"produced_by": made} | summarise(rows)
+    summary = settings(args) | built_with(index) | {"produced_by": made} | summarise(rows)
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
 
@@ -477,6 +637,9 @@ def main() -> None:
     parser.add_argument("--retriever", choices=RETRIEVERS, default="keyword")
     parser.add_argument("--top-k", type=int, default=TOP_K)
     parser.add_argument("--thinking", action="store_true", help="let the model think first")
+    parser.add_argument("--rerank", type=data_path, help="a folder with a reranker's files")
+    parser.add_argument("--rerank-depth", type=int, help=f"default {RERANK_DEPTH}")
+    parser.add_argument("--sections", action="store_true", help="search and show sections")
     parser.add_argument("--model", default=MODEL)
     parser.add_argument("--base-url", default="http://localhost:11434")
     parser.add_argument("--rescore", action="store_true", help="score saved replies again")

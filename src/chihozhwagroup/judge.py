@@ -29,7 +29,7 @@ import httpx
 from chihozhwagroup import provenance
 from chihozhwagroup.config import data_path
 from chihozhwagroup.ollama import ContextOverflowError, OllamaClient
-from chihozhwagroup.retrieval import read_document
+from chihozhwagroup.retrieval import shown_text
 
 JUDGE = "mistral-nemo:12b"
 NUM_CTX = 8192
@@ -231,6 +231,17 @@ def read(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
 
 
+def shown_documents(kb: Path, row: dict, texts: dict[tuple[str, int], str]) -> list[str]:
+    """What the model was shown for a row: each document, or its section where the run
+    was made by section. `texts` keeps what has been read."""
+    numbers = row.get("retrieved_sections") or [0] * len(row["retrieved"])
+    shown = list(zip(row["retrieved"], numbers, strict=True))
+    for path, section in shown:
+        if (path, section) not in texts:
+            texts[path, section] = shown_text(kb, path, section)
+    return [texts[one] for one in shown]
+
+
 def run(args: argparse.Namespace) -> dict:
     rows = read(args.run / "results.jsonl")
     questions = {q["id"]: q for q in read(args.questions)}
@@ -259,15 +270,12 @@ def run(args: argparse.Namespace) -> dict:
         name="judge.json",
         base_url=args.base_url,
     )
-    texts: dict[str, str] = {}
+    texts: dict[tuple[str, int], str] = {}
     with out.open("a", encoding="utf-8") as handle:
         for position, row in enumerate(rows, 1):
             if row["id"] in done:
                 continue
-            for path in row["retrieved"]:
-                if path not in texts:
-                    texts[path] = read_document(args.kb / path)
-            documents = [texts[path] for path in row["retrieved"]]
+            documents = shown_documents(args.kb, row, texts)
             judged = judge_row(client, row, questions[row["id"]], documents) | stamp
             handle.write(json.dumps(judged, ensure_ascii=False) + "\n")
             handle.flush()

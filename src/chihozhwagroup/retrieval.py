@@ -1,4 +1,4 @@
-"""Search over the knowledge base: keyword, dense, and the two fused.
+"""Search over the knowledge base: keyword, dense, the two fused, and a reranker over any.
 
 Every index is built from the document files alone. It never opens `manifest.jsonl`,
 which holds the answer key (which facts each document states, and whether it is out of
@@ -8,15 +8,17 @@ date). A document's id is its path under the knowledge base folder.
 import hashlib
 import html
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
 import bm25s  # type: ignore[import-untyped]
 import httpx
 import numpy as np
+import onnxruntime  # type: ignore[import-untyped]
 import pdfplumber
 import Stemmer  # type: ignore[import-not-found]
+from tokenizers import Tokenizer
 
 
 def read_document(path: Path) -> str:
@@ -35,17 +37,63 @@ class Hit:
     path: str
     text: str
     score: float
+    # Which section of the document the text is, counted from 1. 0: the whole document.
+    section: int = 0
+
+
+SECTION_HEADING = re.compile(r"(?m)^## ")
+
+
+def sections(text: str) -> list[str]:
+    """A document cut at its second-level headings, or whole where it has fewer than two.
+
+    Each section keeps the document's opening lines above it (its title and what it says
+    it covers), since a section alone does not say what it is a section of. Headings are
+    read as Markdown writes them, so a page or a price table is never cut: once read,
+    neither has such a line.
+    """
+    starts = [found.start() for found in SECTION_HEADING.finditer(text)]
+    if len(starts) < 2:
+        return [text]
+    opening = text[: starts[0]].strip()
+    ends = [*starts[1:], len(text)]
+    return [
+        f"{opening}\n\n{text[start:end].strip()}".strip()
+        for start, end in zip(starts, ends, strict=True)
+    ]
 
 
 class KeywordIndex:
-    """BM25 over whole documents, with English stemming and stopwords."""
+    """BM25 with English stemming and stopwords, over whole documents or over their sections.
 
-    def __init__(self, kb_dir: Path, k1: float = 1.2, b: float = 0.75) -> None:
+    With `by_section` a document that has sections is indexed as those, each a hit of
+    its own under the document's path, and `documents_cut` counts such documents.
+
+    The other documents are indexed whole as before, but they are not ranked as before.
+    The index has more entries and other word statistics, and documents that score the
+    same are put in no promised order, so for a question that no section answers the
+    best five can still come out in another order, or be another five.
+    """
+
+    def __init__(
+        self, kb_dir: Path, k1: float = 1.2, b: float = 0.75, by_section: bool = False
+    ) -> None:
         files = sorted(p for p in (kb_dir / "docs").rglob("*") if p.is_file())
         if not files:
             raise FileNotFoundError(f"No documents under {kb_dir / 'docs'}")
-        self.paths = [str(p.relative_to(kb_dir)) for p in files]
-        self.texts = [read_document(p) for p in files]
+        self.paths: list[str] = []
+        self.texts: list[str] = []
+        self.numbers: list[int] = []
+        self.by_section = by_section
+        self.documents_cut = 0
+        for file in files:
+            whole = read_document(file)
+            parts = sections(whole) if by_section else [whole]
+            self.documents_cut += len(parts) > 1
+            for number, part in enumerate(parts, 1):
+                self.paths.append(str(file.relative_to(kb_dir)))
+                self.texts.append(part)
+                self.numbers.append(number if len(parts) > 1 else 0)
         self.stemmer = Stemmer.Stemmer("english")
         self.bm25 = bm25s.BM25(k1=k1, b=b)
         self.bm25.index(self.tokens(self.texts), show_progress=False)
@@ -54,9 +102,11 @@ class KeywordIndex:
         return bm25s.tokenize(texts, stopwords="en", stemmer=self.stemmer, show_progress=False)
 
     def search(self, query: str, k: int = 5) -> list[Hit]:
+        # Asked for more than there is, it gives all there is.
+        k = min(k, len(self.paths))
         ranked, scores = self.bm25.retrieve(self.tokens([query]), k=k, show_progress=False)
         return [
-            Hit(self.paths[i], self.texts[i], float(score))
+            Hit(self.paths[i], self.texts[i], float(score), self.numbers[i])
             for i, score in zip(ranked[0], scores[0], strict=True)
         ]
 
@@ -158,12 +208,135 @@ class Retriever(Protocol):
     def search(self, query: str, k: int = 5) -> list[Hit]: ...
 
 
+# The most tokens of a pair, the question and the document together, that a reranker is
+# given here. It is this code's limit and the same for every reranker, whatever more
+# its model could read.
+RERANKER_TOKENS = 512
+RERANK_DEPTH = 50
+
+
+def shown_text(kb_dir: Path, path: str, section: int = 0) -> str:
+    """The text a hit showed: the document, or its section of that number counted from 1."""
+    whole = read_document(kb_dir / path)
+    return sections(whole)[section - 1] if section else whole
+
+
+class Reranker:
+    """A cross-encoder: it reads the question and one document together and scores the pair.
+
+    It is run through onnxruntime on the processor, from a folder that holds `model.onnx`
+    and `tokenizer.json` (`scripts/fetch_reranker.py` makes one, with a `SOURCE` note of
+    where the two are from). A pair longer than `RERANKER_TOKENS` is cut at the end of
+    the document, and `cut` counts the pairs that were, so the cut is never silent. A
+    question longer than half of that is first cut to half, so that some of the document
+    is always read, and `questions_cut` counts those.
+    """
+
+    def __init__(self, folder: Path, batch: int = 16) -> None:
+        for name in ("model.onnx", "tokenizer.json"):
+            if not (folder / name).exists():
+                raise SystemExit(f"{folder / name} is not there, so {folder} is not a reranker.")
+        self.name, self.batch = folder.name, batch
+        note = folder / "SOURCE"
+        if not note.exists():
+            raise SystemExit(
+                f"{note} is not there, so where this reranker is from is not known. "
+                "scripts/fetch_reranker.py writes it."
+            )
+        self.source = note.read_text(encoding="utf-8").strip()
+        self.tokenizer = Tokenizer.from_file(str(folder / "tokenizer.json"))
+        self.tokenizer.enable_truncation(max_length=RERANKER_TOKENS, strategy="only_second")
+        self.tokenizer.no_padding()
+        # The same tokenizer with nothing cut, to measure a question by itself.
+        self.plain = Tokenizer.from_file(str(folder / "tokenizer.json"))
+        self.plain.no_truncation()
+        self.plain.no_padding()
+        self.question_tokens = RERANKER_TOKENS // 2
+        padding = [self.tokenizer.token_to_id(token) for token in ("[PAD]", "<pad>")]
+        if all(i is None for i in padding):
+            raise SystemExit(f"The tokenizer in {folder} has no [PAD] or <pad> token to pad with.")
+        self.pad = next(i for i in padding if i is not None)
+        self.session = onnxruntime.InferenceSession(
+            str(folder / "model.onnx"), providers=["CPUExecutionProvider"]
+        )
+        self.wanted = [given.name for given in self.session.get_inputs()]
+        self.pairs = self.cut = self.questions_cut = 0
+
+    def fitted(self, query: str) -> str:
+        """The question, cut to half of what a pair may hold where it is longer than that."""
+        read = self.plain.encode(query, add_special_tokens=False)
+        if len(read.ids) <= self.question_tokens:
+            return query
+        self.questions_cut += 1
+        return query[: read.offsets[self.question_tokens][0]]
+
+    def scores(self, query: str, texts: list[str]) -> list[float]:
+        """A score for each text, higher for a better match. Only their order has meaning."""
+        query = self.fitted(query)
+        scored: list[float] = []
+        for start in range(0, len(texts), self.batch):
+            read = self.tokenizer.encode_batch(
+                [(query, text) for text in texts[start:][: self.batch]]
+            )
+            self.pairs += len(read)
+            self.cut += sum(1 for one in read if one.overflowing)
+            width = max(len(one.ids) for one in read)
+            columns = {
+                "input_ids": [one.ids + [self.pad] * (width - len(one.ids)) for one in read],
+                "attention_mask": [
+                    one.attention_mask + [0] * (width - len(one.ids)) for one in read
+                ],
+                "token_type_ids": [one.type_ids + [0] * (width - len(one.ids)) for one in read],
+            }
+            given = {name: np.asarray(columns[name], dtype=np.int64) for name in self.wanted}
+            logits = self.session.run(None, given)[0]
+            scored += [float(row[0]) for row in np.asarray(logits).reshape(len(read), -1)]
+        return scored
+
+
+class RerankedIndex:
+    """The best `depth` documents of a first search, put in the order a reranker gives them.
+
+    The reranker sees only what the first search found, so a fact the first search does
+    not bring into its best `depth` cannot be recovered. Asked for more than `depth`,
+    it reranks that many.
+    """
+
+    def __init__(self, first: Retriever, reranker: Reranker, depth: int = RERANK_DEPTH) -> None:
+        self.first, self.reranker, self.depth = first, reranker, depth
+
+    def search(self, query: str, k: int = 5) -> list[Hit]:
+        found = self.first.search(query, max(self.depth, k))
+        scores = self.reranker.scores(query, [hit.text for hit in found])
+        # Ties go by path and section, so the order does not depend on the first search's.
+        best = sorted(
+            zip(found, scores, strict=True),
+            key=lambda one: (-one[1], one[0].path, one[0].section),
+        )
+        return [replace(hit, score=score) for hit, score in best[:k]]
+
+
 RETRIEVERS = ("keyword", "dense", "hybrid")
 
 
-def make_retriever(name: str, kb_dir: Path, base_url: str = "http://localhost:11434") -> Retriever:
-    keywords = KeywordIndex(kb_dir)
-    if name == "keyword":
-        return keywords
-    dense = DenseIndex(keywords, Embedder(base_url=base_url), kb_dir / "index")
-    return dense if name == "dense" else HybridIndex(keywords, dense)
+def make_retriever(
+    name: str,
+    kb_dir: Path,
+    base_url: str = "http://localhost:11434",
+    reranker: Path | None = None,
+    rerank_depth: int = RERANK_DEPTH,
+    by_section: bool = False,
+) -> Retriever:
+    """The search of that name, with its best `rerank_depth` reranked where a reranker is given.
+
+    Sections are offered with keyword search only. The dense and fused searches key a
+    document by its path, and two sections of one document share it.
+    """
+    if by_section and name != "keyword":
+        raise SystemExit("Search by section is built for keyword search only.")
+    keywords = KeywordIndex(kb_dir, by_section=by_section)
+    first: Retriever = keywords
+    if name != "keyword":
+        dense = DenseIndex(keywords, Embedder(base_url=base_url), kb_dir / "index")
+        first = dense if name == "dense" else HybridIndex(keywords, dense)
+    return RerankedIndex(first, Reranker(reranker), rerank_depth) if reranker else first
