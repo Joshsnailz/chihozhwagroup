@@ -122,6 +122,8 @@ def compare(
             ).pvalue
         )
     else:
+        # No question differs, in one group or in many: every resample gives no
+        # difference, so the interval is known without one.
         spread, grouped_p = [0.0, 0.0], 1.0
     return {
         "questions": len(pairs),

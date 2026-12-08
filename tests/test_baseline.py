@@ -549,6 +549,23 @@ def test_a_hand_off_on_a_question_to_decline_is_its_own_count():
     # question the documents answer is still wrong.
     assert result["correct_if_a_hand_off_on_a_decline_counts"] == round(4 / 7, 4)
     assert baseline.summarise(rows[:2])["all"]["decline_questions"]["of"] == 0
+    # What the target on wrong answers is read by: a question with an answer, answered,
+    # and wrong. The hand-off above is not one, nor is the decline question answered.
+    assert result["answered_and_wrong"] == {"count": 0, "of": 2, "share": 0.0, "answered": 1}
+    more = [
+        row("answer", "answer", False),
+        row("answer", "answer", False),
+        row("answer", "decline", False),
+        # A list answer is not scored, so it is in neither the count nor what it is out of.
+        row("answer", "answer", None),
+        row("hand_off", "answer", False),
+    ]
+    wrong = baseline.summarise(rows + more)["all"]["answered_and_wrong"]
+    assert wrong == {"count": 2, "of": 5, "share": 0.4, "answered": 3}
+    third = baseline.summarise(rows[:2] + more[:1])["all"]["answered_and_wrong"]
+    assert third == {"count": 1, "of": 3, "share": 0.3333, "answered": 2}
+    none = baseline.summarise(rows[2:])["all"]["answered_and_wrong"]
+    assert none == {"count": 0, "of": 0, "share": None, "answered": 0}
 
 
 def test_the_run_record_holds_what_every_request_carries():
@@ -858,18 +875,32 @@ def test_the_report_row_has_a_cell_for_each_heading_and_shows_the_decline_counts
     cells = [line.count("|") for line in text.splitlines() if line.startswith("|")]
     assert len(set(cells)) == 1
     assert "| 24, 2, 0 of 27, and 1 with no reply to read |" in text
-    assert "| 72.9% | 74.0% | 82.0% |" in text
+    assert "| 72.9% | 74.0% | 82.0% | n/a | 24, 2, 0 of 27" in text
     # A summary made before the counts were kept shows that it has none, and one made
     # before the search was timed has no wait with the search in it. Neither has the
     # count of rows stopped at the output limit, nor the score with them counted right.
     old = {k: v for k, v in every.items() if "decline" not in k}
-    assert text.count("n/a") == 3 and report.answering({"old": {"all": old}}).count("n/a") == 5
+    # Nor has it the count of wrong answers given.
+    assert text.count("n/a") == 4 and report.answering({"old": {"all": old}}).count("n/a") == 6
     timed = every | {"p95_search_and_first_token_s": 5.1, "stopped_at_the_output_limit": 7}
+    wrong = {"count": 1382, "of": 3096, "share": 0.4464, "answered": 2586}
+    timed |= {"answered_and_wrong": wrong}
     timed |= {"correct_if_stopped_at_the_output_limit_counts": 0.7526}
     with_search = report.answering({"reranked": {"all": timed}})
     # Where the model does not think, the first token is the reply's.
     assert "| 2.7 s | 4.3 s | 5.1 s | 4.3 s | 7 | 75.3% | 0 |" in with_search
     assert with_search.count("n/a") == 0
+    assert "| 82.0% | 1,382 of 3,096 (44.6%); 2,586 answered | 24, 2, 0 of 27" in with_search
+    assert "it is read with the number answered" in with_search
+    # No wrong answer is a count of none, not a figure that is missing.
+    no_wrong = timed | {"answered_and_wrong": wrong | {"count": 0, "share": 0.0}}
+    assert "| 0 of 3,096 (0.0%); 2,586 answered |" in report.answering({"r": {"all": no_wrong}})
+    assert "| Right action | Answered and wrong, of the answerable questions scored |" in (
+        with_search
+    )
+    nothing = {"count": 0, "of": 0, "share": None, "answered": 0}
+    no_answerable = timed | {"answered_and_wrong": nothing}
+    assert "| 82.0% | n/a | 24, 2, 0" in report.answering({"run": {"all": no_answerable}})
     # No row stopped at the limit is a count of none, not a figure that is missing.
     none_cut = timed | {"stopped_at_the_output_limit": 0}
     assert "| 4.3 s | 0 | 75.3% | 0 |" in report.answering({"run": {"all": none_cut}})
@@ -1176,7 +1207,7 @@ def test_the_grouped_test_is_weaker_than_mcnemar_when_repeats_move_together(tmp_
     same = module.compare(a, a)
     assert same["grouped_sign_flip_p"] == 1.0
     assert same["difference_95_interval"] == [0.0, 0.0]
-    # One group with nothing differing has an interval too: there is nothing to resample for.
+    # One group with nothing differing has an interval too: every resample gives no difference.
     assert module.compare(run([True]), run([True]))["difference_95_interval"] == [0.0, 0.0]
     # Where every group gains, the test gives the smallest p-value it can: 2 in one more
     # than the number of flips, which this test has set lower than a real comparison's.

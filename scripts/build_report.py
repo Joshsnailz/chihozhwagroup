@@ -90,6 +90,19 @@ def at_the_limit(every: dict) -> list[str]:
     ]
 
 
+def wrong_answers(every: dict) -> str:
+    """Answerable questions answered wrongly, as a count and a share of those scored,
+    with how many were answered at all. Runs summarised before this was counted do not
+    have it."""
+    found = every.get("answered_and_wrong")
+    if not found or not found["of"]:
+        return "n/a"
+    return (
+        f"{found['count']:,} of {found['of']:,} ({percent(found['share'])}); "
+        f"{found['answered']:,} answered"
+    )
+
+
 def facts_retrieved(every: dict) -> str:
     """The share of questions whose facts were all in what was shown. For a run by
     section it is a range: a section is credited with all its document states at the
@@ -113,6 +126,7 @@ def answering(runs: dict[str, dict]) -> str:
                 percent(every["correct"]),
                 lenient(every),
                 percent(every["right_action"]),
+                wrong_answers(every),
                 declines(every),
                 facts_retrieved(every),
                 percent(every["correct_when_all_needs_retrieved"]),
@@ -130,6 +144,7 @@ def answering(runs: dict[str, dict]) -> str:
         )
     header = ["Run", "Prompt", "Retriever", "Questions", "Correct"]
     header += ["Correct, with a hand-off on a question to decline counted right", "Right action"]
+    header += ["Answered and wrong, of the answerable questions scored"]
     header += ["Questions to decline: declined, handed off, answered"]
     header += ["Facts retrieved", "Correct when retrieved", "First token, median"]
     header += ["First token, 95th percentile", "Search and first token, 95th percentile"]
@@ -142,6 +157,13 @@ def answering(runs: dict[str, dict]) -> str:
         "second time with them counted right. Both versions of Correct are a share of "
         "all the questions scored, not of the questions to decline. The second is not "
         "an upper bound: where a hand-off is right, a decline is wrong.\n"
+        "\nAnswered and wrong is what the target on wrong answers is read by: a question "
+        "that has an answer, which the agent answered, wrongly by the rule. A decline or "
+        "a hand-off of such a question is not in it, and a question to decline that the "
+        "agent answered is in the column after it; a question to hand off that it "
+        "answered is in neither. The share falls when a run answers fewer questions, "
+        "whatever its answers are worth, so it is read with the number answered, which "
+        "is given beside it.\n"
         "\nFirst token is timed from the chat request, so the search before it is not "
         "counted, and with thinking on it is the first thinking token. Search and first "
         "token is the customer's wait with the search in it, which is what a reranked run "

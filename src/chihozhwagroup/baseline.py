@@ -262,6 +262,22 @@ def rate(values: list[Any]) -> float | None:
     return round(sum(1 for v in known if v) / len(known), 4) if known else None
 
 
+def answered_and_wrong(answerable: list[dict]) -> dict[str, int | float | None]:
+    """Of the questions with an answer that the rule scores, those answered wrongly.
+
+    The share falls when a run answers fewer questions, whatever its answers are worth,
+    so how many were answered at all is kept beside it."""
+    scored = [r for r in answerable if r["correct"] is not None]
+    answered = [r for r in scored if r.get("action") == "answer"]
+    count = sum(1 for r in answered if not r["correct"])
+    return {
+        "count": count,
+        "of": len(scored),
+        "share": round(count / len(scored), 4) if scored else None,
+        "answered": len(answered),
+    }
+
+
 def decline_counts(group: list[dict]) -> dict[str, int]:
     """What the model did with the questions it should decline, each as a count.
 
@@ -342,6 +358,11 @@ def summarise(rows: list[dict]) -> dict:
                     ]
                 ),
                 "decline_questions": decline_counts(group),
+                # What the target on wrong answers is read by: a question that has an
+                # answer, answered, and wrong by rule. Declining or handing off is not
+                # in it, and a question to decline that was answered is counted above.
+                # A question to hand off that was answered is in neither.
+                "answered_and_wrong": answered_and_wrong(answerable),
                 "not_scored_by_rule": sum(1 for r in group if r["correct"] is None),
                 "right_action": rate([r["right_action"] for r in group]),
                 "all_needs_retrieved": rate([r.get("all_needs_retrieved") for r in answerable]),
