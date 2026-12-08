@@ -286,6 +286,7 @@ def test_a_filled_sheet_is_set_beside_the_keys(labelled, monkeypatch, capsys, tm
     result = json.loads(out.read_text())
     assert (result["rows"], result["split"]) == (8, "development")
     assert result["read_with"] == list(module.READ_WITH)
+    assert result["worked_out_with"] == module.versions()
     assert result["sheet_sha256"] == module.file_hash(sheet)
     assert result["compared_at_commit"] == "abc"
     assert result["made_from"] == json.loads(sheet.with_suffix(".json").read_text())
@@ -367,6 +368,14 @@ def test_a_filled_sheet_is_set_beside_the_keys(labelled, monkeypatch, capsys, tm
 def test_kappa_where_it_is_not_defined():
     module = script("label_agreement")
     assert module.kappa(["answer"] * 3, ["answer"] * 3)["kappa"] is None
+    # No row differs: kappa is 1 and there is no interval to give.
+    agreed = ["answer", "decline", "answer"]
+    assert module.kappa(agreed, agreed) == {
+        "kappa": 1.0,
+        "note": "no row differs, so resampling gives no interval: read the share's",
+    }
+    assert "interval_95" in module.kappa(agreed, ["answer", "decline", "decline"])
+    assert module.versions()["python"].count(".") == 2
     ones = module.np.array([1, 1, 1])
     assert module.kappa_of(ones, ones) == 1.0
     assert module.kappa_of(module.np.array([0, 1, 1]), module.np.array([1, 0, 1])) < 0
@@ -635,11 +644,18 @@ def test_verdicts_are_checked_part_way_through_without_the_run(marked, monkeypat
 
 
 JUDGED = {"q-1": False, "q-2": True, "q-3": None, "q-6": True, "q-7": True}
+# With a verdict on q-3, which the rule does not score, and others on q-1 and q-2.
+JUDGED_WITH_Q3 = {"q-1": True, "q-2": False, "q-3": True, "q-6": True, "q-7": True}
 
 
-def judge(run: Path, ids: tuple[str, ...] = tuple(REPLIES), commits: tuple[str, ...] = ("jjj",)):
+def judge(
+    run: Path,
+    ids: tuple[str, ...] = tuple(REPLIES),
+    commits: tuple[str, ...] = ("jjj",),
+    correct: dict[str, bool | None] = JUDGED,
+):
     (run / "judged.jsonl").write_text(
-        "".join(json.dumps({"id": i, "correct": JUDGED.get(i)}) + "\n" for i in ids)
+        "".join(json.dumps({"id": i, "correct": correct.get(i)}) + "\n" for i in ids)
     )
     made = {"models": {"a-judge": "digest"}, "settings": {"prompts": "hash"}}
     (run / "judge.json").write_text(json.dumps(made | {"commits": list(commits)}))
@@ -662,6 +678,8 @@ def test_filled_verdicts_are_set_beside_the_rules(marked, monkeypatch, capsys, t
     assert (result["split"], result["run"]) == ("development", "run-one")
     assert result["made_from"]["commit"] == "sss" and "cells_sha256" not in result["made_from"]
     assert result["judge_made_from"] is None and "judge_against_hand" not in result
+    assert not [name for name in result if "judge" in name and name != "judge_made_from"]
+    assert "on_the_same_question_answers_both_rule_on" not in result
     assert len(result["read_with"]) == len(module.READ_WITH)
     rule = result["rule_against_hand"]
     assert rule["rows"] == 6
@@ -806,8 +824,82 @@ def test_the_judge_is_compared_only_when_it_has_reached_every_row(
         "wrong>wrong": 0,
     }
     assert against["the_judge_passes_a_reply_marked_wrong"] == 2
-    assert [r["id"] for r in result["to_read"]["judge_and_hand_differ"]] == ["q-1", "q-2", "q-6"]
+    # Over the rows marked as the same question q-6 is left out, and the judge has its
+    # own pass mark there: the rule's is not the judge's.
+    same = result["judge_against_hand_on_the_same_question"]
+    assert same["rows"] == 3
+    assert same["judge_then_hand"] == {
+        "right>right": 1,
+        "right>wrong": 1,
+        "wrong>right": 1,
+        "wrong>wrong": 0,
+    }
+    assert same["cohens_kappa"]["kappa"] == -0.5
+    assert result["judge_pass_mark"] == {
+        "kappa_at_least": 0.8,
+        "interval_low_at_least": 0.6,
+        "shares_within_points": 5.0,
+        "over": (
+            "the answers the judge rules on among the rows whose label marked the form "
+            "asked as the same question"
+        ),
+        "kappa": -0.5,
+        "interval_low": same["cohens_kappa"]["interval_95"][0],
+        "points_apart": 0.0,
+        "met": False,
+    }
+    assert result["pass_mark"]["kappa"] == VERDICT_KAPPA_SAME[0]
+    # The rule against the hand over the judge's rows: q-1, q-2 and q-7, without q-4
+    # and q-5, which the action alone decides.
+    both = result["on_the_same_question_answers_both_rule_on"]
+    assert both["judge_against_hand"] == same
+    assert both["rule_against_hand"]["rows"] == 3
+    assert both["rule_against_hand"]["rule_then_hand"] == {
+        "right>right": 1,
+        "right>wrong": 1,
+        "wrong>right": 1,
+        "wrong>wrong": 0,
+    }
+    assert result["rule_against_hand_on_the_same_question"]["rows"] == 5
+    assert set(result["worked_out_with"]) == {
+        *("python", "numpy", "scipy", "scikit-learn", "statsmodels")
+    }
+    differ = result["to_read"]["judge_and_hand_differ"]
+    assert [(r["id"], r["cause"] == module.ANOTHER_QUESTION) for r in differ] == [
+        ("q-1", False),
+        ("q-2", False),
+        ("q-6", True),
+    ]
     assert result["to_read"]["rule_and_hand_differ"][0]["by_judge"] is True
+    assert result["read_with"] == [*module.READ_WITH, module.WITH_THE_JUDGE]
+    # The three sets of rows are not the same rows. With a verdict on q-3, which the
+    # rule does not score: all the judge rules on (five), those marked as the same
+    # question (four, without q-6), and those the rule scores too (three, without q-3).
+    judge(run, correct=JUDGED_WITH_Q3)
+    monkeypatch.setattr(sys, "argv", with_judge)
+    module.main()
+    result = json.loads(capsys.readouterr().out)
+    tables = {
+        "all": result["judge_against_hand"]["judge_then_hand"],
+        "same": result["judge_against_hand_on_the_same_question"]["judge_then_hand"],
+        "both": result["on_the_same_question_answers_both_rule_on"]["judge_against_hand"][
+            "judge_then_hand"
+        ],
+        "rule": result["on_the_same_question_answers_both_rule_on"]["rule_against_hand"][
+            "rule_then_hand"
+        ],
+    }
+    assert {name: list(table.values()) for name, table in tables.items()} == {
+        "all": [3, 1, 0, 1],
+        "same": [3, 0, 0, 1],
+        "both": [2, 0, 0, 1],
+        # The rule's own verdicts on those three rows, not the judge's.
+        "rule": [1, 1, 1, 0],
+    }
+    # The judge's mark is the judge's: met here, where the rule's is not.
+    assert result["judge_pass_mark"]["kappa"] == 1.0
+    assert (result["judge_pass_mark"]["met"], result["pass_mark"]["met"]) == (True, False)
+    assert result["judge_made_from"]["no_verdict"] == 0
 
 
 def test_no_verdict_is_compared_for_a_sheet_that_does_not_match_its_run(
@@ -925,3 +1017,8 @@ def test_the_pass_mark_and_kappa_where_it_is_not_defined(monkeypatch):
         module.against([*agree[::3], *[(True, False)] * 6, *[(False, True)] * 6], "rule")
     )
     assert weak["kappa"] < 0.8 and weak["points_apart"] == 0.0 and weak["met"] is False
+    # The judge's mark is read from the judge's own share right, not the rule's.
+    assert module.pass_mark(module.against(edge, "judge"), "judge")["met"] is True
+    assert module.pass_mark(module.against(edge[:-1], "judge"), "judge")["met"] is False
+    with pytest.raises(KeyError, match="right_by_the_rule"):
+        module.pass_mark(module.against(edge, "judge"))

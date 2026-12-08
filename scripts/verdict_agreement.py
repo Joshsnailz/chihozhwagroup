@@ -37,16 +37,20 @@ What is reported:
 - The pass mark, which was set before any verdict was marked: kappa of 0.80 or more
   with the lower end of its interval at 0.60 or more, and the share right by rule
   within 5 points of the share right by hand.
-- With `--judge`, the same for the judge model's verdict on correctness. The judge
-  gives that verdict only on an answer to a question that has one, and it has to have
-  reached every row of the sheet.
+- With `--judge`, the same for the judge model's verdict on correctness: over the rows
+  it rules on, over those marked as the same question, and its own pass mark there
+  (the same three clauses as the rule's, the share right within 5 points included).
+  The judge gives that verdict only on an answer to a question that has one, and it
+  has to have reached every row of the sheet. The rule also gives a verdict where the
+  action alone decides, so the two are not over the same rows: both are given once
+  more against the hand over the same-question answers that both rule on.
 - The disagreements by question type, and by what can be told about the cause without
   reading: the reworded form was marked as another question, the label's action is not
   the key's, or neither.
 - Every disagreement, to be read by hand, with the key, the label, the reply and both
   verdicts. Rows marked unsure and rows the rule does not score are listed apart.
 
-The rows are the blind-labelled questions of one split, marked once by one person. The
+The rows are the blind-labelled questions of one split, with one verdict each. The
 figures are for those rows of that run. This is the command the reported agreement of
 the rule and of the judge with a person comes from.
 
@@ -74,12 +78,12 @@ DRAWS = 5000
 SEED = 1
 VERDICTS = ("right", "wrong", "unsure")
 NAMES = {True: "right", False: "wrong"}
-# Set before any verdict was marked.
+# Set before any verdict was marked, and for the judge before its figure was worked out.
 PASS_MARK = {"kappa_at_least": 0.80, "interval_low_at_least": 0.60, "shares_within_points": 5.0}
 READ_WITH = (
     (
-        "The rows are the blind-labelled questions of one split, marked once by one "
-        "person. The figures are for those rows of this run."
+        "The rows are the blind-labelled questions of one split, with one verdict each. "
+        "The figures are for those rows of this run."
     ),
     (
         "The sheet shows the marker their own label and withholds the key, the "
@@ -98,6 +102,13 @@ READ_WITH = (
     ),
     "The counts by question type are small. They show where to read, not a rate.",
 )
+WITH_THE_JUDGE = (
+    "The two pass marks are not over the same rows. The rule's is over every "
+    "same-question row it scores, those the action alone decides included. The judge "
+    "rules only on an answer to a question that has one, so its mark is over those "
+    "answers. To set one beside the other, read on_the_same_question_answers_both_rule_on."
+)
+SAME_QUESTION = "the rows whose label marked the form asked as the same question"
 HELD_OUT = (
     "This is a held-out sheet. The rows to read are a record: nothing about the agent, "
     "the scoring, the keys or the wording is changed from them before the held-out run."
@@ -178,15 +189,16 @@ def against(pairs: list[tuple[bool, bool]], marker: str) -> dict:
     }
 
 
-def pass_mark(result: dict) -> dict:
-    """Whether the rule's agreement with the hand meets the mark set beforehand."""
-    over = {"over": "the rows whose label marked the form asked as the same question"}
+def pass_mark(result: dict, marker: str = "rule") -> dict:
+    """Whether a marker's agreement with the hand meets the mark set beforehand."""
+    among = "" if marker == "rule" else f"the answers the {marker} rules on among "
+    over = {"over": among + SAME_QUESTION}
     measured = result.get("cohens_kappa", {})
     if measured.get("kappa") is None:
         return PASS_MARK | over | {"met": None, "note": "kappa is not defined on these rows"}
     # Decided on the counts: a difference of shares that is 5 points exactly is not
     # always 5.0, and one of 5.04 is shown as 5.0.
-    counts = (result["right_by_the_rule"]["count"], result["right_by_hand"]["count"])
+    counts = (result[f"right_by_the_{marker}"]["count"], result["right_by_hand"]["count"])
     apart = 100 * abs(counts[0] - counts[1]) / result["rows"]
     within = 100 * abs(counts[0] - counts[1]) <= PASS_MARK["shares_within_points"] * result["rows"]
     return (
@@ -248,6 +260,11 @@ def agreement(
         counts["the_rule_passes_a_reply_marked_wrong"] += by_rule and not hand[i]
         counts["the_rule_fails_a_reply_marked_right"] += hand[i] and not by_rule
     same = against([(rule[i], hand[i]) for i in rule if labels_used[i]["same_question"]], "rule")
+    to_read: dict[str, list[dict]] = {
+        "rule_and_hand_differ": [shown(row, cause=cause(row["id"])) for row in differing],
+        "unsure": [shown(row) for row in rows if labels.tidy(row["verdict"]) == "unsure"],
+        "not_scored_by_rule": [shown(row) for row in rows if results[row["id"]]["correct"] is None],
+    }
     result = {
         "rows": len(rows),
         "verdicts": dict(Counter(labels.tidy(row["verdict"]) for row in rows).most_common()),
@@ -262,20 +279,24 @@ def agreement(
             },
             "by_type": {name: dict(by_type[name]) for name in sorted(by_type)},
         },
-        "to_read": {
-            "rule_and_hand_differ": [shown(row, cause=cause(row["id"])) for row in differing],
-            "unsure": [shown(row) for row in rows if labels.tidy(row["verdict"]) == "unsure"],
-            "not_scored_by_rule": [
-                shown(row) for row in rows if results[row["id"]]["correct"] is None
-            ],
-        },
+        "to_read": to_read,
     }
     if judged is not None:
-        result["judge_against_hand"] = against(
-            [(judged[i], hand[i]) for i in hand if i in judged], "judge"
-        )
-        result["to_read"]["judge_and_hand_differ"] = [
-            shown(row)
+        ruled = [i for i in hand if i in judged]
+        ruled_same = [i for i in ruled if labels_used[i]["same_question"]]
+        judge_same = against([(judged[i], hand[i]) for i in ruled_same], "judge")
+        both = [i for i in ruled_same if i in rule]
+        result["judge_pass_mark"] = pass_mark(judge_same, "judge")
+        result["judge_against_hand_on_the_same_question"] = judge_same
+        result["judge_against_hand"] = against([(judged[i], hand[i]) for i in ruled], "judge")
+        # The rule's rows include those the action alone decides, and the judge's do
+        # not: here each is set against the hand on the same rows.
+        result["on_the_same_question_answers_both_rule_on"] = {
+            "rule_against_hand": against([(rule[i], hand[i]) for i in both], "rule"),
+            "judge_against_hand": against([(judged[i], hand[i]) for i in both], "judge"),
+        }
+        to_read["judge_and_hand_differ"] = [
+            shown(row, cause=cause(row["id"]))
             for row in rows
             if row["id"] in hand and row["id"] in judged and judged[row["id"]] != hand[row["id"]]
         ]
@@ -397,12 +418,17 @@ def main() -> None:
         "sheet": args.sheet.name,
         "split": record["labels_made_from"]["split"],
         "run": record["run"],
-        "read_with": [*READ_WITH, *([HELD_OUT] if held_out else [])],
+        "read_with": [
+            *READ_WITH,
+            *([WITH_THE_JUDGE] if args.judge else []),
+            *([HELD_OUT] if held_out else []),
+        ],
         "sheet_sha256": file_hash(args.sheet),
         "made_from": {k: v for k, v in record.items() if k not in ("cells_sha256", "labels_used")},
         "rule_scored_at_commits": scored_at,
         "judge_made_from": judge_record,
         "compared_at_commit": at,
+        "worked_out_with": labels.versions(),
     } | agreement(rows, results, questions, record["labels_used"], judged)
     text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
     if args.out:

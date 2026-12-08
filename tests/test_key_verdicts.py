@@ -519,6 +519,7 @@ def test_a_rule_that_fails_a_reply_marked_right_is_counted_the_other_way(
     # The sheet was written at the commit the scores are from: nothing more to read with.
     assert result["kinds_read_at_commit"] == result["rule_scored_at_commit"] == "bbb"
     assert result["read_with"] == list(module.READ_WITH)
+    assert set(result["worked_out_with"]) >= {"python", "scipy", "scikit-learn", "statsmodels"}
 
 
 def test_kappa_is_resampled_by_answer_key(monkeypatch):

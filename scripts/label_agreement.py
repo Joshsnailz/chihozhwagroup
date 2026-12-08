@@ -45,7 +45,9 @@ with `--out` the code has to be a commit, so the figure can be worked out again.
 
 import argparse
 import csv
+import importlib.metadata
 import json
+import platform
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
@@ -218,6 +220,14 @@ def share(count: int, of: int) -> dict:
     }
 
 
+def versions() -> dict[str, str]:
+    """What the intervals and kappa were worked out with."""
+    libraries = ("numpy", "scipy", "scikit-learn", "statsmodels")
+    return {"python": platform.python_version()} | {
+        name: importlib.metadata.version(name) for name in libraries
+    }
+
+
 def kappa_of(x: np.ndarray, y: np.ndarray) -> float:
     # Kappa is not defined when every row of both has the one action. In a resample
     # that is full agreement, and it counts as 1.
@@ -232,6 +242,12 @@ def kappa(labelled: list[str], keyed: list[str]) -> dict:
     b = np.array([ACTIONS.index(x) for x in keyed])
     if len(set(a) | set(b)) < 2:
         return {"kappa": None, "note": "every row has the one action, so kappa is not defined"}
+    if (a == b).all():
+        # Every resample of rows that all agree gives 1, so an interval would say nothing.
+        return {
+            "kappa": 1.0,
+            "note": "no row differs, so resampling gives no interval: read the share's",
+        }
     interval = bootstrap(
         (a, b),
         kappa_of,
@@ -386,6 +402,7 @@ def main() -> None:
         "sheet_sha256": file_hash(args.sheet),
         "made_from": record,
         "compared_at_commit": at,
+        "worked_out_with": versions(),
     } | agreement(rows, questions)
     text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
     if args.out:

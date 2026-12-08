@@ -63,7 +63,7 @@ READ_WITH = (
     (
         "The marker saw the answer key beside each reply, and not the rule's verdict, the "
         "run or the kind. The figures say how the rule reads a reply against a key, not "
-        "whether the key is right. Marked once by one person."
+        "whether the key is right. One verdict a row."
     ),
     (
         "Several rows may rest on one answer key, and the count of keys is given beside "
@@ -300,6 +300,7 @@ def main() -> None:
         "made_from": {k: v for k, v in record.items() if k not in ("row", "runs")},
         "rule_scored_at_commit": rule_at,
         "compared_at_commit": at,
+        "worked_out_with": labels.versions(),
     } | agreement(rows, drawn, results)
     text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
     if args.out:
