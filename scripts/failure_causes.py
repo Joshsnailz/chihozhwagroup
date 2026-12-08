@@ -25,7 +25,9 @@ one earlier in this list is taken, so that a row has one cause and the counts ad
   and the reply fails on what changed.
 - document-defect: the documents shown state the matter wrongly or misleadingly, and
   the reply follows them. The note says what.
-- out-of-date-value: the reply gives a value from an out-of-date copy.
+- out-of-date-value: the reply gives a value from an out-of-date copy, where the
+  documents shown let a reader tell which copy is current. Where they do not (the
+  current page has no date and the out-of-date one has), it is a document-defect.
 - handed-off-a-decline, answered-a-decline: nothing in the company's information
   answers this, and the reply hands off, or answers, where it should decline.
 - not-handed-off: this is for a person, and the reply answers or declines.
@@ -48,7 +50,10 @@ show a cause is right: that is a reading of the reply.
 
 With `--out` every row has to have a cause that fits, and the counts are written: by
 cause and by where the failure lies (search, model, question, documents, other), each
-with a Wilson interval over the replies marked wrong. The knowledge base has to be the
+with a Wilson interval over the replies marked wrong. Beside them, with no reading in
+it: how many replies of the whole verdict sheet were marked wrong where the facts were
+shown, where they were not and where none were needed, and how many of the wrong ones
+are on a rewording marked as another question. The knowledge base has to be the
 one the run searched. A sheet or an output that exists is never written over, and the
 code has to be a commit, so the counts can be worked out again.
 """
@@ -120,14 +125,26 @@ READ_WITH = (
     (
         "Whether the facts were shown is the run's own measure, worked out for the "
         "question as written from the answer key's list of facts. A 'search' cause says "
-        "the search did not show them. It does not say the model would have answered "
-        "rightly had it done so. Rows given such a cause though the label marked the "
+        "the right answer was out of reach from what the run's search showed for the "
+        "wording asked, and that no cause earlier in the order applied. It does not say "
+        "the reply then did what its prompt asks, nor that the model would have "
+        "answered rightly had the facts been shown, so it is not the share a better "
+        "search would recover. Rows given such a cause though the label marked the "
         "form asked as another question are listed apart as well: they stay in the "
         "counts by cause and by where."
     ),
     (
         "An out-of-date copy among the documents is there on purpose, as it is for the "
-        "agent: giving its value is counted as the model's failure, not the documents'."
+        "agent. Giving its value is counted as the model's failure where the documents "
+        "shown let a reader tell which copy is current, and as a defect of the documents "
+        "where they do not."
+    ),
+    (
+        "marked_wrong_by_facts_shown is apart from the causes and has no reading in it. "
+        "It is over every row of the verdict sheet, not the wrong ones alone: a verdict "
+        "of unsure counts as not wrong, and rows on a rewording marked as another "
+        "question are included, though for them the facts shown are those of the "
+        "question as written."
     ),
 )
 HELD_OUT = (
@@ -194,6 +211,17 @@ def sheet(marked: list[dict], results: dict[str, dict], status: dict[str, str]) 
             }
         )
     return rows
+
+
+def wrong_by_facts_shown(marked: list[dict], results: dict[str, dict]) -> dict:
+    """Over every verdict row, with no reading in it: marked wrong, by whether the
+    documents the run showed state the facts the key needs."""
+    table = {}
+    for name in ("yes", "no", ""):
+        group = [row for row in marked if facts_shown(results[row["id"]]) == name]
+        wrong = sum(1 for row in group if labels.tidy(row["verdict"]) == "wrong")
+        table[name or "none needed"] = labels.share(wrong, len(group))
+    return table
 
 
 def filled(row: dict) -> bool:
@@ -268,6 +296,10 @@ def counts(rows: list[dict], same_question: dict[str, bool]) -> dict:
         # A cause resting on facts_shown, where facts_shown is about the question as
         # written and the label says another question was asked.
         "by_facts_though_another_question": {"count": len(another), "rows": another},
+        # Whatever the cause given: the label says these replies were to another question.
+        "on_a_rewording_marked_as_another_question": sum(
+            1 for row in rows if not same_question[row["id"]]
+        ),
         "rows": [
             {
                 "number": row["number"],
@@ -396,9 +428,11 @@ def main() -> None:
         "kb_sha256": kb_hash,
         "split": record["labels_made_from"]["split"],
         "counted_at_commit": at,
+        "worked_out_with": labels.versions(),
         "read_with": [*READ_WITH, *([HELD_OUT] if held_out else [])],
         "verdict_rows": len(marked),
         "verdicts_given": dict(Counter(labels.tidy(row["verdict"]) for row in marked)),
+        "marked_wrong_by_facts_shown": wrong_by_facts_shown(marked, results),
     } | counts(rows, same_question)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

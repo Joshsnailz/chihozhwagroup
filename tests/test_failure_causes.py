@@ -315,6 +315,18 @@ def test_the_causes_are_counted_by_cause_and_by_where(marked, monkeypatch, capsy
     assert json.loads(printed) == {k: v for k, v in result.items() if k != "rows"}
     assert (result["verdict_rows"], result["marked_wrong"]) == (13, 11)
     assert result["verdicts_given"] == {"right": 1, "wrong": 11, "unsure": 1}
+    assert result["worked_out_with"] == module.labels.versions()
+    # Over all 13 verdict rows, by what the run showed: v-1 is right with the facts
+    # shown, v-7 unsure without them.
+    by_shown = result["marked_wrong_by_facts_shown"]
+    assert {name: (found["count"], found["of"]) for name, found in by_shown.items()} == {
+        "yes": (4, 5),
+        "no": (4, 5),
+        "none needed": (3, 3),
+    }
+    assert by_shown["yes"]["interval"] == "Wilson"
+    # v-5, v-6, v-9 and v-11, whatever cause each was given.
+    assert result["on_a_rewording_marked_as_another_question"] == 4
     assert (result["sheet"], result["sheet_sha256"]) == ("causes.csv", file_hash(causes))
     assert (result["verdicts"], result["verdicts_sha256"]) == ("verdicts.csv", file_hash(verdicts))
     assert result["kb_sha256"] == file_hash(tmp_path / "kb" / "manifest.jsonl")
@@ -371,7 +383,10 @@ def test_the_causes_are_counted_by_cause_and_by_where(marked, monkeypatch, capsy
         "note": "",
     }
     assert result["rows"][3]["note"] == "asks about another town"
-    assert len(result["read_with"]) == len(module.READ_WITH)
+    assert result["read_with"] == list(module.READ_WITH)
+    assert "not the share a better search would recover" in result["read_with"][2]
+    assert "where the documents shown let a reader tell" in result["read_with"][3]
+    assert "a verdict of unsure counts as not wrong" in result["read_with"][4]
     # Not written over, not over the sheet it reads, and not from changed or unknown code.
     stops(module, monkeypatch, [*command, "--out", str(out)], "is not written over")
     stops(module, monkeypatch, [*command, "--out", str(causes)], "is not written over")
@@ -460,6 +475,16 @@ def test_the_knowledge_base_has_to_be_the_one_the_run_searched(marked, monkeypat
     record_file.write_text(json.dumps(record | {"run_made_from": {"inputs": {}}}))
     stops(module, monkeypatch, command, "does not say which knowledge base the run searched")
     assert not causes.exists()
+
+
+def test_a_group_with_no_row_has_no_share(monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    module = script("failure_causes")
+    rows = [{"id": "a", "verdict": "wrong"}, {"id": "b", "verdict": " Right"}]
+    results = {"a": {"all_needs_retrieved": True}, "b": {"all_needs_retrieved": True}}
+    table = module.wrong_by_facts_shown(rows, results)
+    assert (table["yes"]["count"], table["yes"]["of"]) == (1, 2)
+    assert table["no"] == {"count": 0, "of": 0} == table["none needed"]
 
 
 def test_no_sheet_is_written_when_no_reply_is_marked_wrong(marked, monkeypatch):
