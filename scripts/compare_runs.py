@@ -11,6 +11,17 @@ keys come from the question set.
 
     uv run python scripts/compare_runs.py data/runs/baseline-smoke-reworded data/runs/strict-smoke-reworded
 
+The same comparison is then given for the questions to answer, to decline and to hand
+off, each apart (`by_what_was_expected`), because a change can gain on one kind and not
+on another. These are a way to read the one difference, not tests of their own: there
+are several of them, they were not planned, and nothing is decided on them.
+
+The grouped test is made of random sign flips, so it cannot give a p-value below
+`smallest_grouped_p`. A value at that floor is to be written as "below 0.0001", never as
+a number and never as zero. The floor is the whole comparison's. Within a kind with 16
+or fewer groups of questions every pattern of signs is tried, and the smallest p-value
+is then higher: 2 in 2 to the power of the number of groups.
+
 Two runs made from different question files are not compared as they stand, because an
 answer key may differ between the files. `--one-key` scores both runs' saved replies by
 the file given as `--questions` first, and the output says that it did.
@@ -31,8 +42,14 @@ from chihozhwagroup.scoring import score
 
 # What `answer_keys.scored_with` says when nothing was scored again here.
 OWN_SCORES = "each run's own scores"
-# Random sign flips for the grouped test. The smallest p-value it can give is 2 in this.
+# Random sign flips for the grouped test. The smallest p-value it can give is 2 in one
+# more than this.
 FLIPS = 100_000
+SMALLEST_P = 2 / (FLIPS + 1)
+# What is kept of the comparison within one kind of question.
+WITHIN = ("questions", "groups_resampled", "correct_a", "correct_b", "right_in_a_only")
+WITHIN += ("right_in_b_only", "difference_b_minus_a", "difference_95_interval")
+WITHIN += ("grouped_sign_flip_p",)
 
 
 def load(run: Path) -> dict[str, dict]:
@@ -73,7 +90,12 @@ def compare(
         group[1] += 1
     gained = np.array([group[0] for group in groups.values()], dtype=float)
     counted = np.array([group[1] for group in groups.values()], dtype=float)
-    if only_a + only_b:
+    spread: list[float] | None
+    if only_a + only_b and len(groups) == 1:
+        # One group cannot be resampled, so there is no interval; and with its sign
+        # flipped the sum is as far from nothing as it was, so the test says nothing.
+        spread, grouped_p = None, 1.0
+    elif only_a + only_b:
         interval = bootstrap(
             (gained, counted),
             lambda g, n: g.sum() / n.sum(),
@@ -83,7 +105,7 @@ def compare(
             method="percentile",
             rng=np.random.default_rng(seed),
         ).confidence_interval
-        low, high = float(interval.low), float(interval.high)
+        spread = [round(float(interval.low), 4), round(float(interval.high), 4)]
         # McNemar's test treats every question as independent. This one does not: under
         # no real difference, each group of questions with one key is as likely to have
         # gained as lost, so the sign of each group's sum is flipped at random.
@@ -100,8 +122,7 @@ def compare(
             ).pvalue
         )
     else:
-        low = high = 0.0
-        grouped_p = 1.0
+        spread, grouped_p = [0.0, 0.0], 1.0
     return {
         "questions": len(pairs),
         "groups_resampled": len(groups),
@@ -111,13 +132,35 @@ def compare(
         "right_in_b_only": only_b,
         "discordant_share": round((only_a + only_b) / len(pairs), 4),
         "difference_b_minus_a": round((only_b - only_a) / len(pairs), 4),
-        "difference_95_interval": [round(low, 4), round(high, 4)],
+        "difference_95_interval": spread,
         # Not rounded: a correction for several tests multiplies these.
         "mcnemar_exact_p": mcnemar_exact(only_a, only_b),
         "grouped_sign_flip_p": grouped_p,
         "actions_a": dict(Counter(f"{a[i]['expected']}>{a[i]['action']}" for i in shared)),
         "actions_b": dict(Counter(f"{b[i]['expected']}>{b[i]['action']}" for i in shared)),
     }
+
+
+def by_what_was_expected(
+    a: dict[str, dict], b: dict[str, dict], keys: dict[str, str] | None = None, **how: int
+) -> dict[str, dict]:
+    """The comparison within the questions to answer, to decline and to hand off.
+
+    What was expected is the question's own, so it is the same in both runs. Each
+    difference is a share of that kind's questions, not of all of them: the counts of
+    questions right in one run only are what add up to the whole.
+    """
+    kinds = sorted({row["expected"] for i, row in a.items() if i in b})
+    found = {}
+    for kind in kinds:
+        ids = [i for i in a if i in b and a[i]["expected"] == kind]
+        scored = [i for i in ids if a[i]["correct"] is not None and b[i]["correct"] is not None]
+        if not scored:
+            found[kind] = {"questions": 0}
+            continue
+        within = compare({i: a[i] for i in ids}, {i: b[i] for i in ids}, keys, **how)
+        found[kind] = {name: within[name] for name in WITHIN}
+    return found
 
 
 def coverage(a: dict[str, dict], b: dict[str, dict], questions: Path) -> dict[str, int]:
@@ -239,6 +282,10 @@ def main() -> None:
         "answer_keys": keys,
         "covers": coverage(a, b, args.questions),
     } | compare(a, b, question_keys(args.questions))
+    result |= {
+        "smallest_grouped_p": SMALLEST_P,
+        "by_what_was_expected": by_what_was_expected(a, b, question_keys(args.questions)),
+    }
     text = json.dumps(result, indent=2) + "\n"
     if args.out:
         args.out.write_text(text, encoding="utf-8")

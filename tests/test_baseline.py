@@ -751,7 +751,10 @@ def test_runs_made_from_different_question_files_are_not_compared_as_they_stand(
 def test_one_key_scores_both_runs_before_they_are_compared(tmp_path, monkeypatch, capsys):
     module = script("compare_runs")
     old, new = tmp_path / "old.jsonl", tmp_path / "new.jsonl"
-    asked = [question(id=f"q-{n}", answer=70, answer_text="70", key=f"k{n}") for n in (1, 2)]
+    # Three questions on two keys.
+    asked = [
+        question(id=f"q-{n}", answer=70, answer_text="70", key=f"k{min(n, 2)}") for n in (1, 2, 3)
+    ]
     old.write_text("".join(json.dumps(q) + "\n" for q in asked))
     new.write_text("".join(json.dumps(q | {"answer_text": "70p"}) + "\n" for q in asked))
     for name, file, said in (("before", old, "£0.70 a minute"), ("after", new, "70p a minute")):
@@ -777,6 +780,13 @@ def test_one_key_scores_both_runs_before_they_are_compared(tmp_path, monkeypatch
     assert (result["correct_a"], result["correct_b"]) == (1.0, 1.0)
     assert result["right_in_b_only"] == 0
     assert result["answer_keys"]["scored_with"] == baseline.provenance.file_hash(new)
+    # The comparison within each kind of question is written too, grouped by key as the
+    # whole is, with the smallest p-value the grouped test can give.
+    assert result["smallest_grouped_p"] == module.SMALLEST_P
+    assert list(result["by_what_was_expected"]) == ["answer"]
+    within = result["by_what_was_expected"]["answer"]
+    assert (within["questions"], within["groups_resampled"]) == (3, 2)
+    assert (result["questions"], result["groups_resampled"]) == (3, 2)
 
 
 def test_a_run_writes_what_every_request_carried_into_its_record(kb_dir, tmp_path, monkeypatch):
@@ -1133,6 +1143,60 @@ def test_the_grouped_test_is_weaker_than_mcnemar_when_repeats_move_together(tmp_
     assert grouped["grouped_sign_flip_p"] > 0.2
     same = module.compare(a, a)
     assert same["grouped_sign_flip_p"] == 1.0
+    assert same["difference_95_interval"] == [0.0, 0.0]
+    # One group with nothing differing has an interval too: there is nothing to resample for.
+    assert module.compare(run([True]), run([True]))["difference_95_interval"] == [0.0, 0.0]
+    # Where every group gains, the test gives the smallest p-value it can: 2 in one more
+    # than the number of flips, which this test has set lower than a real comparison's.
+    all_gain = module.compare(a, run([True] * 40))
+    assert all_gain["grouped_sign_flip_p"] == 2 / (module.FLIPS + 1) == 2 / 5001
+    assert module.SMALLEST_P == 2 / 100_001
+    # Two groups can be resampled, so they have an interval; one cannot.
+    two = module.compare(run([False] * 4), run([True, True, True, False]), {"0": "x", "1": "x"})
+    assert two["groups_resampled"] == 3
+    pair = {"0": "x", "1": "x", "2": "y", "3": "y"}
+    two = module.compare(run([False] * 4), run([True, True, True, False]), pair)
+    low, high = two["difference_95_interval"]
+    assert two["groups_resampled"] == 2 and 0.0 <= low <= 0.75 <= high <= 1.0
+    one = module.compare(run([False] * 4), run([True, True, True, False]), dict.fromkeys(pair, "x"))
+    assert (one["difference_95_interval"], one["grouped_sign_flip_p"]) == (None, 1.0)
+    # The same comparison within each kind of question. A decline question gained and
+    # one lost; of the two to hand off one is unscored in a run, and one kind has no
+    # scored question at all.
+    more = {
+        "d1": ("decline", False, True), "d2": ("decline", True, False),
+        "d3": ("decline", True, True), "h1": ("hand_off", False, True),
+        "h2": ("hand_off", None, True), "n1": ("none", None, None),
+    }  # fmt: skip
+    for name, (expected, in_a, in_b) in more.items():
+        a[name] = {"correct": in_a, "expected": expected, "action": "answer"}
+        b[name] = {"correct": in_b, "expected": expected, "action": "answer"}
+    kinds = module.by_what_was_expected(a, b, keys, draws=500)
+    assert list(kinds) == ["answer", "decline", "hand_off", "none"]
+    assert list(kinds["answer"]) == [
+        *("questions", "groups_resampled", "correct_a", "correct_b", "right_in_a_only"),
+        *("right_in_b_only", "difference_b_minus_a", "difference_95_interval"),
+        "grouped_sign_flip_p",
+    ]
+    for name in ("questions", "right_in_b_only", "difference_b_minus_a", "grouped_sign_flip_p"):
+        assert kinds["answer"][name] == grouped[name]
+    assert (kinds["answer"]["questions"], kinds["answer"]["right_in_b_only"]) == (40, 12)
+    decline = kinds["decline"]
+    assert (decline["questions"], decline["right_in_a_only"], decline["right_in_b_only"]) == (
+        *(3, 1, 1),
+    )
+    assert decline["difference_b_minus_a"] == 0.0 and decline["grouped_sign_flip_p"] == 1.0
+    # One question is one group: there is nothing to resample, so no interval and no test.
+    hand_off = kinds["hand_off"]
+    assert (hand_off["questions"], hand_off["difference_b_minus_a"]) == (1, 1.0)
+    assert (hand_off["difference_95_interval"], hand_off["grouped_sign_flip_p"]) == (None, 1.0)
+    assert kinds["none"] == {"questions": 0}
+    # The counts by kind add up to the whole comparison's.
+    whole = module.compare(a, b, keys, draws=500)
+    for name in ("questions", "right_in_a_only", "right_in_b_only"):
+        assert sum(kind.get(name, 0) for kind in kinds.values()) == whole[name]
+    for name in more:
+        del a[name], b[name]
     questions = tmp_path / "q.jsonl"
     questions.write_text(
         "".join(
