@@ -42,14 +42,52 @@ def lenient(every: dict) -> str:
     return "n/a" if score is None else percent(score)
 
 
+# The dense index embeds each document whole, cut at a fixed length: it is not dense
+# retrieval over passages, and the name says so wherever a result of it is shown.
+RETRIEVERS = {
+    "keyword": "keyword search",
+    "dense": "whole-document dense search",
+    "hybrid": "keyword fused with whole-document dense search",
+}
+
+
 def searched_with(summary: dict) -> str:
     """The search of a run in words: its retriever, and what was put over or under it."""
-    told = summary.get("retriever", "keyword")
+    name = summary.get("retriever", "keyword")
+    told = RETRIEVERS.get(name, name)
     if summary.get("by_section"):
         told += ", by section"
     if summary.get("reranker"):
         told += f", best {summary['rerank_depth']} reranked by {summary['reranker']}"
     return told
+
+
+def prompted_with(summary: dict) -> str:
+    """The prompt of a run, and for a run that thinks the limit on its output: the limit
+    holds the thinking too, so it is part of what was measured."""
+    told = summary.get("prompt", "baseline")
+    if not summary.get("thinking"):
+        return told
+    limit = summary.get("produced_by", {}).get("settings", {}).get("max_reply_tokens")
+    return told + ", thinking on" + (f", output limited to {limit:,} tokens" if limit else "")
+
+
+def reply_wait(summary: dict) -> str:
+    """The 95th percentile of the wait for the first token of the reply. Where the model
+    does not think, that is the first token of any kind."""
+    name = "p95_first_reply_token_s" if summary.get("thinking") else "p95_first_token_s"
+    return f"{summary['all'][name]} s" if summary["all"].get(name) else "n/a"
+
+
+def at_the_limit(every: dict) -> list[str]:
+    """How many rows were still being written at the output limit, and the score with
+    them counted right. Runs summarised before these were kept do not have them."""
+    stopped = every.get("stopped_at_the_output_limit")
+    lifted = every.get("correct_if_stopped_at_the_output_limit_counts")
+    return [
+        "n/a" if stopped is None else str(stopped),
+        "n/a" if lifted is None else percent(lifted),
+    ]
 
 
 def facts_retrieved(every: dict) -> str:
@@ -69,8 +107,7 @@ def answering(runs: dict[str, dict]) -> str:
         lines.append(
             [
                 name,
-                summary.get("prompt", "baseline")
-                + (", thinking" if summary.get("thinking") else ""),
+                prompted_with(summary),
                 searched_with(summary),
                 str(every["questions"]),
                 percent(every["correct"]),
@@ -86,6 +123,8 @@ def answering(runs: dict[str, dict]) -> str:
                 f"{every['p95_search_and_first_token_s']} s"
                 if every.get("p95_search_and_first_token_s")
                 else "n/a",
+                reply_wait(summary),
+                *at_the_limit(every),
                 str(every["failures"]),
             ]
         )
@@ -94,7 +133,8 @@ def answering(runs: dict[str, dict]) -> str:
     header += ["Questions to decline: declined, handed off, answered"]
     header += ["Facts retrieved", "Correct when retrieved", "First token, median"]
     header += ["First token, 95th percentile", "Search and first token, 95th percentile"]
-    header += ["Failures"]
+    header += ["First token of the reply, 95th percentile", "Stopped at the output limit"]
+    header += ["Correct, with those counted right", "Failures"]
     note = (
         "\nCorrect and Right action count a hand-off on a question the agent should "
         "decline as wrong. The facts hand some such questions to the support team, so "
@@ -105,7 +145,19 @@ def answering(runs: dict[str, dict]) -> str:
         "\nFirst token is timed from the chat request, so the search before it is not "
         "counted, and with thinking on it is the first thinking token. Search and first "
         "token is the customer's wait with the search in it, which is what a reranked run "
-        "is to be read by; runs made before the search was timed do not have it. For a run by "
+        "is to be read by; runs made before the search was timed do not have it. First "
+        "token of the reply is the wait a run that thinks is to be read by: it is over the "
+        "rows that replied, so a row whose thinking ran into the output limit, which "
+        "waited longest, is not in it.\n"
+        "\nThe limit on output holds the thinking as well as the reply. A row still being "
+        "written at the limit has no reply to read and is counted wrong, and Correct is "
+        "given once more with such rows counted right, which is the most a higher limit "
+        "could give that run. It bounds each run's own score: the most a higher limit "
+        "could add to a difference between two runs is the one run's score with its rows "
+        "counted right less the other's as it stands, not the difference of the two "
+        "columns. A run that thinks is named with its limit, and is a result for that "
+        "limit.\n"
+        "\nDense search here embeds each document whole. For a run by "
         "section, Facts retrieved is a range (the answer key does not say which section "
         "of a document states a fact) and Correct when retrieved rests on the top of it. "
         "Runs made from "

@@ -686,6 +686,20 @@ def test_the_summary_times_the_reply_of_a_run_that_thinks_and_counts_what_was_cu
     assert (result["median_first_token_s"], result["median_first_reply_token_s"]) == (1.0, 50.5)
     assert result["p95_first_reply_token_s"] == 95.05
     assert (result["stopped_at_the_output_limit"], result["failures"]) == (1, 1)
+    # With the rows stopped at the limit counted right: the most a higher limit could
+    # give. A row that ended by itself keeps its score, and an unscored row stays unscored.
+    # A failure that was not at the limit (the prompt did not fit) stays wrong too.
+    cut = row(correct=False, done_reason="length", failure="unreadable_reply")
+    no_fit = {k: v for k, v in row(correct=False, failure="context_overflow").items()}
+    del no_fit["done_reason"]
+    # A row stopped at the limit is counted right whether or not its reply could be read.
+    rows = [row(), row(correct=False), cut, cut | {"failure": None}, no_fit]
+    rows.append(row(correct=None, done_reason="length"))
+    lifted = baseline.summarise(rows)["all"]
+    assert lifted["correct"] == round(1 / 5, 4)
+    assert lifted["correct_if_stopped_at_the_output_limit_counts"] == round(3 / 5, 4)
+    assert (lifted["stopped_at_the_output_limit"], lifted["failures"]) == (3, 2)
+    assert plain["correct_if_stopped_at_the_output_limit_counts"] == plain["correct"] == 1.0
 
 
 def test_the_run_record_says_whether_the_run_thought():
@@ -846,12 +860,30 @@ def test_the_report_row_has_a_cell_for_each_heading_and_shows_the_decline_counts
     assert "| 24, 2, 0 of 27, and 1 with no reply to read |" in text
     assert "| 72.9% | 74.0% | 82.0% |" in text
     # A summary made before the counts were kept shows that it has none, and one made
-    # before the search was timed has no wait with the search in it.
+    # before the search was timed has no wait with the search in it. Neither has the
+    # count of rows stopped at the output limit, nor the score with them counted right.
     old = {k: v for k, v in every.items() if "decline" not in k}
-    assert text.count("n/a") == 1 and report.answering({"old": {"all": old}}).count("n/a") == 3
-    timed = every | {"p95_search_and_first_token_s": 5.1}
+    assert text.count("n/a") == 3 and report.answering({"old": {"all": old}}).count("n/a") == 5
+    timed = every | {"p95_search_and_first_token_s": 5.1, "stopped_at_the_output_limit": 7}
+    timed |= {"correct_if_stopped_at_the_output_limit_counts": 0.7526}
     with_search = report.answering({"reranked": {"all": timed}})
-    assert "| 2.7 s | 4.3 s | 5.1 s | 0 |" in with_search and with_search.count("n/a") == 0
+    # Where the model does not think, the first token is the reply's.
+    assert "| 2.7 s | 4.3 s | 5.1 s | 4.3 s | 7 | 75.3% | 0 |" in with_search
+    assert with_search.count("n/a") == 0
+    # No row stopped at the limit is a count of none, not a figure that is missing.
+    none_cut = timed | {"stopped_at_the_output_limit": 0}
+    assert "| 4.3 s | 0 | 75.3% | 0 |" in report.answering({"run": {"all": none_cut}})
+    heading = next(line for line in with_search.splitlines() if line.startswith("| Run |"))
+    assert heading.endswith(
+        "| Search and first token, 95th percentile | First token of the reply, 95th percentile "
+        "| Stopped at the output limit | Correct, with those counted right | Failures |"
+    )
+    assert "bounds each run's own score" in with_search
+    # Where it thinks, the reply's first token is its own figure, over the rows that replied.
+    thought = {"all": timed | {"p95_first_reply_token_s": 31.2}, "thinking": True}
+    assert "| 2.7 s | 4.3 s | 5.1 s | 31.2 s | 7 | 75.3% | 0 |" in report.answering({"t": thought})
+    unthought = {"all": timed, "thinking": True}
+    assert "| 5.1 s | n/a | 7 |" in report.answering({"t": unthought})
 
 
 def test_the_strict_prompt_differs_from_the_baseline_in_the_hand_off_rule_only(index):

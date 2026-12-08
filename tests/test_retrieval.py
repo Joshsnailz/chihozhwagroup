@@ -603,13 +603,20 @@ def load(name: str):
 
 def test_the_report_names_what_was_put_over_or_under_the_search():
     report = load("build_report")
-    assert report.searched_with({}) == "keyword"
-    assert report.searched_with({"retriever": "hybrid"}) == "hybrid"
+    assert report.searched_with({}) == "keyword search"
+    # Dense search here is over whole documents, and its name says so.
+    assert report.searched_with({"retriever": "dense"}) == "whole-document dense search"
     assert (
-        report.searched_with({"retriever": "keyword", "by_section": True}) == "keyword, by section"
+        report.searched_with({"retriever": "hybrid"})
+        == "keyword fused with whole-document dense search"
+    )
+    assert report.searched_with({"retriever": "another"}) == "another"
+    assert (
+        report.searched_with({"retriever": "keyword", "by_section": True})
+        == "keyword search, by section"
     )
     told = report.searched_with({"retriever": "keyword", "reranker": "tiny", "rerank_depth": 50})
-    assert told == "keyword, best 50 reranked by tiny"
+    assert told == "keyword search, best 50 reranked by tiny"
     assert report.facts_retrieved({"all_needs_retrieved": 0.829}) == "82.9%"
     by_section = {"all_needs_retrieved": 0.823, "all_needs_retrieved_from_whole_documents": 0.814}
     assert report.facts_retrieved(by_section) == "81.4% to 82.3%"
@@ -618,8 +625,16 @@ def test_the_report_names_what_was_put_over_or_under_the_search():
         "correct_when_all_needs_retrieved": 0.85, "median_first_token_s": 2.7,
         "p95_first_token_s": 4.3, "failures": 0,
     }  # fmt: skip
-    text = report.answering({"run": {"all": every, "prompt": "baseline", "thinking": True}})
-    assert "| run | baseline, thinking | keyword |" in text
+    run = {"all": every, "prompt": "baseline", "thinking": True}
+    text = report.answering({"run": run})
+    assert "| run | baseline, thinking on | keyword search |" in text
+    # A run that thinks is named with the limit on its output, which its record holds.
+    limited = run | {"produced_by": {"settings": {"max_reply_tokens": 2348}}}
+    text = report.answering({"run": limited})
+    assert (
+        "| run | baseline, thinking on, output limited to 2,348 tokens | keyword search |" in text
+    )
+    assert report.prompted_with(limited | {"thinking": False}) == "baseline"
 
 
 def test_a_reranker_is_fetched_into_a_folder_with_a_note_of_where_it_is_from(tmp_path):

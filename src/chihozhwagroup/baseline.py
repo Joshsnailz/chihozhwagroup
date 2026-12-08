@@ -368,6 +368,20 @@ def summarise(rows: list[dict]) -> dict:
                 "stopped_at_the_output_limit": sum(
                     1 for r in group if r.get("done_reason") == "length"
                 ),
+                # The score with those rows counted right: the most a higher limit could
+                # give, since a row that ended by itself is not changed by one. A row the
+                # rule does not score stays unscored. It matters for a run that thinks,
+                # where the limit and not the thinking could decide a small difference.
+                # The bound is on this run's own score. On a difference from another
+                # run it is this figure less the other run's score as it stands.
+                "correct_if_stopped_at_the_output_limit_counts": rate(
+                    [
+                        True
+                        if r.get("done_reason") == "length" and r["correct"] is not None
+                        else r["correct"]
+                        for r in group
+                    ]
+                ),
             }
             | thought
             | more
