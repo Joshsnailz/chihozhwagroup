@@ -90,6 +90,18 @@ def at_the_limit(every: dict) -> list[str]:
     ]
 
 
+def long_replies(every: dict) -> str:
+    """Replies longer than a run that does not think may write, of the rows where a reply
+    came, and the longest. Runs summarised before this was counted do not have it."""
+    found = every.get("long_replies")
+    if not found or not found["of"]:
+        return "n/a"
+    return (
+        f"{found['count']:,} of {found['of']:,} over {found['over_tokens']:,} tokens; "
+        f"the longest {found['longest_tokens']:,}"
+    )
+
+
 def wrong_answers(every: dict) -> str:
     """Answerable questions answered wrongly, as a count and a share of those scored,
     with how many were answered at all. Runs summarised before this was counted do not
@@ -139,6 +151,7 @@ def answering(runs: dict[str, dict]) -> str:
                 else "n/a",
                 reply_wait(summary),
                 *at_the_limit(every),
+                long_replies(every),
                 str(every["failures"]),
             ]
         )
@@ -149,7 +162,8 @@ def answering(runs: dict[str, dict]) -> str:
     header += ["Facts retrieved", "Correct when retrieved", "First token, median"]
     header += ["First token, 95th percentile", "Search and first token, 95th percentile"]
     header += ["First token of the reply, 95th percentile", "Stopped at the output limit"]
-    header += ["Correct, with those counted right", "Failures"]
+    header += ["Correct, with those counted right"]
+    header += ["Replies longer than a run that does not think may write", "Failures"]
     note = (
         "\nCorrect and Right action count a hand-off on a question the agent should "
         "decline as wrong. The facts hand some such questions to the support team, so "
@@ -179,6 +193,13 @@ def answering(runs: dict[str, dict]) -> str:
         "counted right less the other's as it stands, not the difference of the two "
         "columns. A run that thinks is named with its limit, and is a result for that "
         "limit.\n"
+        "\nThe reply of a run that thinks is held to the same higher limit as its "
+        "thinking, so it can be longer than any reply of a run that does not think. Such "
+        "a run then differs from the others in the room its reply had as well as in the "
+        "thinking. The column of longer replies counts those that used it: the replies "
+        "over the limit of a run that does not think, of the rows where a reply came, "
+        "readable or not, with the longest. A run that does not think cannot have one, "
+        "so its count is none.\n"
         "\nDense search here embeds each document whole. For a run by "
         "section, Facts retrieved is a range (the answer key does not say which section "
         "of a document states a fact) and Correct when retrieved rests on the top of it. "

@@ -719,6 +719,57 @@ def test_the_summary_times_the_reply_of_a_run_that_thinks_and_counts_what_was_cu
     assert plain["correct_if_stopped_at_the_output_limit_counts"] == plain["correct"] == 1.0
 
 
+def test_the_summary_counts_the_replies_longer_than_a_run_that_does_not_think_may_write():
+    def row(tokens, raw='{"action": "answer", "reply": "It is £16."}', **more):
+        return {
+            "type": "lookup", "wording": "template", "expected": "answer", "correct": True,
+            "right_action": True, "failure": None, "done_reason": "stop", "raw": raw,
+            "output_tokens": tokens,
+        } | more  # fmt: skip
+
+    limit = baseline.MAX_REPLY_TOKENS
+    assert limit == 300
+    # A run that does not think: a reply cut off at the limit is as long as one can be,
+    # and is not over it. It is still a reply, though it could not be read.
+    cut = row(limit, raw='{"action": "answer", "reply": "It', done_reason="length", correct=False)
+    no_fit = {"type": "lookup", "wording": "template", "expected": "answer", "correct": False}
+    no_fit |= {"right_action": False, "failure": "context_overflow"}
+    plain = baseline.summarise([row(20), row(127), cut, no_fit])["all"]
+    assert plain["long_replies"] == {
+        "count": 0,
+        "of": 3,
+        "over_tokens": limit,
+        "longest_tokens": limit,
+    }
+    # A run that thinks. A row whose thinking ran into the limit has no reply: what it
+    # wrote is thinking, and is not counted as a reply however long it is.
+    most = baseline.reply_limit(True)
+    thought_only = row(most, raw="", done_reason="length", correct=False, thinking="…")
+    thought_only |= {"failure": "unreadable_reply", "first_reply_token_s": None}
+    rows = [row(20, thinking="…"), row(limit, thinking="…"), row(limit + 1, thinking="…")]
+    # A reply that ran to the higher limit is counted too, though it could not be read.
+    rows += [row(most, raw='{"action": "ans', done_reason="length", correct=False, thinking="…")]
+    result = baseline.summarise([*rows, thought_only])["all"]
+    assert result["long_replies"] == {
+        "count": 2,
+        "of": 4,
+        "over_tokens": limit,
+        "longest_tokens": most,
+    }
+    assert result["stopped_at_the_output_limit"] == 2
+    # Each group of the summary has its own count.
+    wide = baseline.summarise([*rows, row(900, type="compute")])
+    assert wide["type:compute"]["long_replies"]["count"] == 1
+    assert wide["type:lookup"]["long_replies"]["count"] == 2
+    # No reply at all leaves nothing to count, and no longest.
+    assert baseline.summarise([thought_only, no_fit])["all"]["long_replies"] == {
+        "count": 0,
+        "of": 0,
+        "over_tokens": limit,
+        "longest_tokens": None,
+    }
+
+
 def test_the_run_record_says_whether_the_run_thought():
     client = OllamaClient("subject", num_ctx=8192, transport=says("{}"))
     on, off = asked(thinking=True), asked()
@@ -818,6 +869,125 @@ def test_one_key_scores_both_runs_before_they_are_compared(tmp_path, monkeypatch
     within = result["by_what_was_expected"]["answer"]
     assert (within["questions"], within["groups_resampled"]) == (3, 2)
     assert (result["questions"], result["groups_resampled"]) == (3, 2)
+    # With a hand-off on a question to decline counted right as well, the second
+    # comparison is worked out from the rows as scored by the one key, not as saved.
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [*command, "--questions", str(new), "--one-key", "--hand-off-on-a-decline-counts"],
+    )
+    module.main()
+    both = json.loads(capsys.readouterr().out)
+    second = both.pop("if_a_hand_off_on_a_decline_counts")
+    assert both == result
+    assert (second["correct_a"], second["correct_b"]) == (1.0, 1.0)
+    assert (second["right_in_a_only"], second["right_in_b_only"]) == (0, 0)
+
+
+def test_a_comparison_is_given_again_with_a_hand_off_on_a_decline_counted_right(
+    tmp_path, monkeypatch, capsys
+):
+    module = script("compare_runs")
+    # Six questions to answer on three keys and six to decline on three.
+    kinds = [("answer", f"k{n // 2}") for n in range(6)] + [
+        ("decline", f"d{n // 2}") for n in range(6)
+    ]
+    asked = [
+        {"id": f"q-{n:02}", "key": key, "split": "development", "expected": expected}
+        for n, (expected, key) in enumerate(kinds)
+    ]
+    questions = tmp_path / "questions.jsonl"
+    questions.write_text("".join(json.dumps(q) + "\n" for q in asked))
+    # What each run did with each question. The second run turns three hand-offs on
+    # questions to decline into declines, and one decline into a hand-off. It also
+    # answers a question the first handed off, which is a gain however hand-offs on
+    # questions to decline are counted, and gets one answer wrong that the first got right.
+    did = {
+        "before": ["answer", "hand_off", "answer", "answer", "wrong", "decline"]
+        + ["hand_off", "hand_off", "decline", "decline", "hand_off", "decline"],
+        "after": ["answer", "answer", "answer", "wrong", "wrong", "decline"]
+        + ["decline", "decline", "decline", "hand_off", "decline", "decline"],
+    }
+    made = {"inputs": {"questions": baseline.provenance.file_hash(questions)}, "commits": ["abc"]}
+    rows = {}
+    for name, actions in did.items():
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "run.json").write_text(json.dumps(made))
+        rows[name] = [
+            {
+                "id": q["id"], "type": "lookup", "wording": "template", "failure": None,
+                "expected": q["expected"], "action": "answer" if action == "wrong" else action,
+                "right_action": action == q["expected"], "correct": action == q["expected"],
+                "reply": "",
+            }
+            for q, action in zip(asked, actions, strict=True)
+        ]  # fmt: skip
+        (folder / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows[name]))
+    command = ["compare_runs.py", str(tmp_path / "before"), str(tmp_path / "after")]
+    command += ["--questions", str(questions)]
+    monkeypatch.setattr(sys, "argv", command)
+    module.main()
+    plain_text = capsys.readouterr().out
+    plain = json.loads(plain_text)
+    assert "if_a_hand_off_on_a_decline_counts" not in plain
+    assert (plain["right_in_a_only"], plain["right_in_b_only"]) == (2, 4)
+    out = tmp_path / "compared.json"
+    monkeypatch.setattr(
+        sys, "argv", [*command, "--hand-off-on-a-decline-counts", "--out", str(out)]
+    )
+    module.main()
+    text = capsys.readouterr().out
+    assert out.read_text() == text
+    result = json.loads(text)
+    # The option adds its block at the end and changes nothing before it.
+    second = result.pop("if_a_hand_off_on_a_decline_counts")
+    assert list(result) == list(plain) and result == plain
+    assert text.startswith(plain_text[: plain_text.rindex("}")].rstrip() + ",\n")
+    assert "decided on is the main comparison's" in second["read_with"]
+    assert second["hand_offs_on_a_question_to_decline"] == {"a": 3, "b": 1}
+    # Every hand-off on a question to decline is right now, in both runs, so the four
+    # questions to decline no longer differ. The hand-off on a question to answer is
+    # still wrong, so its gain stays, and so does the answer lost.
+    assert (second["right_in_a_only"], second["right_in_b_only"]) == (1, 1)
+    assert (second["questions"], second["groups_resampled"]) == (12, 6)
+    assert (second["difference_b_minus_a"], second["discordant_share"]) == (0.0, round(2 / 12, 4))
+    assert second["grouped_sign_flip_p"] == 1.0 and second["mcnemar_exact_p"] == 1.0
+    low, high = second["difference_95_interval"]
+    assert low < 0.0 < high
+    assert second["smallest_grouped_p"] == module.SMALLEST_P
+    # Each run's score in it is the one its own summary gives under the same name.
+    for side, name in (("a", "before"), ("b", "after")):
+        summary = baseline.summarise(rows[name])["all"]
+        assert second[f"correct_{side}"] == summary["correct_if_a_hand_off_on_a_decline_counts"]
+        assert plain[f"correct_{side}"] == summary["correct"]
+
+    # The same statistics as the first comparison, worked out the same way: it is the
+    # comparison of the two runs with those rows marked right and nothing else changed.
+    def counted_right(row: dict) -> dict:
+        handed_off = (row["expected"], row["action"]) == ("decline", "hand_off")
+        return row | {"correct": row["correct"] or handed_off}
+
+    marked = [{r["id"]: counted_right(r) for r in rows[name]} for name in ("before", "after")]
+    keys = module.question_keys(questions)
+    again = module.compare(*marked, keys)
+    assert {name: second[name] for name in again} == again
+    assert second["by_what_was_expected"] == module.by_what_was_expected(*marked, keys)
+    assert list(second) == [
+        "read_with", "hand_offs_on_a_question_to_decline", *again,
+        "smallest_grouped_p", "by_what_was_expected",
+    ]  # fmt: skip
+    # Within the questions to decline nothing differs any more; within those to answer
+    # the comparison is the first one's.
+    declines = second["by_what_was_expected"]["decline"]
+    assert (declines["correct_a"], declines["correct_b"]) == (1.0, 1.0)
+    assert second["by_what_was_expected"]["answer"] == plain["by_what_was_expected"]["answer"]
+    assert plain["by_what_was_expected"]["decline"]["right_in_b_only"] == 3
+    # A question only one run holds is not among the hand-offs counted.
+    a, b = marked[0], {i: r for i, r in marked[1].items() if i != "q-06"}
+    fewer = module.with_hand_offs_counted(a, b, keys)
+    assert fewer["hand_offs_on_a_question_to_decline"] == {"a": 2, "b": 1}
+    assert fewer["questions"] == 11
 
 
 def test_a_run_writes_what_every_request_carried_into_its_record(kb_dir, tmp_path, monkeypatch):
@@ -880,15 +1050,24 @@ def test_the_report_row_has_a_cell_for_each_heading_and_shows_the_decline_counts
     # before the search was timed has no wait with the search in it. Neither has the
     # count of rows stopped at the output limit, nor the score with them counted right.
     old = {k: v for k, v in every.items() if "decline" not in k}
-    # Nor has it the count of wrong answers given.
-    assert text.count("n/a") == 4 and report.answering({"old": {"all": old}}).count("n/a") == 6
+    # Nor has it the count of wrong answers given, nor the count of long replies.
+    assert text.count("n/a") == 5 and report.answering({"old": {"all": old}}).count("n/a") == 7
     timed = every | {"p95_search_and_first_token_s": 5.1, "stopped_at_the_output_limit": 7}
     wrong = {"count": 1382, "of": 3096, "share": 0.4464, "answered": 2586}
     timed |= {"answered_and_wrong": wrong}
     timed |= {"correct_if_stopped_at_the_output_limit_counts": 0.7526}
+    # A summary made before the long replies were counted shows that it has no count.
+    before = report.answering({"reranked": {"all": timed}})
+    assert "| 7 | 75.3% | n/a | 0 |" in before and before.count("n/a") == 1
+    short = {"count": 0, "of": 3499, "over_tokens": 300, "longest_tokens": 127}
+    timed |= {"long_replies": short}
     with_search = report.answering({"reranked": {"all": timed}})
-    # Where the model does not think, the first token is the reply's.
-    assert "| 2.7 s | 4.3 s | 5.1 s | 4.3 s | 7 | 75.3% | 0 |" in with_search
+    # Where the model does not think, the first token is the reply's, and no reply is
+    # longer than the limit: a count of none, not a figure that is missing.
+    assert (
+        "| 2.7 s | 4.3 s | 5.1 s | 4.3 s | 7 | 75.3% "
+        "| 0 of 3,499 over 300 tokens; the longest 127 | 0 |"
+    ) in with_search
     assert with_search.count("n/a") == 0
     assert "| 82.0% | 1,382 of 3,096 (44.6%); 2,586 answered | 24, 2, 0 of 27" in with_search
     assert "it is read with the number answered" in with_search
@@ -903,18 +1082,32 @@ def test_the_report_row_has_a_cell_for_each_heading_and_shows_the_decline_counts
     assert "| 82.0% | n/a | 24, 2, 0" in report.answering({"run": {"all": no_answerable}})
     # No row stopped at the limit is a count of none, not a figure that is missing.
     none_cut = timed | {"stopped_at_the_output_limit": 0}
-    assert "| 4.3 s | 0 | 75.3% | 0 |" in report.answering({"run": {"all": none_cut}})
+    assert "| 4.3 s | 0 | 75.3% | 0 of 3,499 " in report.answering({"run": {"all": none_cut}})
     heading = next(line for line in with_search.splitlines() if line.startswith("| Run |"))
     assert heading.endswith(
         "| Search and first token, 95th percentile | First token of the reply, 95th percentile "
-        "| Stopped at the output limit | Correct, with those counted right | Failures |"
+        "| Stopped at the output limit | Correct, with those counted right "
+        "| Replies longer than a run that does not think may write | Failures |"
     )
     assert "bounds each run's own score" in with_search
-    # Where it thinks, the reply's first token is its own figure, over the rows that replied.
-    thought = {"all": timed | {"p95_first_reply_token_s": 31.2}, "thinking": True}
-    assert "| 2.7 s | 4.3 s | 5.1 s | 31.2 s | 7 | 75.3% | 0 |" in report.answering({"t": thought})
+    assert "differs from the others in the room its reply had" in with_search
+    # Where it thinks, the reply's first token is its own figure, over the rows that replied,
+    # and its replies may be longer than another run's: how many were, and the longest.
+    long = {"count": 12, "of": 3478, "over_tokens": 300, "longest_tokens": 1204}
+    thought = {
+        "all": timed | {"p95_first_reply_token_s": 31.2, "long_replies": long},
+        "thinking": True,
+    }
+    assert (
+        "| 2.7 s | 4.3 s | 5.1 s | 31.2 s | 7 | 75.3% "
+        "| 12 of 3,478 over 300 tokens; the longest 1,204 | 0 |"
+    ) in report.answering({"t": thought})
     unthought = {"all": timed, "thinking": True}
     assert "| 5.1 s | n/a | 7 |" in report.answering({"t": unthought})
+    # A run in which no reply came has nothing to count them of.
+    no_reply = {"count": 0, "of": 0, "over_tokens": 300, "longest_tokens": None}
+    silent = report.answering({"run": {"all": timed | {"long_replies": no_reply}}})
+    assert "| 7 | 75.3% | n/a | 0 |" in silent
 
 
 def test_the_strict_prompt_differs_from_the_baseline_in_the_hand_off_rule_only(index):
@@ -1308,6 +1501,228 @@ def test_the_decision_is_made_at_the_commit_of_the_checkout_it_is_run_in(
     assert json.loads(capsys.readouterr().out)["x"]["scored_at_commit"] == "sss"
     monkeypatch.setattr(module, "commit", lambda: "ttt")
     with pytest.raises(SystemExit, match="this checkout is at ttt"):
+        module.main()
+
+
+def test_the_decision_carries_a_record_of_what_it_was_made_from(tmp_path, monkeypatch, capsys):
+    import hashlib
+    import importlib.metadata
+
+    module = script("decide_changes")
+    monkeypatch.setattr(module, "commit", lambda: "sss")
+    given = [comparison("x", 0.0004, 0.03), comparison("worse", 0.0001, -0.03)]
+    given.append(comparison("y", 0.02, 0.02))
+    files = []
+    for made in given:
+        files.append(tmp_path / f"compare-{made['runs']['b']}.json")
+        files[-1].write_text(json.dumps(made))
+    out = tmp_path / "decisions" / "decided.json"
+    monkeypatch.setattr(sys, "argv", ["decide_changes.py", *map(str, files), "--out", str(out)])
+    module.main()
+    text = capsys.readouterr().out
+    assert out.read_text() == text
+    result = json.loads(text)
+    # The decisions are what they were, each under its change's name, after the record.
+    decided = module.decide(given, module.PLANNED, "sss")
+    assert list(result) == ["record", "x", "worse", "y"]
+    assert {name: result[name] for name in decided} == decided
+    # What was printed before the record was kept is still printed, line for line, and
+    # the record's lines are the only ones added.
+    before = json.dumps(decided, indent=2) + "\n"
+    assert text.startswith('{\n  "record": {\n')
+    assert "{\n" + text[text.index('  "x": {') :] == before
+    record = result["record"]
+    assert (record["alpha"], record["planned_changes"], record["changes_compared"]) == (0.05, 6, 3)
+    assert record["decided_at_commit"] == "sss"
+    assert record["comparisons"] == [
+        {
+            "file": file.name,
+            "sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
+            "change": made["runs"]["b"],
+            "scores_from_commit": "sss",
+        }
+        for file, made in zip(files, given, strict=True)
+    ]
+    assert record["worked_out_with"] == {
+        "python": sys.version.split()[0],
+        "numpy": importlib.metadata.version("numpy"),
+        "statsmodels": importlib.metadata.version("statsmodels"),
+    }
+    # The p-values are read from the files, with the floor of the test where a file
+    # states it and how a p-value at the floor is written.
+    assert "comparison files" in record["p_values"]["read_from"]
+    assert record["p_values"]["smallest_grouped_p"] == []
+    assert "below 0.0001" in record["p_values"]["read_with"]
+    floor = module.record(
+        files[:1], [given[0] | {"smallest_grouped_p": 2e-05}], decided, module.PLANNED, "sss"
+    )
+    assert floor["p_values"]["smallest_grouped_p"] == [2e-05]
+    # Holm's steps, the smallest p-value first, each at 5% over the changes still to
+    # test. The three planned changes with no comparison take the last steps.
+    steps = record["holm_steps"]
+    assert [step["step"] for step in steps] == [1, 2, 3, 4, 5, 6]
+    assert [step["tested_at"] for step in steps] == [0.05 / n for n in (6, 5, 4, 3, 2, 1)]
+    assert [step["change"] for step in steps] == ["worse", "x", "y", None, None, None]
+    assert [step["grouped_sign_flip_p"] for step in steps] == [0.0001, 0.0004, 0.02, 1.0, 1.0, 1.0]
+    # 0.02 is above 5% over four, and nothing after a step that failed is passed.
+    assert [step["passed"] for step in steps] == [True, True, False, False, False, False]
+    # A step passed is not a change accepted: the one that is worse passed its step.
+    assert [result[name]["accepted"] for name in ("worse", "x", "y")] == [False, True, False]
+    # The file is not written over, whether it is an earlier decision or a comparison.
+    with pytest.raises(SystemExit, match="decided.json is already there, and is not written"):
+        module.main()
+    monkeypatch.setattr(sys, "argv", ["decide_changes.py", str(files[0]), "--out", str(files[0])])
+    with pytest.raises(SystemExit, match="is already there, and is not written over"):
+        module.main()
+    assert json.loads(files[0].read_text()) == given[0]
+    # Nothing is written where nothing is decided.
+    monkeypatch.setattr(module, "commit", lambda: "ttt")
+    nothing = tmp_path / "nothing.json"
+    monkeypatch.setattr(sys, "argv", ["decide_changes.py", str(files[0]), "--out", str(nothing)])
+    with pytest.raises(SystemExit, match="this checkout is at ttt"):
+        module.main()
+    assert not nothing.exists()
+    # A run folder named as the record is could not be told from it.
+    monkeypatch.setattr(module, "commit", lambda: "sss")
+    named = tmp_path / "named.json"
+    named.write_text(json.dumps(comparison("record", 0.5, 0.0)))
+    monkeypatch.setattr(sys, "argv", ["decide_changes.py", str(named)])
+    with pytest.raises(SystemExit, match="A change is named record"):
+        module.main()
+
+
+def test_each_step_of_the_correction_is_passed_as_the_adjusted_p_value_says():
+    module = script("decide_changes")
+
+    def steps(p_values: list[float], planned: int) -> list[dict]:
+        given = [comparison(f"c{n}", p, 0.03) for n, p in enumerate(p_values)]
+        return module.holm_steps(module.decide(given, planned, "sss"), planned)
+
+    def one_by_one(found: list[dict]) -> list[bool]:
+        # Holm as it is described: from the smallest p-value up, and no step is passed
+        # after one that was not.
+        passed, so_far = [], True
+        for step in found:
+            so_far = so_far and step["grouped_sign_flip_p"] <= step["tested_at"]
+            passed.append(so_far)
+        return passed
+
+    for p_values, planned in (
+        ([0.0001, 0.02, 0.0004], 6),
+        ([0.03, 0.001, 0.02, 0.012], 4),
+        ([0.04], 1),
+        ([0.06], 1),
+        ([0.0001, 0.007145], 8),
+        ([0.5, 0.0001, 0.0001], 6),
+        ([1.0, 0.2], 3),
+    ):
+        found = steps(p_values, planned)
+        assert len(found) == planned
+        assert [step["grouped_sign_flip_p"] for step in found] == sorted(
+            p_values + [1.0] * (planned - len(p_values))
+        )
+        assert [step["passed"] for step in found] == one_by_one(found)
+    # Changes with the same p-value take their steps in the order given. Whichever is
+    # first, both pass or neither does: the stricter level is asked of the first, and
+    # the second cannot pass unless the first did.
+    tied = steps([0.009, 0.0001, 0.009], 6)
+    assert [step["change"] for step in tied[:3]] == ["c1", "c0", "c2"]
+    assert [step["passed"] for step in tied[:3]] == [True, True, True]
+    tied = steps([0.0099, 0.0001, 0.0099], 6)
+    assert [step["tested_at"] for step in tied[1:3]] == [0.05 / 5, 0.05 / 4]
+    assert [step["passed"] for step in tied[:3]] == [True, True, True]
+    tied = steps([0.011, 0.0001, 0.011], 6)
+    assert [step["passed"] for step in tied[:3]] == [True, False, False]
+    # A change that was compared and has a p-value of 1 comes before a planned one that
+    # was not compared, and keeps its name.
+    assert [step["change"] for step in steps([1.0, 0.2], 3)] == ["c1", "c0", None]
+
+
+def test_a_folder_is_decided_whole_or_not_at_all(tmp_path, monkeypatch, capsys):
+    module = script("decide_changes")
+    monkeypatch.setattr(module, "commit", lambda: "sss")
+    runs = tmp_path / "the runs"
+    runs.mkdir()
+    earlier = {
+        "a": SCORED | {"commits": ["aaa"], "rescored_at": ["sss", "ttt"]},
+        "b": SCORED | {"commits": ["bbb"], "rescored_at": ["ttt"]},
+    }
+    half = {
+        "a": SCORED | {"commits": ["aaa"]},
+        "b": SCORED | {"commits": ["bbb"], "rescored_at": []},
+    }
+    held = {
+        "compare-x-at-sss.json": comparison("x", 0.0001, 0.03),
+        "compare-y-at-sss.json": comparison("y", 0.02, 0.02),
+    }
+    for name, made in held.items():
+        (runs / name).write_text(json.dumps(made))
+    monkeypatch.setattr(sys, "argv", ["decide_changes.py", str(runs)])
+    module.main()
+    whole = json.loads(capsys.readouterr().out)
+    assert list(whole) == ["record", "x", "y"]
+    assert [made["file"] for made in whole["record"]["comparisons"]] == list(held)
+    # The folder keeps the comparisons of earlier commits beside the new ones. None is
+    # left out without a word and the rest decided: nothing is decided, each such file
+    # is named with its reason, and the files that could be given by name are listed.
+    others = {
+        "compare-x-at-ttt.json": comparison("x", 0.0001, 0.03, run_records=earlier),
+        "compare-half.json": comparison("z", 0.0001, 0.03, run_records=half),
+        "compare-old.json": {"runs": {"a": "baseline", "b": "w"}, "questions": 300},
+        "compare-none.json": comparison("v", 0.5, 0.0, run_records={"a": None, "b": None}),
+        "compare-list.json": [1, 2],
+        # Run records that are not the two a comparison holds.
+        "compare-one-side.json": comparison("u", 0.5, 0.0, run_records={"a": SCORED}),
+        "compare-not-records.json": comparison("t", 0.5, 0.0, run_records={"a": 5, "b": 5}),
+    }
+    for name, made in others.items():
+        (runs / name).write_text(json.dumps(made))
+    (runs / "compare-cut.json").write_text('{"runs": ')
+    (runs / "compare-bytes.json").write_bytes(b"\xff\xfe{}")
+    with pytest.raises(SystemExit) as stopped:
+        module.main()
+    said = str(stopped.value)
+    assert said.startswith(f"Nothing is decided from {runs}: 9 of its 11 compare-*.json files")
+    assert "  compare-one-side.json: it is not a comparison\n" in said
+    assert "  compare-not-records.json: it is not a comparison\n" in said
+    assert "  compare-bytes.json: it is not JSON\n" in said
+    assert "this checkout's commit (sss)" in said
+    assert "  compare-x-at-ttt.json: its scores are from ttt\n" in said
+    # One run scored at this commit and one that was not is not a comparison at it.
+    assert "  compare-half.json: its scores are from bbb, sss\n" in said
+    assert "  compare-old.json: it lacks run_records, covers, grouped_sign_flip_p\n" in said
+    assert "  compare-none.json: its scores are from a run whose record names no commit\n" in said
+    assert "  compare-list.json: it is not a comparison\n" in said
+    assert "  compare-cut.json: it is not JSON\n" in said
+    fit = said[said.index("Give the ones to decide by name:") :].splitlines()[1:]
+    # Each is quoted, so that a path with a space in it can be pasted as it is.
+    assert fit == [f"  '{runs / name}'" for name in held]
+    assert capsys.readouterr().out == ""
+    # Given by name, the same two are decided as before, whatever else the folder holds.
+    monkeypatch.setattr(sys, "argv", ["decide_changes.py", *(str(runs / name) for name in held)])
+    module.main()
+    assert json.loads(capsys.readouterr().out) == whole
+    # A file given by name is held to every stop of the decision as it was.
+    by_name = ["decide_changes.py", str(runs / "compare-x-at-sss.json")]
+    monkeypatch.setattr(sys, "argv", [*by_name, str(runs / "compare-half.json")])
+    with pytest.raises(SystemExit, match="The scores compared are from .* this checkout is at sss"):
+        module.main()
+    monkeypatch.setattr(sys, "argv", [*by_name, str(runs / "compare-old.json")])
+    with pytest.raises(SystemExit, match="A comparison lacks run_records"):
+        module.main()
+    # A folder with no file from this commit says so, and one beside files given by
+    # name is still looked through.
+    old = tmp_path / "old"
+    old.mkdir()
+    (old / "compare-x-at-ttt.json").write_text(json.dumps(others["compare-x-at-ttt.json"]))
+    monkeypatch.setattr(sys, "argv", [*by_name, str(old)])
+    with pytest.raises(SystemExit, match="None of its files holds scores from this commit"):
+        module.main()
+    # From a checkout with changes in it nothing is decided, and that is what is said:
+    # no file's scores are from such a checkout, so the files are not blamed for it.
+    monkeypatch.setattr(module, "commit", lambda: "sss-changed")
+    monkeypatch.setattr(sys, "argv", ["decide_changes.py", str(runs)])
+    with pytest.raises(SystemExit, match="not at a commit with no changes in it"):
         module.main()
 
 

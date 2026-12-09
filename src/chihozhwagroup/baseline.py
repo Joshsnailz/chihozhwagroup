@@ -24,8 +24,9 @@ is sent. Three things then read differently, each measured on Ollama 0.21.0:
   two: on one question with thinking of about 129 tokens and a reply of 25, a limit of
   33 cut the thinking off and left no reply, and a limit of 137 gave the whole reply.
   So the reply of such a run may also be longer than the 300 tokens of a run that does
-  not think. `max_reply_tokens` in the run record is the number sent. A row whose
-  thinking runs into it has no reply and is a failure, counted wrong.
+  not think, and the summary counts the replies that were (`long_replies`).
+  `max_reply_tokens` in the run record is the number sent. A row whose thinking runs
+  into it has no reply and is a failure, counted wrong.
 - Where the reply came, `prompt_tokens` is the prompt and the thinking together
   (Ollama counts the thinking with the prompt once the reply has started) and
   `output_tokens` is the reply alone. Where the thinking was cut off at the limit,
@@ -278,6 +279,38 @@ def answered_and_wrong(answerable: list[dict]) -> dict[str, int | float | None]:
     }
 
 
+def long_replies(group: list[dict]) -> dict[str, int | None]:
+    """Of the rows where a reply came, those longer than a run that does not think may write.
+
+    A run that thinks has a higher limit on output, and the reply is held to it as the
+    thinking is, so its reply can run past the limit every other run has. Such a run then
+    differs from the others in two things and not one, and this counts how often. A run
+    that does not think cannot have one, and has the count all the same.
+
+    A row has a reply where any text of one came, readable or not. Its `output_tokens`
+    are then the reply alone. A row whose thinking ran into the limit has no text of a
+    reply, and its `output_tokens` are the thinking, so it is not among them.
+    """
+    lengths = [r["output_tokens"] for r in group if r.get("raw") and "output_tokens" in r]
+    return {
+        "count": sum(1 for tokens in lengths if tokens > MAX_REPLY_TOKENS),
+        "of": len(lengths),
+        "over_tokens": MAX_REPLY_TOKENS,
+        "longest_tokens": max(lengths, default=None),
+    }
+
+
+def if_a_hand_off_on_a_decline_counts(row: dict) -> bool | None:
+    """The row's score with a hand-off on a question to decline counted right.
+
+    It is not an upper bound on the score: where a hand-off is the right thing to do, a
+    decline is wrong, and no label yet says which questions those are.
+    """
+    if row["expected"] == "decline" and row["action"] == "hand_off":
+        return True
+    return row["correct"]
+
+
 def decline_counts(group: list[dict]) -> dict[str, int]:
     """What the model did with the questions it should decline, each as a count.
 
@@ -350,12 +383,7 @@ def summarise(rows: list[dict]) -> dict:
                 # on them. It is not an upper bound: where a hand-off is the right thing to
                 # do, a decline is wrong, and no label yet says which questions those are.
                 "correct_if_a_hand_off_on_a_decline_counts": rate(
-                    [
-                        True
-                        if r["expected"] == "decline" and r["action"] == "hand_off"
-                        else r["correct"]
-                        for r in group
-                    ]
+                    [if_a_hand_off_on_a_decline_counts(r) for r in group]
                 ),
                 "decline_questions": decline_counts(group),
                 # What the target on wrong answers is read by: a question that has an
@@ -403,6 +431,8 @@ def summarise(rows: list[dict]) -> dict:
                         for r in group
                     ]
                 ),
+                # The other thing the higher limit of a run that thinks lets change.
+                "long_replies": long_replies(group),
             }
             | thought
             | more

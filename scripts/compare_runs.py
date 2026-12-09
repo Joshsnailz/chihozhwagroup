@@ -25,6 +25,14 @@ is then higher: 2 in 2 to the power of the number of groups.
 Two runs made from different question files are not compared as they stand, because an
 answer key may differ between the files. `--one-key` scores both runs' saved replies by
 the file given as `--questions` first, and the output says that it did.
+
+`--hand-off-on-a-decline-counts` gives the whole comparison a second time, with a
+hand-off on a question to decline counted right in both runs, as the summary of one run
+counts it in `correct_if_a_hand_off_on_a_decline_counts`. It is worked out as the first
+is, by the same tests with the same seed, and written under
+`if_a_hand_off_on_a_decline_counts`. The score a change is decided on is the first one,
+which counts such a hand-off wrong. The second shows how much of a difference rests on
+hand-offs turned into declines, or declines into hand-offs.
 """
 
 import argparse
@@ -36,6 +44,7 @@ import numpy as np
 from scipy.stats import bootstrap, permutation_test
 from statsmodels.stats.contingency_tables import mcnemar
 
+from chihozhwagroup.baseline import if_a_hand_off_on_a_decline_counts
 from chihozhwagroup.config import data_path
 from chihozhwagroup.provenance import commit, file_hash
 from chihozhwagroup.scoring import score
@@ -165,6 +174,48 @@ def by_what_was_expected(
     return found
 
 
+HAND_OFFS_COUNTED = (
+    "The same comparison with a hand-off on a question to decline counted right in both "
+    "runs. The score a change is decided on is the main comparison's, outside this "
+    "block, which counts such a hand-off wrong, so that the questions a score covers do "
+    "not depend on what the model did. Nothing is decided on this one. It is not an "
+    "upper bound on either run's score: where a hand-off is the right thing to do, a "
+    "decline is wrong, and no label says which questions those are. A p-value at "
+    "`smallest_grouped_p` is written as below 0.0001, as in the main comparison."
+)
+
+
+def with_hand_offs_counted(
+    a: dict[str, dict], b: dict[str, dict], keys: dict[str, str] | None = None, **how: int
+) -> dict:
+    """The comparison a second time, with a hand-off on a question to decline counted right.
+
+    Only the mark of such a row changes, and by the rule the summary of one run uses.
+    The rest is worked out as the first comparison is.
+    """
+    lenient_a, lenient_b = (
+        {i: row | {"correct": if_a_hand_off_on_a_decline_counts(row)} for i, row in rows.items()}
+        for rows in (a, b)
+    )
+    # How many marks that changes in each run, among the questions both runs hold.
+    counted = {
+        name: sum(
+            1
+            for i, row in rows.items()
+            if i in a and i in b and row["expected"] == "decline" and row["action"] == "hand_off"
+        )
+        for name, rows in (("a", a), ("b", b))
+    }
+    return (
+        {"read_with": HAND_OFFS_COUNTED, "hand_offs_on_a_question_to_decline": counted}
+        | compare(lenient_a, lenient_b, keys, **how)
+        | {
+            "smallest_grouped_p": SMALLEST_P,
+            "by_what_was_expected": by_what_was_expected(lenient_a, lenient_b, keys, **how),
+        }
+    )
+
+
 def coverage(a: dict[str, dict], b: dict[str, dict], questions: Path) -> dict[str, int]:
     """How much of the development set both runs hold, and how much else."""
     development = {
@@ -272,6 +323,11 @@ def main() -> None:
         action="store_true",
         help="score both runs' saved replies by --questions before comparing them",
     )
+    parser.add_argument(
+        "--hand-off-on-a-decline-counts",
+        action="store_true",
+        help="compare a second time with a hand-off on a question to decline counted right",
+    )
     args = parser.parse_args()
     a, b = load(args.a), load(args.b)
     records = {"a": produced_by(args.a), "b": produced_by(args.b)}
@@ -288,6 +344,10 @@ def main() -> None:
         "smallest_grouped_p": SMALLEST_P,
         "by_what_was_expected": by_what_was_expected(a, b, question_keys(args.questions)),
     }
+    if args.hand_off_on_a_decline_counts:
+        result["if_a_hand_off_on_a_decline_counts"] = with_hand_offs_counted(
+            a, b, question_keys(args.questions)
+        )
     text = json.dumps(result, indent=2) + "\n"
     if args.out:
         args.out.write_text(text, encoding="utf-8")

@@ -2,7 +2,7 @@
 
 Each change is compared with the baseline once, on the full development set, with
 `compare_runs.py BASELINE CHANGE --out data/runs/compare-NAME.json`. This script takes
-those files, or a folder of them, and applies the rule:
+those files, each by name, and applies the rule:
 
 - The p-value is the grouped one (`grouped_sign_flip_p`), which resamples questions that
   share a key together. McNemar's test treats questions as independent, and they are not.
@@ -29,17 +29,40 @@ dense retrieval, hybrid retrieval, reranking, chunking, thinking on, and the str
 hand-off prompt. Each is compared with the first baseline (keyword search, the baseline
 prompt) on the share of answers correct by rule.
 
-    uv run python scripts/decide_changes.py data/runs
+    uv run python scripts/decide_changes.py data/runs/compare-strict-development.json data/runs/compare-reranked-development.json --out data/runs/decide-changes.json
+
+The comparisons are given by name because the folder they are written to keeps the
+earlier ones: a comparison is written again each time the runs are scored again, and the
+old files stay beside the new. A folder may be given in place of names only where every
+`compare-*.json` in it is to be decided. Nothing is picked out of a folder: if one of its
+files lacks what the rule needs, or holds scores from another commit than this
+checkout's, nothing is decided, and the message names each such file with the reason and
+lists the files that could be given by name.
+
+The output starts with a record of what the decision was made from (`record`): the level
+of 5%, the number of planned changes, each comparison file with its hash and the commit
+its scores are from, the commit of this checkout, the versions of what worked it out,
+and each step of Holm's correction with the level it tests at. Holm takes the p-values
+from the smallest up. The first is tested at 5% over the number planned, the next at 5%
+over one fewer, and so on, and once one is above its level no later one passes. A
+planned change with no comparison takes one of the last steps. Changes with the same
+p-value take their steps in the order they were given in, and either order passes the
+same changes. A change is accepted when its step is passed and it is an improvement.
+
+`--out` writes the same text to a file, and does not write over one that is there.
 """
 
 import argparse
+import importlib.metadata
 import json
+import platform
+import shlex
 from pathlib import Path
 
 from statsmodels.stats.multitest import multipletests
 
 from chihozhwagroup.config import data_path
-from chihozhwagroup.provenance import commit
+from chihozhwagroup.provenance import commit, file_hash
 
 ALPHA = 0.05
 PLANNED = 6
@@ -47,17 +70,35 @@ RECORDED = ("models", "inputs", "settings")
 # As `compare_runs.py` writes it when the runs' own scores were compared.
 OWN_SCORES = "each run's own scores"
 NEEDED = ("runs", "run_records", "covers", "questions", "grouped_sign_flip_p")
+# The name of the record in the output. A change is named by its run folder, so a run
+# folder of this name could not be told from it.
+RECORD = "record"
+
+
+def scored_from(comparison: dict) -> set[tuple]:
+    """The commits a comparison's scores are from. One, where one rule gave every score."""
+    keys = comparison.get("answer_keys", {})
+    if keys.get("scored_with", OWN_SCORES) != OWN_SCORES:
+        return {(keys.get("scored_at_commit"),)}
+    runs = [comparison["run_records"][side] or {} for side in ("a", "b")]
+    return {tuple(run.get("rescored_at", [])[-1:] or run.get("commits", [])) for run in runs}
+
+
+def at_a_commit(at: str | None) -> str:
+    """The commit of the checkout deciding, where it is one with no changes in it."""
+    if not at or at.endswith("-changed"):
+        raise SystemExit(
+            "This checkout is not at a commit with no changes in it, so the rule the "
+            "scores have to be from is not known."
+        )
+    return at
 
 
 def decide(comparisons: list[dict], planned: int, at: str | None) -> dict[str, dict]:
     """The decision on each comparison. `at` is the commit of the checkout deciding."""
     if not comparisons:
         raise SystemExit("No comparison was given, so there is nothing to decide.")
-    if not at or at.endswith("-changed"):
-        raise SystemExit(
-            "This checkout is not at a commit with no changes in it, so the rule the "
-            "scores have to be from is not known."
-        )
+    at = at_a_commit(at)
     for comparison in comparisons:
         missing = [key for key in NEEDED if key not in comparison]
         if missing:
@@ -126,15 +167,7 @@ def decide(comparisons: list[dict], planned: int, at: str | None) -> dict[str, d
     # rule changes between commits, and the same replies scored at two commits differ by
     # more than a change may add. One shared commit is not enough, since comparisons
     # scored wholly by an earlier rule share one too.
-    rules = set()
-    for comparison in comparisons:
-        keys = comparison.get("answer_keys", {})
-        if keys.get("scored_with", OWN_SCORES) != OWN_SCORES:
-            rules.add((keys["scored_at_commit"],))
-            continue
-        for side in ("a", "b"):
-            run = comparison["run_records"][side]
-            rules.add(tuple(run.get("rescored_at", [])[-1:] or run["commits"]))
+    rules = set().union(*map(scored_from, comparisons))
     if rules != {(at,)}:
         raise SystemExit(
             f"The scores compared are from {sorted(map(list, rules))}, and this checkout "
@@ -168,6 +201,73 @@ def decide(comparisons: list[dict], planned: int, at: str | None) -> dict[str, d
     return decided
 
 
+def holm_steps(decided: dict[str, dict], planned: int) -> list[dict]:
+    """Each step of Holm's correction: the level it tests at, and what was tested there.
+
+    The steps are in the order of the p-values, the smallest first, and changes with the
+    same p-value keep the order they were given in. A planned change with no comparison
+    counts as a p-value of 1, so it takes one of the last steps and has no name. Whether
+    a step is passed is read from the adjusted p-value the decision itself rests on, so
+    the two cannot disagree: it is at or below the level exactly when this step's
+    p-value and every one before it were at or below their own.
+    """
+    tested: list[tuple[str | None, float, bool]] = [
+        (name, made["grouped_sign_flip_p"], made["holm_adjusted_p"] <= ALPHA)
+        for name, made in decided.items()
+    ]
+    tested += [(None, 1.0, False)] * (planned - len(decided))
+    tested.sort(key=lambda step: step[1])
+    return [
+        {
+            "step": position,
+            "tested_at": ALPHA / (planned - position + 1),
+            "change": name,
+            "grouped_sign_flip_p": p,
+            "passed": passed,
+        }
+        for position, (name, p, passed) in enumerate(tested, 1)
+    ]
+
+
+def record(files: list[Path], loaded: list[dict], decided: dict, planned: int, at: str) -> dict:
+    """What the decision was made from, so that it can be made again and checked."""
+    return {
+        "alpha": ALPHA,
+        "planned_changes": planned,
+        "changes_compared": len(decided),
+        "correction": "Holm, on the grouped sign-flip p-value",
+        "decided_at_commit": at,
+        "comparisons": [
+            {
+                "file": file.name,
+                "sha256": file_hash(file),
+                "change": comparison["runs"]["b"],
+                # Read from the file. The decision stops unless it is this checkout's commit.
+                "scores_from_commit": next(iter(scored_from(comparison)))[0],
+            }
+            for file, comparison in zip(files, loaded, strict=True)
+        ],
+        "holm_steps": holm_steps(decided, planned),
+        "p_values": {
+            "read_from": (
+                "The comparison files, where `compare_runs.py` worked them out. The "
+                "versions under `worked_out_with` are those the correction was made with."
+            ),
+            # The smallest p-value the grouped test can give, as each file states it.
+            "smallest_grouped_p": sorted(
+                {made["smallest_grouped_p"] for made in loaded if "smallest_grouped_p" in made}
+            ),
+            "read_with": (
+                "A p-value equal to the smallest the grouped test can give is at the "
+                "test's floor. It is written as below 0.0001, never as a number and "
+                "never as zero."
+            ),
+        },
+        "worked_out_with": {"python": platform.python_version()}
+        | {name: importlib.metadata.version(name) for name in ("numpy", "statsmodels")},
+    }
+
+
 def files(given: list[Path]) -> list[Path]:
     found: list[Path] = []
     for path in given:
@@ -178,13 +278,89 @@ def files(given: list[Path]) -> list[Path]:
     return found
 
 
+def not_decided_here(file: Path, at: str) -> str | None:
+    """Why a file found in a folder cannot be part of a decision at this commit, if it cannot."""
+    try:
+        comparison = json.loads(file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError, UnicodeDecodeError:
+        return "it is not JSON"
+    if not isinstance(comparison, dict):
+        return "it is not a comparison"
+    missing = [key for key in NEEDED if key not in comparison]
+    if missing:
+        return f"it lacks {', '.join(missing)}"
+    try:
+        rules = scored_from(comparison)
+    except KeyError, AttributeError, TypeError:
+        # Its run records are not the two a comparison holds.
+        return "it is not a comparison"
+    if rules == {(at,)}:
+        return None
+    named = sorted({str(mark) for rule in rules for mark in rule})
+    if () in rules:
+        named.append("a run whose record names no commit")
+    return f"its scores are from {', '.join(named)}"
+
+
+def whole_folders(given: list[Path], at: str) -> None:
+    """Stop where a folder holds a comparison that cannot be decided at this commit.
+
+    Leaving such a file out would make the changes decided on depend on what the folder
+    happened to hold, and a planned change whose comparison was left out would pass for
+    one not yet compared. So nothing is left out: each file is named with its reason,
+    and the rest are listed to be given by name.
+    """
+    for folder in (path for path in given if path.is_dir()):
+        inside = files([folder])
+        reasons = {file: not_decided_here(file, at) for file in inside}
+        if not any(reasons.values()):
+            continue
+        refused = "\n".join(f"  {file.name}: {why}" for file, why in reasons.items() if why)
+        # Quoted for the command line: the path of the data folder may hold a space.
+        fit = "\n".join(f"  {shlex.quote(str(file))}" for file, why in reasons.items() if not why)
+        raise SystemExit(
+            f"Nothing is decided from {folder}: {sum(1 for why in reasons.values() if why)} "
+            f"of its {len(inside)} compare-*.json files cannot be decided at this checkout's "
+            f"commit ({at}).\n{refused}\n"
+            + (
+                f"These hold what the rule needs and scores from this commit. Give the "
+                f"ones to decide by name:\n{fit}"
+                if fit
+                else "None of its files holds scores from this commit."
+            )
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("comparisons", type=data_path, nargs="+", help="files, or a folder")
+    parser.add_argument(
+        "comparisons",
+        type=data_path,
+        nargs="+",
+        help="files written by compare_runs.py --out, or a folder that holds no others",
+    )
     parser.add_argument("--planned", type=int, default=PLANNED)
+    parser.add_argument("--out", type=data_path)
     args = parser.parse_args()
-    loaded = [json.loads(file.read_text(encoding="utf-8")) for file in files(args.comparisons)]
-    print(json.dumps(decide(loaded, args.planned, commit()), indent=2))
+    if args.out and args.out.exists():
+        raise SystemExit(f"{args.out} is already there, and is not written over.")
+    found = files(args.comparisons)
+    # Before any file is read: no file's scores are from a checkout with changes in it,
+    # so that is what is said, and the files are not blamed for it.
+    at = at_a_commit(commit())
+    whole_folders(args.comparisons, at)
+    loaded = [json.loads(file.read_text(encoding="utf-8")) for file in found]
+    decided = decide(loaded, args.planned, at)
+    if RECORD in decided:
+        raise SystemExit(
+            f"A change is named {RECORD}, which is the name of the record in the output."
+        )
+    result = {RECORD: record(found, loaded, decided, args.planned, at)} | decided
+    text = json.dumps(result, indent=2) + "\n"
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(text, encoding="utf-8")
+    print(text, end="")
 
 
 if __name__ == "__main__":
