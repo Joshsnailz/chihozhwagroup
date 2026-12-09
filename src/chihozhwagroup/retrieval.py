@@ -63,6 +63,10 @@ def sections(text: str) -> list[str]:
     ]
 
 
+# The words keyword search leaves out, and how it cuts a word to its stem.
+STOPWORDS, STEMMER = "en", "english"
+
+
 class KeywordIndex:
     """BM25 with English stemming and stopwords, over whole documents or over their sections.
 
@@ -94,12 +98,23 @@ class KeywordIndex:
                 self.paths.append(str(file.relative_to(kb_dir)))
                 self.texts.append(part)
                 self.numbers.append(number if len(parts) > 1 else 0)
-        self.stemmer = Stemmer.Stemmer("english")
+        self.stemmer = Stemmer.Stemmer(STEMMER)
         self.bm25 = bm25s.BM25(k1=k1, b=b)
         self.bm25.index(self.tokens(self.texts), show_progress=False)
 
     def tokens(self, texts: list[str]) -> Any:
-        return bm25s.tokenize(texts, stopwords="en", stemmer=self.stemmer, show_progress=False)
+        return bm25s.tokenize(texts, stopwords=STOPWORDS, stemmer=self.stemmer, show_progress=False)
+
+    def settings(self) -> dict[str, Any]:
+        """What the ranking was built with, for the record of a measurement."""
+        return {
+            "k1": self.bm25.k1,
+            "b": self.bm25.b,
+            "method": self.bm25.method,
+            "idf_method": self.bm25.idf_method,
+            "stopwords": STOPWORDS,
+            "stemmer": STEMMER,
+        }
 
     def search(self, query: str, k: int = 5) -> list[Hit]:
         # Asked for more than there is, it gives all there is.
@@ -183,6 +198,10 @@ class DenseIndex:
         return [Hit(self.paths[i], self.texts[i], float(scores[i])) for i in best]
 
 
+# Fused search takes this many of the best of each list, and adds this constant to a rank.
+FUSION_DEPTH, FUSION_CONSTANT = 50, 60
+
+
 class HybridIndex:
     """Keyword and dense results merged by reciprocal rank fusion.
 
@@ -190,10 +209,12 @@ class HybridIndex:
     are ranked. Only ranks are used, so the two kinds of score need no common scale.
     """
 
-    def __init__(self, keywords: KeywordIndex, dense: DenseIndex, depth: int = 50) -> None:
+    def __init__(
+        self, keywords: KeywordIndex, dense: DenseIndex, depth: int = FUSION_DEPTH
+    ) -> None:
         self.keywords, self.dense, self.depth = keywords, dense, depth
 
-    def search(self, query: str, k: int = 5, constant: int = 60) -> list[Hit]:
+    def search(self, query: str, k: int = 5, constant: int = FUSION_CONSTANT) -> list[Hit]:
         fused: dict[str, float] = {}
         texts: dict[str, str] = {}
         for index in (self.keywords, self.dense):

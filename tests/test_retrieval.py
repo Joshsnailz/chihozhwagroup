@@ -14,7 +14,15 @@ from chihozhwagroup import baseline, retrieval
 from chihozhwagroup import config as retrieval_config
 from chihozhwagroup.ollama import OllamaClient
 from chihozhwagroup.questions import DocumentIndex
-from chihozhwagroup.retrieval import Hit, KeywordIndex, RerankedIndex, Reranker, sections
+from chihozhwagroup.retrieval import (
+    DenseIndex,
+    Hit,
+    HybridIndex,
+    KeywordIndex,
+    RerankedIndex,
+    Reranker,
+    sections,
+)
 
 WORDS = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "roaming", "bill", "spain", "price", "the", "a"]
 
@@ -707,7 +715,7 @@ def test_the_questions_a_comparison_measures_are_chosen_and_told(tmp_path):
     file.write_text("\n".join(json.dumps(q) for q in asked) + "\n")
     args = argparse.Namespace(
         questions=file, kb=kb, split="development", not_in=file, sample=0, seed=1, depths=[5],
-        rerank=[], rerank_depth=50,
+        rerank=[], rerank_depth=50, wording=None, expected=None,
     )  # fmt: skip
     told = compare.measured_on(args, asked[:2])
     assert (
@@ -724,3 +732,224 @@ def test_the_questions_a_comparison_measures_are_chosen_and_told(tmp_path):
     told = compare.measured_on(args, asked[:2])
     assert told["rerankers"] == {"some-reranker": baseline.provenance.file_hash(folder)}
     assert told["rerank_depth"] == 20
+    # Nothing is said of wording or of an expected action where neither was asked for.
+    assert "wording_files" not in told and "expected" not in told
+    # The record says how deep the one search went, and that a shallower figure is cut
+    # from it.
+    args.depths = [5, 20, 10]
+    told = compare.measured_on(args, asked[:2])
+    assert (told["depths"], told["searched_to_depth"]) == ([5, 20, 10], 20)
+    assert told["shallower_depths"] == compare.CUT_FROM_ONE_SEARCH
+    assert "the best of that one search, cut to the depth" in told["shallower_depths"]
+
+
+def as_asked(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A small knowledge base, five questions and a wording file that rewords two of them."""
+    kb = small_kb(tmp_path)
+    bill, roaming = need("policy.bill.day", 1), need("roaming.spain.price", 0)
+    asked = [
+        a_question(id="q-1", key="a"),
+        a_question(id="q-2", key="b", text="When is the bill sent?", needs=[bill]),
+        # A request to be handed over that rests on a fact.
+        a_question(id="q-3", key="c", type="hand_off", expected="hand_off",
+                   text="I want to speak to someone about roaming in Spain", needs=[roaming]),
+        a_question(id="q-4", key="d", type="out_of_scope", expected="decline", needs=[]),
+        a_question(id="q-5", key="e", split="held_out"),
+    ]  # fmt: skip
+    questions = tmp_path / "generation.jsonl"
+    questions.write_text("".join(json.dumps(q) + "\n" for q in asked))
+    # The reworded question no longer has the words of the page that answers it.
+    reworded = [
+        {"id": "q-1", "text": "Is roaming in Spain free on my plan?"},
+        {"id": "q-5", "text": "Is roaming in Spain free on my plan?"},
+    ]
+    wording = tmp_path / "reworded.jsonl"
+    wording.write_text("".join(json.dumps(row) + "\n" for row in reworded))
+    return kb, questions, wording
+
+
+def compared(compare, monkeypatch, capsys, *options: str) -> dict:
+    monkeypatch.setattr("sys.argv", ["compare_retrievers.py", "--retrievers", "keyword", *options])
+    compare.main()
+    return json.loads(capsys.readouterr().out)
+
+
+def test_a_comparison_reads_the_questions_as_an_answering_run_asks_them(
+    tmp_path, monkeypatch, capsys
+):
+    compare = load("compare_retrievers")
+    kb, questions, wording = as_asked(tmp_path)
+    given = ["--kb", str(kb), "--questions", str(questions), "--split", "development"]
+    given += ["--depths", "1", "3"]
+    plain = compared(compare, monkeypatch, capsys, *given)
+    # As generated, each of the three questions that rest on a fact finds its page first.
+    assert plain["measured_on"]["questions_measured"] == 3
+    assert plain["searches"]["keyword"]["coverage_at_1"] == 1.0
+    assert "wording_files" not in plain["measured_on"]
+    assert "of_each_wording" not in plain["measured_on"]
+    asked = compared(compare, monkeypatch, capsys, *given, "--wording", str(wording))
+    told = asked["measured_on"]
+    assert told["wording_files"] == {"wording": baseline.provenance.file_hash(wording)}
+    assert told["of_each_wording"] == {"reworded": 1, "template": 1, "written by hand": 1}
+    assert (
+        told["questions_measured"] == 3 and told["questions"] == plain["measured_on"]["questions"]
+    )
+    # The reworded question finds the roaming page first, which does not state its fact.
+    assert asked["searches"]["keyword"]["coverage_at_1"] == 0.6667
+    assert asked["searches"]["keyword"]["coverage_at_3"] == 1.0
+    # The questions a run's summary counts as answerable leave out the hand-over.
+    answerable = compared(
+        compare, monkeypatch, capsys, *given, "--wording", str(wording), "--expected", "answer"
+    )
+    assert answerable["measured_on"]["expected"] == "answer"
+    assert answerable["measured_on"]["of_each_wording"] == {"reworded": 1, "template": 1}
+    assert answerable["searches"]["keyword"]["coverage_at_1"] == 0.5
+    assert answerable["measured_with"]["options"]["expected"] == "answer"
+    # The wording files are read by the answering runs' own reader, with its stops.
+    other = tmp_path / "other.jsonl"
+    other.write_text(json.dumps({"id": "q-9", "text": "Something else?"}) + "\n")
+    monkeypatch.setattr("sys.argv", ["compare_retrievers.py", *given, "--wording", str(other)])
+    with pytest.raises(SystemExit, match="rewords none of the questions"):
+        compare.main()
+    # The file holds held-out questions too, so with wording files a split is asked for.
+    no_split = ["--kb", str(kb), "--questions", str(questions), "--wording", str(wording)]
+    monkeypatch.setattr("sys.argv", ["compare_retrievers.py", *no_split])
+    with pytest.raises(SystemExit, match="With --wording, give --split"):
+        compare.main()
+    nothing = [*given, "--expected", "hand_off", "--not-in", str(questions)]
+    monkeypatch.setattr("sys.argv", ["compare_retrievers.py", *nothing])
+    with pytest.raises(SystemExit, match="No question is left to measure"):
+        compare.main()
+
+
+def test_a_comparison_is_kept_with_its_options_indexes_and_libraries(tmp_path, monkeypatch, capsys):
+    compare = load("compare_retrievers")
+    monkeypatch.setattr(compare, "commit", lambda: "abc")
+    kb, questions, wording = as_asked(tmp_path)
+    out = tmp_path / "kept" / "compared.json"
+    given = ["--kb", str(kb), "--questions", str(questions), "--split", "development"]
+    given += ["--wording", str(wording), "--depths", "1", "--sections", "--out", str(out)]
+    printed = compared(compare, monkeypatch, capsys, *given)
+    kept = json.loads(out.read_text())
+    assert kept == printed and list(kept) == ["measured_on", "searches", "measured_with"]
+    assert kept["measured_on"]["commit"] == "abc"
+    assert kept["measured_on"]["searched_to_depth"] == 1
+    made = kept["measured_with"]
+    assert made["options"] == {
+        "kb": str(kb),
+        "questions": str(questions),
+        "wording": [str(wording)],
+        "split": "development",
+        "expected": None,
+        "not_in": None,
+        "retrievers": ["keyword"],
+        "sections": True,
+        "rerank": [],
+        # Nothing was reranked, so the option's own value is not given as if it were used.
+        "rerank_depth": None,
+        "depths": [1],
+        "sample": 0,
+        "seed": 1,
+    }
+    ranking = {"k1": 1.2, "b": 0.75, "method": "lucene", "idf_method": "lucene"}
+    ranking |= {"stopwords": "en", "stemmer": "english"}
+    assert KeywordIndex(kb).settings() == ranking
+    # Three documents, and four entries where the one with two sections is cut.
+    assert made["indexes"] == {
+        "keyword": {"index_entries": 3, "documents": 3, "bm25": ranking},
+        "keyword, by section": {
+            "index_entries": 4,
+            "documents": 3,
+            "bm25": ranking,
+            "documents_cut_into_sections": 1,
+        },
+    }
+    assert set(made["worked_out_with"]) == {"python", *compare.LIBRARIES}
+    assert made["worked_out_with"]["bm25s"] == compare.importlib.metadata.version("bm25s")
+    # A path in the data folder is written as a command writes it.
+    monkeypatch.setenv("CHIHOZHWA_DATA_DIR", str(tmp_path / "store"))
+    assert compare.as_given(tmp_path / "store" / "runs" / "one") == "data/runs/one"
+    assert compare.as_given(tmp_path / "elsewhere") == str(tmp_path / "elsewhere")
+
+
+def test_a_comparison_is_never_written_over_and_only_kept_from_a_commit(tmp_path, monkeypatch):
+    compare = load("compare_retrievers")
+    kb, questions, _ = as_asked(tmp_path)
+    given = ["compare_retrievers.py", "--retrievers", "keyword", "--kb", str(kb)]
+    given += ["--questions", str(questions), "--split", "development", "--depths", "1"]
+    earlier = tmp_path / "earlier.json"
+    earlier.write_text("kept")
+    monkeypatch.setattr(compare, "commit", lambda: "abc")
+    monkeypatch.setattr("sys.argv", [*given, "--out", str(earlier)])
+    with pytest.raises(SystemExit, match="is already there, and is not written over"):
+        compare.main()
+    assert earlier.read_text() == "kept"
+    # A result that is kept has to be measured by code that can be found again.
+    for at in ("abc-changed", None):
+        monkeypatch.setattr(compare, "commit", lambda at=at: at)
+        other = tmp_path / "other.json"
+        monkeypatch.setattr("sys.argv", [*given, "--out", str(other)])
+        with pytest.raises(SystemExit, match="nothing changed"):
+            compare.main()
+        assert not other.exists()
+    # Without --out nothing is kept, and a changed checkout can still measure.
+    monkeypatch.setattr("sys.argv", given)
+    compare.main()
+
+
+class WordEmbedder:
+    """Stands in for the embedding model: a text is the count of each of a few words."""
+
+    model = "stand-in-embedder"
+    words = ("roaming", "bill", "termination", "cooling")
+
+    def embed(self, texts: list[str]) -> np.ndarray:
+        counted = [[1.0 + text.lower().count(word) for word in self.words] for text in texts]
+        matrix = np.asarray(counted, dtype=np.float32)
+        return matrix / np.linalg.norm(matrix, axis=1, keepdims=True)
+
+
+def test_a_dense_and_a_fused_search_are_recorded_with_what_they_rank_with(tmp_path, monkeypatch):
+    compare = load("compare_retrievers")
+    kb = small_kb(tmp_path)
+    keywords = KeywordIndex(kb)
+    # One of the three documents is longer than what is embedded of a document.
+    monkeypatch.setattr(retrieval, "MAX_EMBEDDED_CHARS", 60)
+    monkeypatch.setattr(compare, "MAX_EMBEDDED_CHARS", 60)
+    dense = DenseIndex(keywords, WordEmbedder(), None)
+    assert dense.search("How much is roaming?", 1)[0].path == "docs/terms/roaming.md"
+    embedding = {
+        "model": "stand-in-embedder",
+        "context": retrieval.EMBEDDING_CTX,
+        "documents_cut_before_embedding": 1,
+        "cut_to_characters": 60,
+        "not_recorded": "the embedding model's digest, and the hash of the saved embeddings",
+    }
+    # Dense search ranks by no keyword, and is recorded with no keyword settings.
+    assert compare.index_of(dense) == {"index_entries": 3, "documents": 3, "embedding": embedding}
+    fused = compare.index_of(HybridIndex(keywords, dense))
+    assert fused == {
+        "index_entries": 3,
+        "documents": 3,
+        "bm25": keywords.settings(),
+        "embedding": embedding,
+        "fusion": {"method": "reciprocal rank fusion", "constant": 60, "depth": 50},
+    }
+    # The depth is the fused search's own, where it was built with another.
+    assert compare.index_of(HybridIndex(keywords, dense, depth=20))["fusion"]["depth"] == 20
+    # Keyword search is recorded with neither.
+    assert set(compare.index_of(keywords)) == {"index_entries", "documents", "bm25"}
+
+
+def test_a_reranked_search_is_recorded_with_the_index_under_it(tmp_path):
+    compare = load("compare_retrievers")
+    kb = small_kb(tmp_path)
+    first = KeywordIndex(kb)
+
+    class Stand:
+        source = "repository: someone/tiny"
+
+    told = compare.index_of(RerankedIndex(first, Stand(), 20))
+    assert told["index_entries"] == 3 and told["bm25"] == first.settings()
+    assert told["reranker_source"] == "repository: someone/tiny"
+    assert told["reranker_tokens"] == retrieval.RERANKER_TOKENS
