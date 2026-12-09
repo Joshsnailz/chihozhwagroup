@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from chihozhwagroup.baseline import summarise
 from chihozhwagroup.facts import load_all
 from chihozhwagroup.mockdata import facts_hash
 from chihozhwagroup.questions import UNKNOWN
@@ -1082,3 +1083,673 @@ def test_a_file_whose_rows_lack_what_is_counted_from_stops_the_count(counts, tmp
     # A held-out row needs no answer: none is read from it.
     file.write_text(json.dumps({"id": "k-2", "split": "held_out", "key": "lookup:x"}) + "\n")
     assert counts.read_questions(file) == [{"id": "k-2", "split": "held_out", "key": "lookup:x"}]
+
+
+# Questions to leave out
+
+SCOPE = {"type": "out_of_scope", "expected": "decline", "answer": None}
+EVERY_RULE = ["phone_totals", "trips_cheaper_by_the_cheapest_way"]
+EVERY_RULE += ["unlisted_countries_asking_a_price", "out_of_scope_listed_by_hand"]
+
+
+def of_every_kind(listed: str) -> list[dict]:
+    """Questions that each rule for leaving out picks, and beside them ones it must not."""
+    price = {"answer": 900, "answer_text": "£9.00"}
+    return [
+        question(1, "device-total:k1", answer=28800, answer_text="£288.00"),
+        question(2, "trip:Canada:lite:10", answer=5000, answer_text="£50.00"),
+        # Five days cost what the week does, and the same is not cheaper.
+        question(3, "trip:Canada:lite:5", answer=2500, answer_text="£25.00"),
+        decline(4, "unknown-country:Peru", CALL.format(n="Peru")),
+        # The same answer key, asking a price the policy does not give.
+        decline(5, "unknown-country:Peru", ROAM.format(n="Peru")),
+        question(6, "out-of-scope:Will prices go up?", **SCOPE) | {"id": listed},
+        # Out of scope as well, and not listed.
+        question(7, "out-of-scope:Which laptop is best?", **SCOPE),
+        question(8, "lookup:price", **price),
+        question(9, "lookup:price", **price),
+        question(10, "lookup:line-rental", answer=1200, answer_text="£12.00"),
+        # Cheaper with the month, and its answer here is a list, which no rule scores.
+        question(11, "trip:Canada:flex:14", answer=["a week", "a month"]),
+        question(12, "device-total:k1", split="held_out"),
+        question(13, "trip:Canada:flex:14", split="held_out"),
+        # No roaming add-on for this plan, so nothing is cheaper.
+        question(14, "trip:Canada:bare:14", split="held_out"),
+        # Its wording is the one that asks a price the policy gives, and is not read.
+        decline(15, "unknown-country:Peru", CALL.format(n="Peru"), split="held_out"),
+        question(16, f"out-of-scope:{HELD_OUT_WORDING}", split="held_out", **SCOPE),
+        question(17, "lookup:price", split="held_out"),
+    ]
+
+
+def test_the_questions_to_leave_out_are_picked_by_rule_and_by_split(counts, tmp_path, facts_dir):
+    listed = counts.LISTED_OUT_OF_SCOPE[0]["id"]
+    rows = asked(counts, tmp_path / "questions", of_every_kind(listed))
+    areas = load_all(facts_dir)
+    left = counts.left_out(rows, areas)
+    assert list(counts.LEAVE_OUT) == EVERY_RULE and list(left["rules"]) == EVERY_RULE
+    # A held-out question is picked only by the rules that take its answer key's id alone.
+    assert left["rules_applied"] == {"development": EVERY_RULE, "held_out": EVERY_RULE[:2]}
+    assert left["picked"] == {
+        "development": dict(zip(EVERY_RULE, (1, 2, 1, 1), strict=True)),
+        "held_out": {"phone_totals": 1, "trips_cheaper_by_the_cheapest_way": 1},
+    }
+    assert left["picked_by"] == {
+        "k-1": ("development", "phone_totals"),
+        "k-2": ("development", "trips_cheaper_by_the_cheapest_way"),
+        "k-11": ("development", "trips_cheaper_by_the_cheapest_way"),
+        "k-4": ("development", "unlisted_countries_asking_a_price"),
+        listed: ("development", "out_of_scope_listed_by_hand"),
+        "k-12": ("held_out", "phone_totals"),
+        "k-13": ("held_out", "trips_cheaper_by_the_cheapest_way"),
+    }
+    # The development questions picked are the ones the counts list under each defect.
+    in_development = {
+        name: sorted(i for i, by in left["picked_by"].items() if by == ("development", name))
+        for name in EVERY_RULE
+    }
+    policy = counts.policy_held("unlisted-countries", areas, [])
+    unlisted = counts.unlisted_country_questions(rows, policy)["asks_a_price_the_policy_gives"]
+    trips = counts.trip_questions(rows, areas)["cheaper_by_the_cheapest_way"]
+    assert in_development == {
+        "phone_totals": counts.phone_total_questions(rows, areas)["development"]["ids"],
+        "trips_cheaper_by_the_cheapest_way": trips["development"]["ids"],
+        "unlisted_countries_asking_a_price": unlisted["development"]["ids"],
+        "out_of_scope_listed_by_hand": [listed],
+    }
+    # By the answer key's id alone, the development split is picked as the held-out one is.
+    alone = counts.left_out(rows, areas, by_key_id_alone=True)
+    assert alone["rules_applied"] == {"development": EVERY_RULE[:2], "held_out": EVERY_RULE[:2]}
+    assert list(alone["rules"]) == EVERY_RULE[:2] == list(counts.BY_KEY_ID_ALONE)
+    assert sorted(alone["picked_by"]) == ["k-1", "k-11", "k-12", "k-13", "k-2"]
+    assert alone["picked"]["development"] == dict(zip(EVERY_RULE[:2], (1, 2), strict=True))
+    assert alone["picked"]["held_out"] == left["picked"]["held_out"]
+
+
+def test_the_listed_question_is_left_out_only_in_development_and_on_an_out_of_scope_key(
+    counts, tmp_path, facts_dir
+):
+    listed = counts.LISTED_OUT_OF_SCOPE[0]["id"]
+    areas = load_all(facts_dir)
+    for number, row in enumerate(
+        (
+            question(1, f"out-of-scope:{HELD_OUT_WORDING}", split="held_out", **SCOPE),
+            # Labelled anew as a question to answer: its key is no longer known to be wrong.
+            question(1, "lookup:price-rise", answer=150),
+        )
+    ):
+        rows = asked(counts, tmp_path / str(number), [row | {"id": listed}])
+        left = counts.left_out(rows, areas)
+        assert left["picked_by"] == {} and sum(left["picked"]["development"].values()) == 0
+
+
+def test_the_rules_that_take_a_wording_are_not_asked_where_only_the_key_s_id_is_picked_by(
+    counts, tmp_path, facts_dir
+):
+    # A file of retrieval questions holds no wording before styling.
+    row = decline(1, "unknown-country:Peru", CALL.format(n="Peru"))
+    del row["plain"]
+    rows = asked(counts, tmp_path, [row, question(2, "device-total:k1")], "retrieval.jsonl")
+    areas = load_all(facts_dir)
+    with pytest.raises(SystemExit, match="no plain wording"):
+        counts.left_out(rows, areas)
+    assert sorted(counts.left_out(rows, areas, by_key_id_alone=True)["picked_by"]) == ["k-2"]
+
+
+def test_two_rows_of_one_id_stop_the_leaving_out(counts, tmp_path, facts_dir):
+    twice = [question(1, "device-total:k1"), question(1, "device-total:k1")]
+    with pytest.raises(SystemExit, match="would not add up"):
+        counts.left_out(asked(counts, tmp_path, twice), load_all(facts_dir))
+
+
+def test_the_questions_to_leave_out_are_worked_out_from_the_file_as_it_is(
+    counts, built, facts_dir, tmp_path
+):
+    _, questions, _ = built
+    left = counts.to_leave_out(questions, facts_dir)
+    assert left["made_from"] == {
+        "facts": facts_hash(facts_dir),
+        "questions": hashlib.sha256(questions.read_bytes()).hexdigest(),
+    }
+    assert sorted(left["picked_by"]) == ["k-1", "k-2", "k-3", "k-5"]
+    assert left["picked_by"]["k-5"] == ("held_out", "phone_totals")
+    alone = counts.to_leave_out(questions, facts_dir, by_key_id_alone=True)
+    assert sorted(alone["picked_by"]) == ["k-1", "k-2", "k-5"]
+    # Nothing is kept from one asking to the next: a file that has changed is read anew.
+    lines = questions.read_text(encoding="utf-8").splitlines(keepends=True)
+    questions.write_text("".join(lines[1:]), encoding="utf-8")
+    again = counts.to_leave_out(questions, facts_dir)
+    assert sorted(again["picked_by"]) == ["k-2", "k-3", "k-5"]
+    assert again["made_from"]["questions"] != left["made_from"]["questions"]
+    # Other facts than the file was built from pick nothing: the trip's cost is theirs.
+    other = tmp_path / "other-facts"
+    other.mkdir()
+    (other / "mobile.yaml").write_text(FACTS.replace("price_pence: 2500", "price_pence: 2600"))
+    with pytest.raises(SystemExit, match="is not the facts folder"):
+        counts.to_leave_out(questions, other)
+
+
+# A comparison and a report with those questions left out
+
+
+@pytest.fixture(scope="module")
+def compare():
+    return script("compare_runs")
+
+
+def ran(folder: Path, questions: list[dict], did: dict, made_from: str) -> dict[str, dict]:
+    """A run folder: what the run did with each question, as (action, correct by rule)."""
+    by_id = {row["id"]: row for row in questions}
+    rows = {}
+    for i, (action, correct) in did.items():
+        asked_of = by_id[i]
+        right = correct and action == "answer" and asked_of["split"] == "development"
+        rows[i] = {
+            "id": i,
+            "type": asked_of["type"],
+            "wording": "template",
+            "failure": None,
+            "expected": asked_of["expected"],
+            "action": action,
+            "right_action": action == asked_of["expected"],
+            "correct": correct,
+            "reply": f"That comes to {asked_of['answer_text']}." if right else "I am not sure.",
+        }
+    folder.mkdir(parents=True)
+    made = {"inputs": {"questions": made_from}, "commits": ["abc"]}
+    (folder / "run.json").write_text(json.dumps(made))
+    (folder / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows.values()))
+    return rows
+
+
+@pytest.fixture
+def compared(counts, tmp_path, facts_dir):
+    """A question file built from the facts, two runs of its development questions and
+    two of its held-out ones, and the command that compares the first two."""
+    listed = counts.LISTED_OUT_OF_SCOPE[0]["id"]
+    questions = tmp_path / "questions" / "generation.jsonl"
+    questions.parent.mkdir()
+    asked_of = of_every_kind(listed)
+    questions.write_text("".join(json.dumps(row) + "\n" for row in asked_of))
+    made = {"facts_sha256": facts_hash(facts_dir)}
+    questions.with_name("manifest.json").write_text(json.dumps(made))
+    did = {
+        "before": {
+            "k-1": ("answer", False), "k-2": ("answer", True), "k-3": ("answer", True),
+            "k-4": ("hand_off", False), "k-5": ("hand_off", False), listed: ("decline", True),
+            "k-7": ("decline", True), "k-8": ("answer", False), "k-9": ("answer", True),
+            "k-10": ("answer", True), "k-11": ("answer", None),
+        },
+        "after": {
+            "k-1": ("answer", True), "k-2": ("decline", False), "k-3": ("answer", True),
+            "k-4": ("decline", True), "k-5": ("decline", True), listed: ("hand_off", False),
+            "k-7": ("decline", True), "k-8": ("answer", True), "k-9": ("answer", True),
+            "k-10": ("decline", False), "k-11": ("answer", None),
+        },
+        "held-out-before": {
+            "k-12": ("answer", True), "k-13": ("answer", False), "k-14": ("answer", True),
+            "k-15": ("decline", True), "k-16": ("decline", True), "k-17": ("answer", False),
+        },
+        "held-out-after": {
+            "k-12": ("answer", False), "k-13": ("answer", True), "k-14": ("answer", True),
+            "k-15": ("hand_off", False), "k-16": ("decline", True), "k-17": ("answer", True),
+        },
+    }  # fmt: skip
+    runs = tmp_path / "runs"
+    made_from = hashlib.sha256(questions.read_bytes()).hexdigest()
+    rows = {name: ran(runs / name, asked_of, done, made_from) for name, done in did.items()}
+    command = ["compare_runs.py", str(runs / "before"), str(runs / "after")]
+    command += ["--questions", str(questions), "--facts", str(facts_dir)]
+    return questions, runs, rows, command, listed
+
+
+def printed(module, monkeypatch, capsys, command: list[str]) -> str:
+    monkeypatch.setattr(sys, "argv", command)
+    module.main()
+    return capsys.readouterr().out
+
+
+def kept(rows: dict[str, dict], *out: str) -> dict[str, dict]:
+    return {i: row for i, row in rows.items() if i not in out}
+
+
+SHORT = ("questions", "groups_resampled", "right_in_a_only", "right_in_b_only")
+
+
+def test_a_comparison_is_given_again_with_the_questions_of_known_defects_left_out(
+    compare, compared, monkeypatch, capsys
+):
+    questions, _, rows, command, listed = compared
+    monkeypatch.setattr(compare, "commit", lambda: "abc-changed")
+    plain_text = printed(compare, monkeypatch, capsys, command)
+    plain = json.loads(plain_text)
+    # Without the option nothing is added, and the comparison is on every question:
+    # ten are scored in both runs, on eight answer keys, and the eleventh has a list for
+    # its answer.
+    assert "without_known_defects" not in plain
+    assert [plain[name] for name in SHORT] == [10, 8, 3, 4]
+    out = questions.parent.parent / "compared.json"
+    text = printed(
+        compare, monkeypatch, capsys, [*command, "--without-known-defects", "--out", str(out)]
+    )
+    assert out.read_text() == text
+    result = json.loads(text)
+    # The option adds its block at the end and changes nothing before it.
+    block = result.pop("without_known_defects")
+    assert list(result) == list(plain) and result == plain
+    assert text.startswith(plain_text[: plain_text.rindex("}")].rstrip() + ",\n")
+    assert block["read_with"].startswith(compare.defects.SECOND_FIGURE)
+    for said in (
+        "with one more listed by hand where every rule is applied",
+        "not from any reply",
+        "sensitivity reading and not a corrected score",
+        "the one the acceptance rule uses. Nothing is decided on this one",
+        "no target of the design is called met on it",
+        "`picked_at_commit` is the commit of the code that picked them",
+    ):
+        assert said in block["read_with"]
+    # The commit is the checkout's as the code is, so files that differ from it show.
+    assert block["picked_at_commit"] == "abc-changed"
+    assert list(block["rules"]) == EVERY_RULE
+    assert block["rules_applied"] == {"development": EVERY_RULE, "held_out": EVERY_RULE[:2]}
+    assert block["made_from"]["questions"] == hashlib.sha256(questions.read_bytes()).hexdigest()
+    in_the_file = block["picked_in_the_question_file"]
+    assert in_the_file["development"] == dict(zip(EVERY_RULE, (1, 2, 1, 1), strict=True))
+    assert in_the_file["held_out"] == dict(zip(EVERY_RULE[:2], (1, 1), strict=True))
+    # Five of the runs' questions are left out, one of them a question neither run was
+    # scored on. No held-out question is among the runs' own.
+    assert block["left_out"] == {
+        "questions": 5,
+        "scored_in_both_runs": 4,
+        "by_rule": {
+            "development": dict(zip(EVERY_RULE, (1, 2, 1, 1), strict=True)),
+            "held_out": dict(zip(EVERY_RULE[:2], (0, 0), strict=True)),
+        },
+    }
+    # What is left is compared as the whole was: six questions on five answer keys. Of
+    # the seven questions the runs differ on, four were left out.
+    assert [block[name] for name in SHORT] == [6, 5, 1, 2]
+    out_of_it = ("k-1", "k-2", "k-4", "k-11", listed)
+    left = [kept(rows[name], *out_of_it) for name in ("before", "after")]
+    keys = compare.question_keys(questions)
+    again = compare.compare(*left, keys)
+    assert {name: block[name] for name in again} == again
+    assert block["smallest_grouped_p"] == compare.SMALLEST_P
+    assert block["by_what_was_expected"] == compare.by_what_was_expected(*left, keys)
+    assert block["by_what_was_expected"]["decline"]["questions"] == 2
+    assert list(block) == [
+        "read_with", "rules", "rules_applied", "made_from", "picked_at_commit",
+        "picked_in_the_question_file", "left_out", *again, "smallest_grouped_p",
+        "by_what_was_expected",
+    ]  # fmt: skip
+    # No question's id is written in the block, whichever split it is of.
+    assert not any(f'"{row["id"]}"' in json.dumps(block) for row in of_every_kind(listed))
+    # By the answer key's id alone, the unlisted country and the listed question stay in.
+    alone = json.loads(
+        printed(
+            compare,
+            monkeypatch,
+            capsys,
+            [*command, "--without-known-defects", "--key-id-rules-alone"],
+        )
+    )
+    block = alone.pop("without_known_defects")
+    assert alone == plain
+    assert block["rules_applied"] == {"development": EVERY_RULE[:2], "held_out": EVERY_RULE[:2]}
+    assert list(block["rules"]) == EVERY_RULE[:2]
+    assert block["left_out"]["by_rule"]["development"] == dict(
+        zip(EVERY_RULE[:2], (1, 2), strict=True)
+    )
+    assert (block["left_out"]["questions"], block["left_out"]["scored_in_both_runs"]) == (3, 2)
+    assert [block[name] for name in SHORT] == [8, 6, 2, 3]
+    left = [kept(rows[name], "k-1", "k-2", "k-11") for name in ("before", "after")]
+    again = compare.compare(*left, keys)
+    assert {name: block[name] for name in again} == again
+    # A question only one run holds is not among those counted as left out.
+    fewer = compare.without_known_defects(
+        rows["before"],
+        kept(rows["after"], "k-1"),
+        keys,
+        compare.defects.to_leave_out(questions, Path(command[-1])),
+    )
+    assert (fewer["left_out"]["questions"], fewer["left_out"]["scored_in_both_runs"]) == (4, 3)
+    assert fewer["left_out"]["by_rule"]["development"]["phone_totals"] == 0
+    assert fewer["questions"] == 6
+
+
+def test_runs_of_both_splits_are_not_given_one_figure_by_two_sets_of_rules(compare):
+    rows = {i: {"correct": True} for i in ("d-1", "d-2", "h-1")}
+    left = {
+        "picked_by": {"d-1": ("development", "phone_totals"), "h-1": ("held_out", "phone_totals")},
+        "held_out": {"h-1"},
+        "rules_applied": {
+            "development": ["phone_totals", "unlisted_countries_asking_a_price"],
+            "held_out": ["phone_totals"],
+        },
+    }
+    with pytest.raises(SystemExit, match="both splits"):
+        compare.without_known_defects(rows, rows, None, left)
+    # By the same rules for both splits the figure is one thing, so this stop is passed:
+    # the next one is reached, here because every row but one is picked and that one is
+    # taken out of both runs.
+    alike = left | {
+        "rules_applied": {"development": ["phone_totals"], "held_out": ["phone_totals"]}
+    }
+    both = {i: rows[i] for i in ("d-1", "h-1")}
+    with pytest.raises(SystemExit, match="nothing to compare"):
+        compare.without_known_defects(both, both, None, alike)
+    # Runs of one split are not stopped either, whichever rules the other split has.
+    one = {"d-1": rows["d-1"]}
+    with pytest.raises(SystemExit, match="nothing to compare"):
+        compare.without_known_defects(one, one, None, left)
+
+
+def test_a_held_out_comparison_leaves_out_by_the_answer_key_s_id_alone(
+    compare, compared, monkeypatch, capsys
+):
+    questions, runs, rows, command, _ = compared
+    command = [
+        command[0],
+        str(runs / "held-out-before"),
+        str(runs / "held-out-after"),
+        *command[3:],
+    ]
+    plain = json.loads(printed(compare, monkeypatch, capsys, command))
+    assert [plain[name] for name in SHORT] == [6, 6, 2, 2]
+    text = printed(compare, monkeypatch, capsys, [*command, "--without-known-defects"])
+    result = json.loads(text)
+    block = result.pop("without_known_defects")
+    assert result == plain
+    # The phone total and the trip are left out. The question on an unlisted country is
+    # not, though its wording asks a price: a held-out question's wording is not read.
+    assert block["rules_applied"]["held_out"] == EVERY_RULE[:2]
+    assert block["left_out"] == {
+        "questions": 2,
+        "scored_in_both_runs": 2,
+        "by_rule": {
+            "development": dict(zip(EVERY_RULE, (0, 0, 0, 0), strict=True)),
+            "held_out": dict(zip(EVERY_RULE[:2], (1, 1), strict=True)),
+        },
+    }
+    assert [block[name] for name in SHORT] == [4, 4, 1, 1]
+    left = [kept(rows[name], "k-12", "k-13") for name in ("held-out-before", "held-out-after")]
+    again = compare.compare(*left, compare.question_keys(questions))
+    assert {name: block[name] for name in again} == again
+    # Nothing a held-out question asks, and no held-out id, is in what is written.
+    assert HELD_OUT_WORDING not in text
+    assert not any(f'"k-{number}"' in json.dumps(block) for number in range(12, 18))
+    # The rules for the key's id alone are the ones it was already left with.
+    alone = json.loads(
+        printed(
+            compare,
+            monkeypatch,
+            capsys,
+            [*command, "--without-known-defects", "--key-id-rules-alone"],
+        )
+    )["without_known_defects"]
+    assert alone["left_out"]["by_rule"]["held_out"] == block["left_out"]["by_rule"]["held_out"]
+    assert {name: alone[name] for name in again} == again
+
+
+def test_the_questions_are_left_out_of_the_comparison_with_hand_offs_counted_too(
+    compare, compared, monkeypatch, capsys
+):
+    questions, _, rows, command, listed = compared
+    lenient = [*command, "--hand-off-on-a-decline-counts"]
+    one = json.loads(printed(compare, monkeypatch, capsys, lenient))
+    without = json.loads(
+        printed(compare, monkeypatch, capsys, [*command, "--without-known-defects"])
+    )
+    text = printed(compare, monkeypatch, capsys, [*lenient, "--without-known-defects"])
+    both = json.loads(text)
+    # Each option's block is what it is alone, and the one with questions left out is last.
+    assert list(both) == [*one, "without_known_defects"]
+    block = both.pop("without_known_defects")
+    assert both == one
+    # Inside it, the comparison with hand-offs counted is made on the rows that are left.
+    inner = block.pop("if_a_hand_off_on_a_decline_counts")
+    assert block == without["without_known_defects"]
+    out_of_it = ("k-1", "k-2", "k-4", "k-11", listed)
+    left = [kept(rows[name], *out_of_it) for name in ("before", "after")]
+    assert inner == compare.with_hand_offs_counted(*left, compare.question_keys(questions))
+    # On every question the two hand-offs before and the one after are counted right.
+    # With the questions left out, the one hand-off left is the first run's.
+    whole = one["if_a_hand_off_on_a_decline_counts"]
+    assert whole["hand_offs_on_a_question_to_decline"] == {"a": 2, "b": 1}
+    assert [whole[name] for name in SHORT] == [10, 8, 2, 2]
+    assert inner["hand_offs_on_a_question_to_decline"] == {"a": 1, "b": 0}
+    assert [inner[name] for name in SHORT] == [6, 5, 1, 1]
+    # The same in the other order of the options, and by the key's id alone.
+    turned = [*command, "--without-known-defects", "--hand-off-on-a-decline-counts"]
+    assert printed(compare, monkeypatch, capsys, turned) == text
+    alone = json.loads(printed(compare, monkeypatch, capsys, [*turned, "--key-id-rules-alone"]))
+    inner = alone["without_known_defects"]["if_a_hand_off_on_a_decline_counts"]
+    assert inner["hand_offs_on_a_question_to_decline"] == {"a": 2, "b": 1}
+    assert [inner[name] for name in SHORT] == [8, 6, 1, 1]
+
+
+def test_the_questions_are_left_out_of_runs_scored_by_one_key(
+    compare, compared, monkeypatch, capsys
+):
+    questions, runs, rows, command, listed = compared
+    asked_of = of_every_kind(listed)
+    # The first run again, as made from an earlier build of the question file. Its reply
+    # to one question holds the value of today's key, and was marked wrong by the old one.
+    old = runs / "old-before"
+    ran(
+        old,
+        asked_of,
+        {i: (row["action"], row["correct"]) for i, row in rows["before"].items()},
+        "an earlier file",
+    )
+    lines = [json.loads(line) for line in (old / "results.jsonl").read_text().splitlines()]
+    lines = [
+        row | {"reply": "That comes to £9.00."} if row["id"] == "k-8" else row for row in lines
+    ]
+    (old / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in lines))
+    command = [command[0], str(old), *command[2:], "--without-known-defects"]
+    monkeypatch.setattr(sys, "argv", command)
+    with pytest.raises(SystemExit, match="different question files"):
+        compare.main()
+    result = json.loads(printed(compare, monkeypatch, capsys, [*command, "--one-key"]))
+    assert (
+        result["answer_keys"]["scored_with"] == hashlib.sha256(questions.read_bytes()).hexdigest()
+    )
+    block = result["without_known_defects"]
+    # Scored by the one file, the runs no longer differ on that question, in the whole
+    # comparison or with questions left out; the rows left out are the same five.
+    assert [result[name] for name in SHORT] == [10, 8, 3, 3]
+    assert (block["left_out"]["questions"], block["left_out"]["scored_in_both_runs"]) == (5, 4)
+    assert [block[name] for name in SHORT] == [6, 5, 1, 1]
+    scored = [
+        compare.scored_by(compare.load(folder), questions) for folder in (old, runs / "after")
+    ]
+    left = [kept(side, "k-1", "k-2", "k-4", "k-11", listed) for side in scored]
+    again = compare.compare(*left, compare.question_keys(questions))
+    assert {name: block[name] for name in again} == again
+    # With hand-offs counted as well, all three options together.
+    every = json.loads(
+        printed(
+            compare,
+            monkeypatch,
+            capsys,
+            [*command, "--one-key", "--hand-off-on-a-decline-counts"],
+        )
+    )
+    inner = every["without_known_defects"].pop("if_a_hand_off_on_a_decline_counts")
+    assert every["without_known_defects"] == block
+    assert inner == compare.with_hand_offs_counted(*left, compare.question_keys(questions))
+    assert [inner[name] for name in SHORT] == [6, 5, 1, 0]
+
+
+def test_leaving_questions_out_stops_where_they_cannot_be_picked_for_the_runs(
+    compare, compared, facts_dir, tmp_path, monkeypatch
+):
+    questions, runs, rows, command, listed = compared
+
+    def stops(command: list[str], message: str) -> None:
+        monkeypatch.setattr(sys, "argv", command)
+        with pytest.raises(SystemExit, match=message):
+            compare.main()
+
+    # The second option only says how the first picks.
+    stops([*command, "--key-id-rules-alone"], "give both")
+    # Both runs made from one question file, and another given to pick the questions in.
+    asked_of = of_every_kind(listed)
+    for name in ("before", "after"):
+        done = {i: (row["action"], row["correct"]) for i, row in rows[name].items()}
+        ran(runs / f"other-{name}", asked_of, done, "another file")
+    others = [command[0], str(runs / "other-before"), str(runs / "other-after"), *command[3:]]
+    monkeypatch.setattr(sys, "argv", others)
+    compare.main()
+    stops([*others, "--without-known-defects"], "The runs were not made from")
+    # Facts the question file was not built from.
+    other = tmp_path / "other-facts"
+    other.mkdir()
+    (other / "mobile.yaml").write_text(FACTS.replace("price_pence: 2500", "price_pence: 2600"))
+    stops([*command[:-1], str(other), "--without-known-defects"], "is not the facts folder")
+    # Runs that hold nothing but questions that are left out.
+    only = {"k-1": ("answer", True), "k-2": ("answer", False)}
+    made_from = hashlib.sha256(questions.read_bytes()).hexdigest()
+    for name in ("only-before", "only-after"):
+        ran(runs / name, asked_of, only, made_from)
+    few = [command[0], str(runs / "only-before"), str(runs / "only-after"), *command[3:]]
+    stops([*few, "--without-known-defects"], "there is nothing to compare")
+
+
+def summarised(folder: Path, **changes) -> None:
+    """The summary a run writes of its saved rows, with the record of what it was made from."""
+    rows = [json.loads(line) for line in (folder / "results.jsonl").read_text().splitlines()]
+    made = json.loads((folder / "run.json").read_text())
+    summary = summarise(rows) | {"produced_by": made} | changes
+    (folder / "summary.json").write_text(json.dumps(summary))
+
+
+def test_the_report_gives_each_run_again_with_the_questions_of_known_defects_left_out(
+    compared, facts_dir, tmp_path, monkeypatch, capsys
+):
+    report = script("build_report")
+    questions, runs, rows, _, listed = compared
+    asked_of = of_every_kind(listed)
+    done = {i: (row["action"], row["correct"]) for i, row in rows["after"].items()}
+    # A run made from another build of the question file, one with no record of what it
+    # was made from, one whose rows were changed after its summary was written, and one
+    # whose rows are gone.
+    ran(runs / "earlier", asked_of, done, "an earlier file")
+    ran(runs / "unrecorded", asked_of, done, "")
+    ran(runs / "changed", asked_of, done, hashlib.sha256(questions.read_bytes()).hexdigest())
+    ran(runs / "gone", asked_of, done, hashlib.sha256(questions.read_bytes()).hexdigest())
+    # A run of the first run's development questions and one held-out question beside
+    # them, which no rule picks.
+    mixed = {i: (row["action"], row["correct"]) for i, row in rows["before"].items()}
+    mixed |= {"k-17": ("answer", False)}
+    ran(runs / "mixed", asked_of, mixed, hashlib.sha256(questions.read_bytes()).hexdigest())
+    for folder in sorted(runs.iterdir()):
+        summarised(folder, **({"produced_by": None} if folder.name == "unrecorded" else {}))
+    changed = runs / "changed" / "results.jsonl"
+    changed.write_text(changed.read_text().replace('"correct": true', '"correct": false', 1))
+    (runs / "gone" / "results.jsonl").unlink()
+    text = report.build(runs, questions, facts_dir)
+    second = text[text.index("### Correct, with the questions of known defects left out") :]
+    lines = {
+        line.split("|")[1].strip(): [cell.strip() for cell in line.split("|")[2:-1]]
+        for line in second.splitlines()
+        if line.startswith("| ")
+    }
+    assert lines["Run"] == [
+        "Correct, of every question scored",
+        "Left out",
+        "Correct, with them left out",
+        "Left out by the answer key's id alone",
+        "Correct, with those left out",
+    ]
+    # Of the ten questions scored the first run has six right. Five questions are left
+    # out, one of them unscored, and of the six scored that are left it has four right.
+    # By the answer key's id alone three are left out, and five of eight are right.
+    every = (
+        "5 (phone totals 1, trips cheaper by the cheapest way 2, "
+        "unlisted countries asking a price 1, out of scope listed by hand 1)"
+    )
+    alone = "3 (phone totals 1, trips cheaper by the cheapest way 2)"
+    assert lines["before"] == [
+        "6 of 10 (60.0%)", every, "4 of 6 (66.7%)", alone, "5 of 8 (62.5%)",
+    ]  # fmt: skip
+    assert lines["after"] == [
+        "7 of 10 (70.0%)", every, "5 of 6 (83.3%)", alone, "6 of 8 (75.0%)",
+    ]  # fmt: skip
+    # A held-out run has a figure only by the two rules its questions are picked by, so
+    # that it is never set under every rule beside a development run's. Its question on
+    # an unlisted country stays in.
+    held_out = "2 (phone totals 1, trips cheaper by the cheapest way 1)"
+    assert lines["held-out-before"] == [
+        "4 of 6 (66.7%)", "n/a", "n/a", held_out, "3 of 4 (75.0%)",
+    ]  # fmt: skip
+    assert lines["held-out-after"] == [
+        "4 of 6 (66.7%)", "n/a", "n/a", held_out, "3 of 4 (75.0%)",
+    ]  # fmt: skip
+    # One held-out question among a run's rows is enough, picked or not: the rest are
+    # the first run's, and by the key's id alone the figure is that run's and one more
+    # question, which was answered wrongly.
+    assert lines["mixed"] == ["6 of 11 (54.5%)", "n/a", "n/a", alone, "5 of 9 (55.6%)"]
+    # A run that cannot be matched to the questions picked shows no figure, not a wrong one.
+    for name in ("earlier", "unrecorded", "changed", "gone"):
+        assert lines[name] == ["n/a"] * 5
+    # The first figure is the one the main table shows, which is not changed.
+    main = report.answering(
+        {
+            path.parent.name: json.loads(path.read_text())
+            for path in sorted(runs.glob("*/summary.json"))
+        }
+    )
+    assert main in text and "| 60.0% |" in main
+    assert text.index(main) < text.index(second)
+    assert report.defects.SECOND_FIGURE in second
+    for said in (
+        "with one more listed by hand where every rule is applied",
+        "not from any reply",
+        "sensitivity reading and not a corrected score",
+        "the one the acceptance rule uses. Nothing is decided on this one",
+        "no target of the design is called met on it.",
+        "the only columns with a figure for a run that holds a held-out question",
+        f"the rules pick {every} development questions",
+        "and 2 (phone totals 1, trips cheaper by the cheapest way 1) held-out ones",
+        "- phone totals: The answer key's id starts 'device-total:'.",
+    ):
+        assert said in second
+    assert HELD_OUT_WORDING not in text
+    assert not any(f"k-{number}" in text for number in range(1, 18)) and listed not in text
+    # Of a run's saved rows only each id and mark is held: no question, action or reply.
+    summary = json.loads((runs / "held-out-before" / "summary.json").read_text())
+    made_from = hashlib.sha256(questions.read_bytes()).hexdigest()
+    held = report.saved_rows(runs / "held-out-before", summary, made_from)
+    assert held == [
+        {"id": i, "correct": row["correct"]} for i, row in rows["held-out-before"].items()
+    ]
+    # The command gives the same report.
+    command = ["build_report.py", "--runs", str(runs), "--questions", str(questions)]
+    monkeypatch.setattr(sys, "argv", [*command, "--facts", str(facts_dir)])
+    report.main()
+    assert capsys.readouterr().out == text + "\n"
+    # Where no question can be picked, no run has a second figure, and the report says why.
+    other = tmp_path / "other-facts"
+    other.mkdir()
+    (other / "mobile.yaml").write_text(FACTS.replace("price_pence: 2500", "price_pence: 2600"))
+    for given, why in (
+        ((questions, other), "is not the facts folder"),
+        ((questions.with_name("missing.jsonl"), facts_dir), "the question file was not found"),
+        ((None, None), "the question file was not found"),
+    ):
+        none = report.build(runs, *given)
+        assert main in none and "No question was picked to leave out: " in none
+        assert why in none.split("No question was picked to leave out: ")[1]
+        assert none.count("| n/a | n/a | n/a | n/a | n/a |") == len(lines) - 1
+        # A file or folder is named by its name alone, not by where it is on this machine.
+        assert str(tmp_path) not in none and str(tmp_path.resolve()) not in none
+    assert (
+        "other-facts is not the facts folder generation.jsonl was built from (by manifest.json)"
+        in report.build(runs, questions, other)
+    )
+    # A report of no answering run has no such table.
+    for folder in runs.iterdir():
+        (folder / "summary.json").unlink()
+    assert "known defects" not in report.build(runs, questions, facts_dir)

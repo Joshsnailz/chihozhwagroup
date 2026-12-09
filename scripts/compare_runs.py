@@ -33,6 +33,23 @@ is, by the same tests with the same seed, and written under
 `if_a_hand_off_on_a_decline_counts`. The score a change is decided on is the first one,
 which counts such a hand-off wrong. The second shows how much of a difference rests on
 hand-offs turned into declines, or declines into hand-offs.
+
+`--without-known-defects` gives the whole comparison once more, with the questions left
+out whose answer key or label is known to be wrong, or not the only right answer. They
+are picked by `known_defect_counts.py`, by its rules, from `--facts` and the question
+file at the time, and not from any reply. The comparison is worked out as the first is,
+on the rows that are left, and written last, under `without_known_defects`, with the
+rules, which of them were applied to which split, the commit of the code that picked
+them, and how many of the questions both runs hold each left out. A held-out question
+is picked only by the rules that take nothing but its answer key's id, so a held-out
+comparison is left with those two; `--key-id-rules-alone` picks development questions
+by the same two, for a development figure to set beside a held-out one. With
+`--hand-off-on-a-decline-counts` as well, the block holds that second comparison too,
+on the same rows. The defects were found by reading replies marked wrong, so this is a
+sensitivity reading and not a corrected score. The score a change is decided on is the
+first one, on every question: `decide_changes.py` reads nothing inside the block.
+
+    uv run python scripts/compare_runs.py data/runs/baseline-development data/runs/strict-development --without-known-defects
 """
 
 import argparse
@@ -40,6 +57,7 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
+import known_defect_counts as defects
 import numpy as np
 from scipy.stats import bootstrap, permutation_test
 from statsmodels.stats.contingency_tables import mcnemar
@@ -216,6 +234,82 @@ def with_hand_offs_counted(
     )
 
 
+DEFECTS_LEFT_OUT = (
+    defects.SECOND_FIGURE + " The comparison is the main one's, worked out the same way on "
+    "the rows that are left. `rules_applied` says which rules picked the questions of "
+    "each split: a held-out question is picked only by the rules that take nothing but "
+    "its answer key's id. `picked_at_commit` is the commit of the code that picked them, "
+    "marked where files differ from it. `left_out` counts the questions both runs hold "
+    "that were picked. A p-value at `smallest_grouped_p` is written as below 0.0001, as "
+    "in the main comparison."
+)
+
+
+def without_known_defects(
+    a: dict[str, dict],
+    b: dict[str, dict],
+    keys: dict[str, str] | None,
+    left: dict,
+    hand_offs_too: bool = False,
+    **how: int,
+) -> dict:
+    """The comparison once more, with the questions left out that `left` picks.
+
+    `left` is what `known_defect_counts.to_leave_out` gives. A row is left out by its
+    id, whatever either run did with it, and the rest is worked out as the first
+    comparison is.
+    """
+    picked_by = left["picked_by"]
+    shared = [i for i in a if i in b]
+    held_out = sum(1 for i in shared if i in left["held_out"])
+    if 0 < held_out < len(shared) and len({tuple(n) for n in left["rules_applied"].values()}) > 1:
+        raise SystemExit(
+            "The runs hold questions of both splits, and the two splits are picked by "
+            "different rules, so one figure would mix the two. Give --key-id-rules-alone, "
+            "which picks both splits by the same rules, or compare runs of one split."
+        )
+    kept_a, kept_b = ({i: row for i, row in rows.items() if i not in picked_by} for rows in (a, b))
+    in_both = [
+        i for i in a if i in b and a[i]["correct"] is not None and b[i]["correct"] is not None
+    ]
+    out = [i for i in a if i in b and i in picked_by]
+    scored = [i for i in in_both if i in picked_by]
+    by_rule = {
+        split: {name: sum(1 for i in out if picked_by[i] == (split, name)) for name in names}
+        for split, names in left["rules_applied"].items()
+    }
+    if len(scored) == len(in_both):
+        raise SystemExit(
+            "No question scored in both runs is left once the questions of known defects "
+            "are left out, so there is nothing to compare."
+        )
+    block = (
+        {
+            "read_with": DEFECTS_LEFT_OUT,
+            "rules": left["rules"],
+            "rules_applied": left["rules_applied"],
+            "made_from": left["made_from"],
+            "picked_at_commit": commit(),
+            "picked_in_the_question_file": left["picked"],
+            "left_out": {
+                "questions": len(out),
+                "scored_in_both_runs": len(scored),
+                "by_rule": by_rule,
+            },
+        }
+        | compare(kept_a, kept_b, keys, **how)
+        | {
+            "smallest_grouped_p": SMALLEST_P,
+            "by_what_was_expected": by_what_was_expected(kept_a, kept_b, keys, **how),
+        }
+    )
+    if hand_offs_too:
+        block["if_a_hand_off_on_a_decline_counts"] = with_hand_offs_counted(
+            kept_a, kept_b, keys, **how
+        )
+    return block
+
+
 def coverage(a: dict[str, dict], b: dict[str, dict], questions: Path) -> dict[str, int]:
     """How much of the development set both runs hold, and how much else."""
     development = {
@@ -328,10 +422,39 @@ def main() -> None:
         action="store_true",
         help="compare a second time with a hand-off on a question to decline counted right",
     )
+    parser.add_argument(
+        "--without-known-defects",
+        action="store_true",
+        help="compare once more with the questions left out whose key or label is known to be wrong",
+    )
+    parser.add_argument(
+        "--key-id-rules-alone",
+        action="store_true",
+        help="with --without-known-defects: pick by the answer key's id alone, as for held-out",
+    )
+    parser.add_argument(
+        "--facts",
+        type=data_path,
+        default="facts",
+        help="the facts the question file was built from, for --without-known-defects",
+    )
     args = parser.parse_args()
+    if args.key_id_rules_alone and not args.without_known_defects:
+        raise SystemExit("--key-id-rules-alone says how --without-known-defects picks: give both.")
     a, b = load(args.a), load(args.b)
     records = {"a": produced_by(args.a), "b": produced_by(args.b)}
     keys = answer_keys(records, args.questions, args.one_key)
+    left = None
+    if args.without_known_defects:
+        left = defects.to_leave_out(args.questions, args.facts, args.key_id_rules_alone)
+        # The questions are picked from the file given. Unless the runs are scored by
+        # that file here, it has to be the one they were made from.
+        if not args.one_key and keys["made_from"]["a"] != left["made_from"]["questions"]:
+            raise SystemExit(
+                f"The runs were not made from {args.questions}, so the questions its "
+                "rules pick are not known to be the ones whose key is wrong in the runs. "
+                "Give the runs' own question file as --questions."
+            )
     if args.one_key:
         a, b = scored_by(a, args.questions), scored_by(b, args.questions)
     result = {
@@ -347,6 +470,10 @@ def main() -> None:
     if args.hand_off_on_a_decline_counts:
         result["if_a_hand_off_on_a_decline_counts"] = with_hand_offs_counted(
             a, b, question_keys(args.questions)
+        )
+    if left:
+        result["without_known_defects"] = without_known_defects(
+            a, b, question_keys(args.questions), left, args.hand_off_on_a_decline_counts
         )
     text = json.dumps(result, indent=2) + "\n"
     if args.out:

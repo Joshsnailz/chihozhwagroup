@@ -62,6 +62,8 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A script imports another by its name, as it does when run from the folder.
+pythonpath = ["scripts"]
 markers = ["live: needs a running Ollama server with the chat model pulled"]
 
 [tool.ruff]

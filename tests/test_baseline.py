@@ -1591,6 +1591,51 @@ def test_the_decision_carries_a_record_of_what_it_was_made_from(tmp_path, monkey
         module.main()
 
 
+def test_a_comparison_is_decided_the_same_with_questions_left_out_in_a_block_of_its_own(
+    tmp_path, monkeypatch, capsys
+):
+    module = script("decide_changes")
+    monkeypatch.setattr(module, "commit", lambda: "sss")
+    floor = {"smallest_grouped_p": 2e-05}
+    given = [comparison("x", 0.0004, 0.03, **floor), comparison("worse", 0.0001, -0.03, **floor)]
+    given.append(comparison("y", 0.02, 0.02, **floor))
+
+    def left_out(made: dict) -> dict:
+        """What `compare_runs.py --without-known-defects` adds: a second comparison, which
+        here says the opposite of the first in everything the rule reads."""
+        turned = {
+            "questions": 3327,
+            "grouped_sign_flip_p": 1.0 if made["grouped_sign_flip_p"] < 0.01 else 2e-05,
+            "difference_b_minus_a": -made["difference_b_minus_a"],
+            "difference_95_interval": [-0.5, 0.5],
+            "smallest_grouped_p": 0.5,
+            "covers": {"development_questions": 1, "of": 3500, "other_questions": 9},
+            "runs": {"a": "another", "b": "other"},
+            "run_records": {"a": None, "b": None},
+        }
+        return made | {"without_known_defects": turned}
+
+    with_block = [left_out(made) for made in given]
+    decided = module.decide(given, module.PLANNED, "sss")
+    assert module.decide(with_block, module.PLANNED, "sss") == decided
+    assert [made["accepted"] for made in decided.values()] == [True, False, False]
+    # The same through the command: nothing differs but the hash of each file read.
+    results = []
+    for name, comparisons in (("plain", given), ("with-block", with_block)):
+        (tmp_path / name).mkdir()
+        files = []
+        for made in comparisons:
+            files.append(tmp_path / name / f"compare-{made['runs']['b']}.json")
+            files[-1].write_text(json.dumps(made))
+        monkeypatch.setattr(sys, "argv", ["decide_changes.py", *map(str, files)])
+        module.main()
+        results.append(json.loads(capsys.readouterr().out))
+    hashes = [[file.pop("sha256") for file in r["record"]["comparisons"]] for r in results]
+    assert results[0] == results[1]
+    assert all(one != other for one, other in zip(*hashes, strict=True))
+    assert results[1]["record"]["p_values"]["smallest_grouped_p"] == [2e-05]
+
+
 def test_each_step_of_the_correction_is_passed_as_the_adjusted_p_value_says():
     module = script("decide_changes")
 

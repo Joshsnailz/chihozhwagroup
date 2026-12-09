@@ -4,12 +4,23 @@ Every figure comes from a `summary.json` that a run wrote. Nothing is typed in b
 and a run that is missing is left out, not estimated.
 
     uv run python scripts/build_report.py --runs data/runs --out data/report.md
+
+One table is worked out here, from each answering run's saved rows: the share correct
+given a second time, with the questions left out whose answer key or label is known to
+be wrong. `known_defect_counts.py` picks them, by its rules, from `--facts` and
+`--questions` as they are when the report is built. A run made from another question
+file than that one shows no figure there, since the questions picked would not be
+known to be its own. The first figure, on every question, stays the headline.
 """
 
 import argparse
 import json
+from collections import Counter
 from pathlib import Path
 
+import known_defect_counts as defects
+
+from chihozhwagroup.baseline import rate
 from chihozhwagroup.config import data_path
 
 
@@ -210,6 +221,116 @@ def answering(runs: dict[str, dict]) -> str:
     return "## Answering from the knowledge base\n\n" + table(header, lines) + note
 
 
+def correct_of(rows: list[dict]) -> str:
+    """Correct by rule as a count of the rows scored, and a share of them."""
+    marks = [row["correct"] for row in rows if row["correct"] is not None]
+    if not marks:
+        return "n/a"
+    return f"{sum(1 for mark in marks if mark):,} of {len(marks):,} ({percent(rate(marks))})"
+
+
+def saved_rows(folder: Path, summary: dict, picked_in: str) -> list[dict] | None:
+    """A run's saved rows, where a figure with questions left out can be made from them.
+
+    The run has to be made from the question file the questions were picked in, and the
+    rows have to be the ones its summary was made from: as many, with the same share
+    correct. Each row is cut to its id and its mark as it is read, which is all a figure
+    takes, so that no question or reply is held.
+    """
+    made_from = (summary.get("produced_by") or {}).get("inputs", {}).get("questions")
+    file = folder / "results.jsonl"
+    if made_from != picked_in or not file.exists():
+        return None
+    lines = filter(str.strip, file.read_text(encoding="utf-8").splitlines())
+    rows = [{"id": row["id"], "correct": row["correct"]} for row in map(json.loads, lines)]
+    every = summary["all"]
+    same = (
+        len(rows) == every["questions"] and rate([r["correct"] for r in rows]) == every["correct"]
+    )
+    return rows if same else None
+
+
+def picked(counts: dict[str, int]) -> str:
+    """A count of questions picked, with the count by each rule that picked any."""
+    by_rule = ", ".join(f"{name.replace('_', ' ')} {n}" for name, n in counts.items() if n)
+    return f"{sum(counts.values())}" + (f" ({by_rule})" if by_rule else "")
+
+
+def without(rows: list[dict], left: dict) -> list[str]:
+    """How many of a run's rows are left out, by rule, and the share correct of the rest."""
+    picked_by = left["picked_by"]
+    out = Counter(picked_by[row["id"]][1] for row in rows if row["id"] in picked_by)
+    kept = [row for row in rows if row["id"] not in picked_by]
+    return [picked({name: out[name] for name in left["rules"]}), correct_of(kept)]
+
+
+def leave_outs(questions: Path | None, facts: Path | None) -> dict[str, dict] | str:
+    """The questions to leave out by every rule and by the answer key's id alone, or
+    why none could be picked. The reason names a file or folder by its name alone: the
+    report is read elsewhere, where the path to it says nothing."""
+    if questions is None or facts is None or not questions.exists():
+        return "the question file was not found"
+    try:
+        return {
+            "every_rule": defects.to_leave_out(questions, facts),
+            "key_id_alone": defects.to_leave_out(questions, facts, by_key_id_alone=True),
+        }
+    except SystemExit as stop:
+        reason = str(stop)
+        given = {questions.with_name("manifest.json"), questions, facts}
+        named = {path for path in given | {p.resolve() for p in given} if path.name}
+        # The longest first, so that a folder's path is not cut out of a file's inside it.
+        for path in sorted(named, key=lambda p: -len(str(p))):
+            reason = reason.replace(str(path), path.name)
+        return reason
+
+
+def known_defects_left_out(
+    runs_dir: Path, runs: dict[str, dict], left: dict[str, dict] | str
+) -> str:
+    """Correct by rule for each answering run, as it stands and with questions left out."""
+    header = ["Run", "Correct, of every question scored", "Left out"]
+    header += ["Correct, with them left out", "Left out by the answer key's id alone"]
+    header += ["Correct, with those left out"]
+    title = "### Correct, with the questions of known defects left out\n\n"
+    if isinstance(left, str):
+        lines = [[name] + ["n/a"] * 5 for name in runs]
+        return title + table(header, lines) + f"\nNo question was picked to leave out: {left}\n"
+    every, by_key_id = left["every_rule"], left["key_id_alone"]
+    lines = []
+    for name, summary in runs.items():
+        rows = saved_rows(runs_dir / name, summary, every["made_from"]["questions"])
+        if rows is None:
+            lines.append([name] + ["n/a"] * 5)
+            continue
+        # A held-out question is picked by fewer rules, so a run that holds one has no
+        # figure to set under every rule beside a development run's.
+        held_out = any(row["id"] in every["held_out"] for row in rows)
+        by_every = ["n/a", "n/a"] if held_out else without(rows, every)
+        lines.append([name, correct_of(rows), *by_every, *without(rows, by_key_id)])
+    rules = "".join(
+        f"- {name.replace('_', ' ')}: {rule}\n" for name, rule in every["rules"].items()
+    )
+    alone = " and ".join(name.replace("_", " ") for name in by_key_id["rules"])
+    note = (
+        f"\n{defects.SECOND_FIGURE}\n"
+        "\nThe rules, each with what it picks:\n\n" + rules + "\nA development question is "
+        "picked by any of them. A held-out question is picked only by the rules that take "
+        f"nothing but its answer key's id ({alone}). The last two columns pick development "
+        "questions by those alone as well, so that a development figure can be set beside "
+        "a held-out one, and they are the only columns with a figure for a run that holds "
+        "a held-out question: the two before them show n/a for it, since its questions "
+        "were not picked by every rule. In the question file the rules pick "
+        f"{picked(every['picked']['development'])} development questions and "
+        f"{picked(every['picked']['held_out'])} held-out ones. Left out is the count among "
+        "each run's own rows, scored or not, and each share is of the rows scored. A run "
+        "shows n/a in every column where it was not made from the question file the "
+        "questions were picked in, or where its saved rows are not the ones its summary "
+        "was made from.\n"
+    )
+    return title + table(header, lines) + note
+
+
 def interval(counted: dict) -> str:
     if "interval_95" not in counted:
         return ""
@@ -399,7 +520,7 @@ def adversarial(name: str, summary: dict) -> str:
     return "\n".join(parts) + "\n" + "\n".join(f"- {r}" for r in reading) + "\n"
 
 
-def build(runs_dir: Path) -> str:
+def build(runs_dir: Path, questions: Path | None = None, facts: Path | None = None) -> str:
     found = {
         path.parent.name: json.loads(path.read_text(encoding="utf-8"))
         for path in sorted(runs_dir.glob("*/summary.json"))
@@ -408,6 +529,7 @@ def build(runs_dir: Path) -> str:
     answers = {n: s for n, s in found.items() if "questions" in s.get("all", {})}
     if answers:
         parts.append(answering(answers))
+        parts.append(known_defects_left_out(runs_dir, answers, leave_outs(questions, facts)))
     left_out = []
     for name, summary in found.items():
         if "tasks" in summary.get("all", {}):
@@ -434,9 +556,11 @@ def build(runs_dir: Path) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--runs", type=data_path, default="data/runs")
+    parser.add_argument("--questions", type=data_path, default="data/questions/generation.jsonl")
+    parser.add_argument("--facts", type=data_path, default="facts")
     parser.add_argument("--out", type=data_path)
     args = parser.parse_args()
-    report = build(args.runs)
+    report = build(args.runs, args.questions, args.facts)
     if args.out:
         args.out.write_text(report, encoding="utf-8")
     print(report)

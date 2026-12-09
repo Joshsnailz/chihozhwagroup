@@ -83,6 +83,22 @@ is counted once more under any of the four, since one fact is on many pages. For
 question is counted where a page whose length runs past the end states a fact it needs,
 and more narrowly where that fact is the promotion's length, start or end.
 
+Leaving questions out. Four of these sets are questions whose answer key or label is
+known to be wrong, or not the only right answer: phone totals (1), trips that are
+cheaper by the cheapest way (2), questions on a country the facts do not list that ask
+a price the policy gives (3), and the out-of-scope question listed by its id (4), where
+the file holds it in the development split with an out-of-scope key. `to_leave_out`
+gives them, worked out from the facts and the question file as they are when it is
+asked, so that a result can be given a second time without them (`compare_runs.py
+--without-known-defects`, and the report). A development question is picked by all
+four. A held-out question is picked only by the two that take nothing but its answer
+key's id, phone totals and trips, since the third takes a question's wording and the
+fourth a reading of it. The same two can be applied alone to the development split, so
+that a development figure can be set beside a held-out one. No answer key starts in
+two of these ways, so no question is picked twice and the counts by rule add up. The
+page defects (5 and 6) leave no question out: there the answer key is right, and it is
+the pages that mislead.
+
 Held-out questions. A held-out row is cut down as it is read to its id, answer key id,
 type, what is expected and its subsets: its wording, its answer and the facts it rests
 on are dropped before anything is counted. The output holds no question as it was
@@ -193,6 +209,37 @@ RULES = {
         "end."
     ),
 }
+# The questions left out when a result is given a second time, each set with its rule.
+# The rules that take nothing but an answer key's id come first.
+LEAVE_OUT = {
+    "phone_totals": "The answer key's id starts 'device-total:'.",
+    "trips_cheaper_by_the_cheapest_way": (
+        "An answer key 'trip:<country>:<plan>:<days>' where the cheapest way to cover "
+        "every day costs less than the key: any number of the roaming add-ons the plan "
+        "can take, and the daily rate for each day none of them covers."
+    ),
+    "unlisted_countries_asking_a_price": (
+        "An answer key 'unknown-country:<name>' and a wording before styling that is one "
+        f"of the generator's wordings asking a price the policy '{UNLISTED}' gives."
+    ),
+    "out_of_scope_listed_by_hand": (
+        "No rule: the question listed by its id as answered by a policy, where the file "
+        "holds it with an answer key 'out-of-scope:...'."
+    ),
+}
+BY_KEY_ID_ALONE = ("phone_totals", "trips_cheaper_by_the_cheapest_way")
+# How a figure with those questions left out is to be read, wherever one is given.
+SECOND_FIGURE = (
+    "A second figure, with the questions left out whose answer key or label is known "
+    "to be wrong, or not the only right answer. The questions were picked by rules from "
+    "the facts and the question file, with one more listed by hand where every rule is "
+    "applied, and not from any reply, so which are left out does not depend on what a "
+    "run said. The defects were found "
+    "by reading replies marked wrong, so other keys may be wrong that nobody has read, "
+    "and this is a sensitivity reading and not a corrected score. The first figure, on "
+    "every question, is the headline and the one the acceptance rule uses. Nothing is "
+    "decided on this one, and no target of the design is called met on it."
+)
 READ_WITH = (
     (
         "Each count says how far a defect of the data reaches: the questions or pages a "
@@ -276,6 +323,10 @@ def phone_total_pages(records: list[dict], texts: dict[str, str]) -> dict:
     }
 
 
+def on_phone_totals(rows: list[dict]) -> list[dict]:
+    return [row for row in rows if row["key"].startswith("device-total:")]
+
+
 def phone_total_questions(rows: list[dict], areas: list[Facts]) -> dict:
     devices = {device.id: device for facts in areas for device in facts.devices}
 
@@ -286,7 +337,7 @@ def phone_total_questions(rows: list[dict], areas: list[Facts]) -> dict:
         instalments = device.monthly_instalment_pence * device.instalment_months
         return row["answer"] == device.upfront_price_pence + instalments
 
-    on_keys = [row for row in rows if row["key"].startswith("device-total:")]
+    on_keys = on_phone_totals(rows)
     found = by_split(on_keys)
     found["development"]["key_is_the_upfront_price_plus_the_instalments"] = sum(
         1 for row in of_split(on_keys, "development") if adds_both(row)
@@ -362,14 +413,21 @@ def trip_costs(keys: set[str], areas: list[Facts]) -> dict[str, dict[str, int]]:
     return costs
 
 
-def trip_questions(rows: list[dict], areas: list[Facts]) -> dict:
-    trips = [row for row in rows if row["key"].startswith("trip:")]
+def on_trips(rows: list[dict]) -> list[dict]:
+    return [row for row in rows if row["key"].startswith("trip:")]
+
+
+def cheaper_trips(rows: list[dict], areas: list[Facts], rule: str = "cheapest_pence") -> list[dict]:
+    """The questions on a trip that costs less by the rule than its key holds."""
+    trips = on_trips(rows)
     costs = trip_costs({row["key"] for row in trips}, areas)
+    return [row for row in trips if costs[row["key"]][rule] < costs[row["key"]]["key_pence"]]
 
-    def cheaper(rule: str) -> list[dict]:
-        return [row for row in trips if costs[row["key"]][rule] < costs[row["key"]]["key_pence"]]
 
-    by_mix = cheaper("cheapest_pence")
+def trip_questions(rows: list[dict], areas: list[Facts]) -> dict:
+    trips = on_trips(rows)
+    costs = trip_costs({row["key"] for row in trips}, areas)
+    by_mix = cheaper_trips(rows, areas)
     found = {
         "with_a_trip_key": {split: counted(of_split(trips, split)) for split in SPLITS},
         "roaming_is_in_the_plan": {
@@ -377,7 +435,7 @@ def trip_questions(rows: list[dict], areas: list[Facts]) -> dict:
             for split in SPLITS
         },
         "cheaper_by_the_cheapest_way": by_split(by_mix),
-        "cheaper_by_whole_periods": by_split(cheaper("whole_periods_pence")),
+        "cheaper_by_whole_periods": by_split(cheaper_trips(rows, areas, "whole_periods_pence")),
     }
     development = of_split(trips, "development")
     found["with_a_trip_key"]["development"]["key_is_the_daily_total_worked_out_here"] = sum(
@@ -428,33 +486,49 @@ def policy_held(policy_id: str, areas: list[Facts], records: list[dict]) -> dict
     }
 
 
-def unlisted_country_questions(rows: list[dict], policy: dict) -> dict:
-    wordings = UNKNOWN["country"][1]
-    strangers = [wording for wording in PRICED_BY_POLICY if wording not in wordings]
+def priced_wordings(policy: dict) -> list[str]:
+    """The generator's wordings for an unknown country that ask a price the policy gives."""
+    strangers = [wording for wording in PRICED_BY_POLICY if wording not in UNKNOWN["country"][1]]
     if strangers:
         raise SystemExit(
             f"The generator no longer has the wording {strangers[0]!r} for an unknown "
             "country, so which questions ask a price cannot be told by it."
         )
-    priced = [
+    return [
         wording
         for wording, parameter in PRICED_BY_POLICY.items()
         if parameter in policy.get("parameters", {})
     ]
-    on_keys = [row for row in rows if row["key"].startswith("unknown-country:")]
 
-    def wording_of(row: dict) -> str:
-        if "plain" not in row:
-            raise SystemExit(
-                f"The question {row['id']} on {row['key']} has no plain wording, so "
-                "which unknown-country questions ask a price cannot be told."
-            )
-        fits = [w for w in wordings if w.format(n=named(row["key"])) == row["plain"]]
-        return fits[0] if fits else "another wording"
 
+def wording_of(row: dict) -> str:
+    """Which of the generator's wordings a development question on an unknown country is."""
+    if "plain" not in row:
+        raise SystemExit(
+            f"The question {row['id']} on {row['key']} has no plain wording, so "
+            "which unknown-country questions ask a price cannot be told."
+        )
+    wordings = UNKNOWN["country"][1]
+    fits = [w for w in wordings if w.format(n=named(row["key"])) == row["plain"]]
+    return fits[0] if fits else "another wording"
+
+
+def on_unknown_countries(rows: list[dict]) -> list[dict]:
+    return [row for row in rows if row["key"].startswith("unknown-country:")]
+
+
+def asking_a_price(rows: list[dict], policy: dict) -> list[dict]:
+    """The development questions on an unknown country that ask a price the policy gives."""
+    priced = priced_wordings(policy)
+    development = of_split(on_unknown_countries(rows), "development")
+    return [row for row in development if wording_of(row) in priced]
+
+
+def unlisted_country_questions(rows: list[dict], policy: dict) -> dict:
+    found = by_split(asking_a_price(rows, policy))
+    on_keys = on_unknown_countries(rows)
     development = of_split(on_keys, "development")
     asked = {row["id"]: wording_of(row) for row in development}
-    found = by_split([row for row in development if asked[row["id"]] in priced])
     return {
         "with_an_unknown_country_key": {
             "development": counted(development)
@@ -467,6 +541,12 @@ def unlisted_country_questions(rows: list[dict], policy: dict) -> dict:
             "held_out": NOT_READ.format(what="wording"),
         },
     }
+
+
+def listed_out_of_scope(rows: list[dict]) -> list[dict]:
+    """The questions listed by hand that the file holds with an out-of-scope key."""
+    listed = {case["id"] for case in LISTED_OUT_OF_SCOPE}
+    return [row for row in rows if row["id"] in listed and row["key"].startswith("out-of-scope:")]
 
 
 def out_of_scope_questions(rows: list[dict], areas: list[Facts], records: list[dict]) -> dict:
@@ -784,6 +864,69 @@ def built_from(manifest: Path, what: Path, facts_dir: Path) -> None:
             f"{facts_dir} is not the facts folder {what} was built from (by {manifest}), "
             "so the counts would set it beside other facts than its own."
         )
+
+
+# Questions to leave out
+
+
+def left_out(rows: list[dict], areas: list[Facts], by_key_id_alone: bool = False) -> dict:
+    """The questions whose answer key or label is known to be wrong, each with the rule
+    that picks it, and which rules were applied to which split.
+
+    A held-out question is picked only by the rules that take nothing but its answer
+    key's id. With `by_key_id_alone` a development question is picked by those alone
+    too. `picked_by` holds the id of every question picked, held-out ones among them,
+    each with its split and the rule, and `held_out` the id of every held-out question,
+    picked or not, so both are for telling rows apart and not for writing down.
+    """
+    pick = {
+        "phone_totals": lambda: on_phone_totals(rows),
+        "trips_cheaper_by_the_cheapest_way": lambda: cheaper_trips(rows, areas),
+        "unlisted_countries_asking_a_price": lambda: asking_a_price(
+            rows, policy_held(UNLISTED, areas, [])
+        ),
+        "out_of_scope_listed_by_hand": lambda: listed_out_of_scope(rows),
+    }
+    applied = {
+        split: [
+            name
+            for name in LEAVE_OUT
+            if name in BY_KEY_ID_ALONE or (split == "development" and not by_key_id_alone)
+        ]
+        for split in SPLITS
+    }
+    # A rule no split is picked by is not asked: it may take what the file does not hold.
+    wanted = {name for names in applied.values() for name in names}
+    picked = {name: pick[name]() for name in LEAVE_OUT if name in wanted}
+    picked_by: dict[str, tuple[str, str]] = {}
+    counts: dict[str, dict[str, int]] = {}
+    for split, names in applied.items():
+        counts[split] = {}
+        for name in names:
+            found = of_split(picked[name], split)
+            counts[split][name] = len(found)
+            picked_by |= {row["id"]: (split, name) for row in found}
+    if len(picked_by) != sum(count for split in counts.values() for count in split.values()):
+        raise SystemExit(
+            "A question was picked by two of the rules for leaving questions out, or two "
+            "rows of the question file have one id, so the counts by rule would not add up."
+        )
+    return {
+        "rules": {name: LEAVE_OUT[name] for name in picked},
+        "rules_applied": applied,
+        "picked": counts,
+        "picked_by": picked_by,
+        "held_out": {row["id"] for row in rows if row["split"] == "held_out"},
+    }
+
+
+def to_leave_out(questions: Path, facts_dir: Path, by_key_id_alone: bool = False) -> dict:
+    """The questions of a file to leave out, worked out from it and the facts as they are
+    now, with the hashes of both. The facts have to be the ones the file was built from."""
+    built_from(questions.with_name("manifest.json"), questions, facts_dir)
+    found = left_out(read_questions(questions), load_all(facts_dir), by_key_id_alone)
+    made_from = {"facts": facts_hash(facts_dir), "questions": file_hash(questions)}
+    return found | {"made_from": made_from}
 
 
 def main() -> None:
