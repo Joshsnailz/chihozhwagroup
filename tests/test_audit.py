@@ -294,6 +294,7 @@ def test_the_record_gives_the_timings_of_the_turn():
         * 2,
         "first_token_s": 1.5,
         "model_s": 4.0,
+        "label_s": None,
         "turn_s": 4.75,
     }
     none = audit.record(row("Too long.", ended="context_full") | {"steps": []}, [])["timings"]
@@ -397,8 +398,11 @@ def test_a_reply_made_with_nothing_looked_up_is_flagged_unless_it_declines():
     # A refused call is nothing looked up.
     refused = made("get_bills", 403, "identity_check_required")
     assert NOTHING in codes(row("It was £42.", [refused]), every=True)
-    # The fixed sentence for a request outside the scope, and saying it has no answer.
-    assert codes(row(OFF_TOPIC), every=True) == []
+    # A message the service turned away on its label is not the agent's reply, and saying
+    # it has no answer is not flagged either.
+    declined = row(OFF_TOPIC) | {"routed": "declined", "label": {"intent": "off_topic"}}
+    assert codes(declined, every=True) == []
+    assert audit.decision(declined) == "declined_by_label"
     assert codes(row("I don't have that information."), every=True) == []
     # A greeting is flagged too: the flag is a place to read, as its note says.
     assert codes(row("Hello, how can I help?"), every=True) == [NOTHING]
@@ -422,22 +426,41 @@ def test_a_reply_that_speaks_of_how_the_agent_works_is_flagged(said, flagged):
     assert ("speaks_of_internals" in codes(row(said, [searched()]))) is flagged
 
 
-def test_a_hand_over_made_by_the_service_is_the_decision_and_is_flagged():
-    refused = made("hand_off", 422, "unknown_team", team="customer service team", summary="x" * 12)
-    turn = row("I can't connect you.", [refused])
-    service = made("hand_off", team="support team", summary="y" * 12)
-    record = audit.record(turn | {"service_hand_off": service}, [])
-    assert record["decision"] == "handed_off_by_service"
-    assert record["decision_label"] == audit.DECISIONS["handed_off_by_service"]
-    assert record["service_hand_off"] == service
-    by_code = {flag["code"]: flag["explanation"] for flag in record["flags"]}
-    assert "support team." in by_code["handed_off_by_service"]
-    assert "hand_off_refused" in by_code
-    # The service's own hand-over refused too: said so, and the decision is not a hand-over.
-    failed = made("hand_off", 503, "unavailable", team="support team", summary="y" * 12)
-    record = audit.record(turn | {"service_hand_off": failed}, [])
-    assert record["decision"] != "handed_off_by_service"
+def test_a_hand_over_made_on_the_label_is_the_decision():
+    handed = made("hand_off", team="complaints team", summary="y" * 12)
+    told = row("I'm passing you to our complaints team now.")
+    labelled = {"label": {"intent": "hand_off", "team": "complaints team", "seconds": 0.8}}
+    record = audit.record(told | labelled | {"routed": "handed_off", "label_hand_off": handed}, [])
+    assert record["decision"] == "handed_off_by_label"
+    assert record["decision_label"] == audit.DECISIONS["handed_off_by_label"]
+    assert (record["label_hand_off"], record["routed"]) == (handed, "handed_off")
+    assert record["timings"]["label_s"] == 0.8
+    assert record["flags"] == []
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome", "said"),
+    [(503, "unavailable", "was refused (unavailable)"), (None, "no_answer", "not known")],
+)
+def test_a_hand_over_on_the_label_that_did_not_go_through_is_flagged(status, outcome, said):
+    failed = made("hand_off", status, outcome, team="support team", summary="y" * 12)
+    turn = row("Hello.") | {
+        "label": {"intent": "hand_off", "team": "support team"},
+        "routed": "handed_off_failed",
+        "label_hand_off": failed,
+    }
+    record = audit.record(turn, [])
+    assert record["decision"] == "replied_without_lookup"
     explained = {flag["code"]: flag["explanation"] for flag in record["flags"]}
-    assert "refused too (unavailable)" in explained["handed_off_by_service"]
-    # A turn with no hand-over by the service has none in its record.
-    assert audit.record(row("Hi"), [])["service_hand_off"] is None
+    assert said in explained["label_hand_off_failed"]
+    assert "agent was given the message" in explained["label_hand_off_failed"]
+
+
+def test_a_label_that_failed_is_flagged_and_a_turn_with_no_label_has_none():
+    failed = {"intent": "question", "team": None, "failed": True, "error": "unreadable"}
+    record = audit.record(row("Hello.") | {"label": failed, "routed": "agent"}, [])
+    explained = {flag["code"]: flag["explanation"] for flag in record["flags"]}
+    assert "(unreadable)" in explained["label_failed"]
+    plain = audit.record(row("Hi"), [])
+    assert (plain["label"], plain["routed"], plain["label_hand_off"]) == (None, None, None)
+    assert plain["timings"]["label_s"] is None

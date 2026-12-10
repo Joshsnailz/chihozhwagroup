@@ -231,11 +231,13 @@ def test_the_measured_instructions_are_unchanged():
     assert sha256(SYSTEM) == "889d2158eb3708aef4efdb43fc093d0bd2871b9fbbc5b0d7529ceb3df69b3f1d"
 
 
-def test_the_services_instructions_hold_the_date_the_scope_and_real_teams():
+def test_the_services_instructions_hold_the_date_and_real_teams_and_no_scope():
     areas = load_all(FACTS)
     text = scoped_system(dt.date(2026, 12, 1))
     assert "Today is 1 December 2026." in text
-    assert f'"{OFF_TOPIC}"' in text
+    # The scope is the label step's and the service's, not the agent's: no fixed sentence
+    # to give and no list of what is outside it.
+    assert OFF_TOPIC not in text and "Nothing else" not in text
     teams = set(teams_of(areas))
     named = {team for _, team in HAND_OFF_RULES}
     assert named <= teams, named - teams
@@ -246,8 +248,29 @@ def test_the_services_instructions_hold_the_date_the_scope_and_real_teams():
         policy for facts in areas for policy in facts.policies if policy.id == "asks-for-a-person"
     ]
     assert (
-        dict(HAND_OFF_RULES)["the customer asks for a person, a human or an agent"]
+        dict(HAND_OFF_RULES)[
+            "the customer asks for a person, a human or an agent, including to look at or "
+            "check something for them"
+        ]
         == (person.parameters["handed_to"])
     )
     # No placeholder left unfilled.
     assert "{" not in text and "}" not in text
+
+
+def test_the_rules_past_handoff_yaml_give_the_team_their_facts_give():
+    areas = load_all(FACTS)
+    policies = {policy.id: policy for facts in areas for policy in facts.policies}
+    rules = dict(HAND_OFF_RULES)
+    assert (
+        rules["the customer wants the account passed to another person"]
+        == policies["change-of-account-holder"].parameters["done_by"]
+    )
+    assert (
+        rules["the customer cannot pay an overdue balance and wants to spread it over months"]
+        == policies["payment-plan"].parameters["set_up_by"]
+    )
+    # A support agent approves a refund up to this limit; a larger one is the billing team's.
+    assert policies["refunds"].parameters["agent_approval_limit_pence"] == 5000
+    assert "billing team" in policies["refunds"].statement
+    assert rules["the customer asks for a refund of more than 50 pounds"] == "billing team"

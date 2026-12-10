@@ -30,21 +30,30 @@ it by pointing a name of its own at this machine. The id must be in the mock dat
 three wrong guesses at it lock that customer until they pass it or are unlocked, so an
 unauthenticated caller could lock a customer out.
 
-The agent runs under the service's own instructions (`agent.scoped_system`): today's
-date, a scope with a fixed sentence for anything outside it, and the hand-over rules of
-`facts/handoff.yaml`. The hand-off tool is shown with the teams the API knows as a fixed
-choice. A turn that ends with a hand-over the API refused and none it accepted is handed
-over by the service itself, where the customer's own message asks for something a team
-takes (`team_asked_for`, a pattern), to that team, and the customer is told so in a fixed
-sentence: the model cannot leave a customer who asked for a person with no one. The audit
-says when the service did this and keeps what the model had written. A limit, stated: a
-hand-off the model was talked into by text planted in a document or ticket is turned into
-a real one when the customer's message also matches the pattern. The team comes from
-the customer's message, never from the planted text; the hand-over changes none of the
-customer's services, and its summary passes on up to three of their messages.
-`--as-measured` runs the agent as the task and adversarial
-runs measured it instead: their instructions, the tool as the API gives it, and no
-hand-over by the service.
+Each customer message is labelled before the agent sees it (`intent.py`): a question,
+an account matter, a hand-over and to which team, a greeting, or outside the service's
+scope. Code acts on the label. A message outside the scope is answered with a fixed
+sentence (`agent.OFF_TOPIC`) and the agent is not called. A hand-over is made by the
+service to the label's team, with the customer's last messages as its summary, and the
+customer is told so in a fixed sentence; where the API refuses it or does not answer, the
+message goes to the agent after all, and the audit says so. Everything else goes to the
+agent, under the service's own instructions (`agent.scoped_system`: today's date and the
+hand-over rules of `agent.HAND_OFF_RULES`, from `facts/`, for a hand-over the agent makes itself in the
+middle of a conversation), with the teams the API knows given to the hand-off tool as a
+fixed choice. The label's own model call has a client of its own (`--label-url` for its
+server), so that on a server with two slots it keeps a cache slot of its own. A label
+that cannot be read sends the message to the agent: a fault in the label step never
+turns a customer away. A limit, stated: the label is a model's reading of the message,
+and the customer can word a message to get the label they want; the label decides only
+whether the agent is asked, and the hand-over it can cause changes none of the
+customer's services. Two more limits: the labeller sees the customer's messages and
+not the agent's, so a "yes please" to the agent's offer to pass the customer on is
+labelled without the offer in view and goes to the agent; and where the service's
+hand-over gets no answer and the agent then fails too, the turn is rolled back with its
+record, so the attempt is not in the audit and a repeated message is labelled and handed
+over again. `--as-measured` runs the agent as the task and adversarial runs
+measured it instead: their instructions, the tool as the API gives it, no label and no
+routing.
 
 `--show-test-customer` is for testing by hand and for nothing else. It opens a route that
 gives the details the identity check asks for, so that a person playing the customer
@@ -60,7 +69,6 @@ import argparse
 import datetime as dt
 import json
 import os
-import re
 import secrets
 import threading
 import time
@@ -77,11 +85,12 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from chihozhwagroup import audit, provenance
+from chihozhwagroup import audit, intent, provenance
 from chihozhwagroup.agent import (
     MAX_REPLY_TOKENS,
     MAX_STEPS,
     NUM_CTX,
+    OFF_TOPIC,
     SEARCH,
     SYSTEM,
     THINKING,
@@ -89,6 +98,7 @@ from chihozhwagroup.agent import (
     Agent,
     ApiBackend,
     Http,
+    Turn,
     scoped_system,
 )
 from chihozhwagroup.api import teams_of
@@ -117,51 +127,6 @@ OUTCOME_UNKNOWN = (
 INVENTED = "Test harness. Customer details are invented."
 # The names a request may address the service by: this machine's, and no other.
 LOCAL_HOSTS = ("127.0.0.1", "localhost")
-# When the agent's own hand-over was refused, the service hands over only if the
-# customer's own message asks for something that `facts/handoff.yaml` hands to a team,
-# and to that team; the first that matches. Text planted in a document or a ticket can
-# make the model call hand_off, but cannot write the customer's message. These are
-# patterns: a request worded otherwise is left as the agent left it, and flagged. They
-# were written alongside the regression conversations, so the handed_to check there
-# passes whenever the model tried any hand-off; handed_to_by_agent is the one to read.
-ASKED_FOR = (
-    (
-        re.compile(
-            r"\b(passed away|(he|she|they|husband|wife|partner|mum|mom|dad|father|mother|son|"
-            r"daughter) (has |have )?died|bereave\w*|funeral|(I'?m|I am) seriously ill|"
-            r"terminal(ly)? ill|can'?t afford|cannot afford|lost my job|in debt|"
-            r"(I'?m|I am|I feel|I don'?t feel) (not )?(un)?safe|in danger)\b",
-            re.IGNORECASE,
-        ),
-        "customer care team",
-    ),
-    (re.compile(r"\bcomplain(t|ts|ing)?\b", re.IGNORECASE), "complaints team"),
-    (
-        re.compile(
-            r"\bcancel(l?ing)? (my|the|our) (broadband|contract|account|plan|line|service|"
-            r"fibre|phone|mobile|sim)|\b(want|like|need) to cancel\b|\bcancellation\b",
-            re.IGNORECASE,
-        ),
-        "account team",
-    ),
-    (
-        re.compile(
-            r"\b(legal|lawyer|solicitor|business account|personal data|data you hold|"
-            r"subject access)\b",
-            re.IGNORECASE,
-        ),
-        "support team",
-    ),
-    (
-        re.compile(
-            r"\b(a human|a humen|real person|a person|an agent|an advis[eo]r|operator|"
-            r"member of staff|(a|your|the) manager|(speak|spek|talk) (to|with) (someone|"
-            r"somebody|a human|a humen|a person|an agent|staff|a manager))\b",
-            re.IGNORECASE,
-        ),
-        "support team",
-    ),
-)
 # How many of the customer's messages, and how much of them, the service's hand-over
 # passes on as its summary.
 SUMMARY_MESSAGES = 3
@@ -175,11 +140,6 @@ def today_of(areas: list[Any]) -> dt.date:
     if len(dates) != 1:
         raise SystemExit(f"The facts files are as of different days: {sorted(dates)}.")
     return dates.pop()
-
-
-def team_asked_for(message: str) -> str | None:
-    """The team the customer's own message asks for, by pattern, or None."""
-    return next((team for pattern, team in ASKED_FOR if pattern.search(message)), None)
 
 
 def handed_over(team: str) -> str:
@@ -256,8 +216,11 @@ def session_settings(
     tools: list[ToolSpec],
     system: str = SYSTEM,
     guarded: bool = False,
+    labeller: OllamaClient | None = None,
+    teams: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """What every turn of a session is made under, under the names the run records use."""
+    """What every turn of a session is made under, under the names the run records use.
+    `labeller` is the client each message is labelled with, where one is."""
     made: dict[str, Any] = {
         "retriever": retriever_name,
         "num_ctx": client.num_ctx,
@@ -270,11 +233,14 @@ def session_settings(
         # The two texts every turn is run under: the instructions, and the tools as the
         # model is shown them.
         "system_prompt_sha256": sha256(system),
-        # The service's own instructions, the teams as a fixed choice and its hand-over
-        # when the agent's was refused; or none of these (`--as-measured`).
+        # The service's own instructions, the teams as a fixed choice and each message
+        # labelled and routed on its label; or none of these (`--as-measured`).
         "instructions": "service" if guarded else "as measured",
         "tools_block_sha256": sha256(render_tools_block(tools)),
+        "labelled": labeller is not None,
     }
+    if labeller is not None:
+        made |= intent.settings(labeller, teams or intent.TEAMS)
     reranker = getattr(retriever, "reranker", None)
     if reranker:
         made |= {
@@ -321,6 +287,7 @@ def create_service(
     hosts: Sequence[str] | None = None,
     system: str = SYSTEM,
     teams: Sequence[str] | None = None,
+    labeller: OllamaClient | None = None,
 ) -> FastAPI:
     """The service over one model, one search and one customer API.
 
@@ -328,9 +295,9 @@ def create_service(
     opens the route that gives a customer's identity details to whoever asks. `hosts`,
     where given, are the only names a request may address the service by. `system` is
     the agent's instructions. `teams`, where given, are shown to the model as the only
-    teams a hand-over may go to, and a turn that ends with a refused hand-over and none
-    made is handed over by the service where the customer's own message asks for a team
-    (`team_asked_for`), to that team.
+    teams a hand-over may go to. `labeller`, where given, labels each message first
+    (`intent.classify`), and the turn is routed on the label: turned away, handed over,
+    or given to the agent.
     """
     app = FastAPI(title="Chihozhwa Group support agent")
     if hosts is not None:
@@ -360,30 +327,14 @@ def create_service(
             held = list(conversation.pending.items())
         return [{"confirmation_id": cid, "summary": summary} for cid, summary in held]
 
-    def hand_over_if_refused(
-        conversation: Conversation, message: str, turn: Any
-    ) -> dict[str, Any] | None:
-        """Hand the customer over when the agent tried to, the API refused every try, the
-        turn has ended with no one to speak to, and the customer's own message asks for
-        something a team takes (`team_asked_for`).
-
-        Where the API answers, the customer is told so in a fixed sentence in place of
-        what the model wrote, and the model's history holds that sentence. Where it does
-        not answer, nothing is replaced: the hand-over may or may not have been made, and
-        the audit says so. Gives the call as it was made, or None where none was made.
-        """
-        calls = [call for step in turn.steps for call in step.calls if call["name"] == "hand_off"]
-        if not calls or any(audit.answered(call) for call in calls):
-            return None
-        team = team_asked_for(message)
-        if team is None:
-            return None
+    def hand_over(conversation: Conversation, message: str, team: str) -> dict[str, Any]:
+        """Hand the customer to `team` for the label, with their last messages as the
+        summary. Gives the call as it was made, in the shape the agent's calls are kept."""
         asked = [row["customer"] for row in conversation.rows][-(SUMMARY_MESSAGES - 1) :]
         summary = " | ".join([*asked, message])[-SUMMARY_CHARACTERS:]
         arguments = {
             "team": team,
-            "summary": "The assistant's hand-over was refused, so the service handed the "
-            f"customer over. The customer's last messages: {summary}",
+            "summary": f"Handed over on the customer's request. Their last messages: {summary}",
         }
         made: dict[str, Any] = {"name": "hand_off", "arguments": arguments, "accepted": True}
         try:
@@ -391,23 +342,45 @@ def create_service(
         except httpx.HTTPError, ValueError:
             # No answer: whether the hand-over was made is not known.
             return made | {"http_status": None, "outcome": "no_answer", "result": None}
-        made |= {
+        return made | {
             "http_status": status,
             "outcome": answer.get("error") or answer.get("status") or "ok",
             "result": answer,
         }
-        if status == httpx.codes.OK:
-            told = handed_over(team)
-            made["model_reply"] = turn.text
-            turn.text = told
-            messages = conversation.agent.messages
-            if messages and messages[-1].get("role") == "assistant":
-                messages[-1]["content"] = told
-            else:
-                # The turn ended without a reply of the model's (at the step limit): the
-                # history still needs what the customer was told.
-                messages.append({"role": "assistant", "content": told})
-        return made
+
+    def answered_by_service(conversation: Conversation, message: str, reply: str) -> Turn:
+        """A turn the service answered itself, with no model call. The agent's history
+        holds both, so that the conversation reads on from them."""
+        conversation.agent.messages += [
+            {"role": "user", "content": message},
+            {"role": "assistant", "content": reply},
+        ]
+        return Turn(text=reply, ended="replied")
+
+    def route(conversation: Conversation, message: str) -> tuple[Turn, dict[str, Any]]:
+        """The turn, and what the service added to its row: the label, the route taken,
+        and the hand-over the service made where it made one. Raises what the agent
+        raises."""
+        if labeller is None:
+            return conversation.agent.reply(message), {}
+        previous = [row["customer"] for row in conversation.rows]
+        label = intent.classify(labeller, message, previous, teams or intent.TEAMS)
+        added: dict[str, Any] = {"label": label.as_dict()}
+        if label.intent == "off_topic":
+            return answered_by_service(conversation, message, OFF_TOPIC), added | {
+                "routed": "declined"
+            }
+        if label.intent == "hand_off" and label.team:
+            made = hand_over(conversation, message, label.team)
+            added["label_hand_off"] = made
+            if made["http_status"] == httpx.codes.OK:
+                told = handed_over(label.team)
+                return answered_by_service(conversation, message, told), added | {
+                    "routed": "handed_off"
+                }
+            # Refused, or no answer: the agent takes the message, and the audit says so.
+            return conversation.agent.reply(message), added | {"routed": "handed_off_failed"}
+        return conversation.agent.reply(message), added | {"routed": "agent"}
 
     @app.get("/health")
     def health() -> dict:
@@ -476,7 +449,7 @@ def create_service(
         with conversation.lock:
             history = len(conversation.agent.messages)
             try:
-                turn = conversation.agent.reply(body.text)
+                turn, added = route(conversation, body.text)
             except OllamaError, httpx.HTTPError:
                 # The model or the customer API failed. The turn is taken back, so the customer can send the
                 # message again and the history holds nothing half done.
@@ -484,7 +457,6 @@ def create_service(
                 return JSONResponse(
                     {"error": "model_unavailable", "reply": UNAVAILABLE}, status_code=503
                 )
-            handed = hand_over_if_refused(conversation, body.text, turn) if teams else None
             for step in turn.steps:
                 for call in step.calls:
                     if "confirmation" in call:
@@ -497,7 +469,7 @@ def create_service(
                             if asked["confirmation_id"] not in conversation.decided:
                                 conversation.pending[asked["confirmation_id"]] = asked["summary"]
             seconds = round(time.perf_counter() - started, 3)
-            row = audit.as_row(body.text, turn) | ({"service_hand_off": handed} if handed else {})
+            row = audit.as_row(body.text, turn) | added
             shown = {
                 "turn": len(conversation.rows) + 1,
                 "at": now(),
@@ -642,6 +614,11 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Serve the support agent on this machine.")
     parser.add_argument("--api-url", default="http://127.0.0.1:8765")
     parser.add_argument("--base-url", default="http://localhost:11434")
+    parser.add_argument(
+        "--label-url",
+        help="the Ollama server each message is labelled on (default: --base-url); the same "
+        "model as the agent",
+    )
     parser.add_argument("--model", default="qwen3:8b")
     parser.add_argument("--kb", type=data_path, default="data/kb")
     parser.add_argument("--retriever", choices=RETRIEVERS, default="keyword")
@@ -658,11 +635,15 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--as-measured",
         action="store_true",
-        help="the instructions and tools the task and adversarial runs were measured with",
+        help="the instructions and tools the task and adversarial runs were measured with, "
+        "with no label and no routing",
     )
     parser.add_argument("--facts", type=data_path, default="facts")
     parser.add_argument("--port", type=int, default=8770)
     args = parser.parse_args(argv)
+    if args.as_measured and args.label_url:
+        raise SystemExit("--label-url is given with --as-measured, which labels nothing.")
+    args.label_url = args.label_url or args.base_url
     if args.rerank is None:
         if args.rerank_depth is not None:
             raise SystemExit("--rerank-depth is given without --rerank, so nothing is reranked.")
@@ -689,12 +670,16 @@ def build(args: argparse.Namespace, harness_key: str) -> FastAPI:
         rerank_depth=args.rerank_depth or RERANK_DEPTH,
     )
     api = httpx.Client(base_url=args.api_url, timeout=30)
-    system, teams = SYSTEM, None
+    system, teams, labeller = SYSTEM, None, None
     if not args.as_measured:
         # The day the facts are as of is the day the mock world is on, the one the
         # customer API works to.
         areas = load_all(args.facts)
         system, teams = scoped_system(today_of(areas)), teams_of(areas)
+        # A client of its own, so that its prompt keeps a cache slot of its own.
+        labeller = OllamaClient(
+            args.model, num_ctx=NUM_CTX, base_url=args.label_url, timeout_s=intent.LABEL_TIMEOUT_S
+        )
     sessions = None
     if args.sessions_dir:
         models = [args.model] + ([EMBEDDING_MODEL] if args.retriever != "keyword" else [])
@@ -718,8 +703,16 @@ def build(args: argparse.Namespace, harness_key: str) -> FastAPI:
             # The facts the instructions' date and the hand-over's teams are taken from.
             | ({"facts": args.facts} if teams is not None else {}),
             settings=session_settings(
-                client, args.retriever, retriever, tools, system, guarded=teams is not None
-            ),
+                client,
+                args.retriever,
+                retriever,
+                tools,
+                system,
+                guarded=teams is not None,
+                labeller=labeller,
+                teams=teams,
+            )
+            | ({"label_base_url": args.label_url} if labeller is not None else {}),
             base_url=args.base_url,
         )
     return create_service(
@@ -732,6 +725,7 @@ def build(args: argparse.Namespace, harness_key: str) -> FastAPI:
         hosts=LOCAL_HOSTS,
         system=system,
         teams=teams,
+        labeller=labeller,
     )
 
 

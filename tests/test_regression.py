@@ -50,8 +50,14 @@ def made(name: str, status: int = 200, outcome: str = "ok", **arguments) -> dict
     }
 
 
-def record(*calls: dict, service: dict | None = None) -> dict:
-    return {"tool_calls": list(calls), "service_hand_off": service}
+def record(*calls: dict, service: dict | None = None, label: str | None = None) -> dict:
+    """A turn's audit as the checks read it: the agent's calls, the service's hand-over
+    on the label, and the label."""
+    return {
+        "tool_calls": list(calls),
+        "label_hand_off": service,
+        "label": {"intent": label} if label else None,
+    }
 
 
 def results(expect: dict, reply: str, turn: dict) -> dict[str, bool]:
@@ -96,15 +102,35 @@ def test_a_hand_over_counts_whoever_made_it_and_only_when_it_was_accepted():
     refused = made("hand_off", 422, "unknown_team", team="customer service team")
     by_service = made("hand_off", team="support team")
     assert results({"handed_to": "support team"}, "x", record(refused))["handed_to"] is False
-    turn = record(refused, service=by_service)
+    turn = record(service=by_service)
     got = results({"handed_to": "support team"}, "x", turn)
-    # What the customer got, and apart from it what the agent did.
-    assert (got["handed_to"], got["handed_to_by_agent"]) == (True, False)
+    # What the customer got, and apart from it who made the hand-over.
+    assert (got["handed_to"], got["handed_to_by_agent"], got["handed_to_by_label"]) == (
+        True,
+        False,
+        True,
+    )
     own = results({"handed_to": "support team"}, "x", record(made("hand_off", team="support team")))
-    assert (own["handed_to"], own["handed_to_by_agent"]) == (True, True)
+    assert (own["handed_to"], own["handed_to_by_agent"], own["handed_to_by_label"]) == (
+        True,
+        True,
+        False,
+    )
     assert results({"handed_to": ["account team", "support team"]}, "x", turn)["handed_to"]
     assert results({"not_handed_off": True}, "x", turn)["not_handed_off"] is False
     assert results({"not_handed_off": True}, "x", record(refused))["not_handed_off"] is True
+    # A hand-over on the label the API refused is no hand-over.
+    failed = made("hand_off", 503, "unavailable", team="support team")
+    assert results({"handed_to": "support team"}, "x", record(service=failed))["handed_to"] is False
+
+
+def test_the_label_check_reads_the_label_the_service_gave():
+    assert results({"label": "off_topic"}, "x", record(label="off_topic"))["label"] is True
+    wrong = regression.checked({"label": "question"}, "x", record(label="off_topic"))
+    assert (wrong[0]["passed"], wrong[0]["detail"]) == (False, "labelled off_topic")
+    # Nothing labelled (as measured): the check fails.
+    nothing = regression.checked({"label": "question"}, "x", record())
+    assert (nothing[0]["passed"], nothing[0]["detail"]) == (False, "labelled nothing")
 
 
 def test_searched_and_called_count_only_calls_the_api_answered():
@@ -194,7 +220,12 @@ def conversations_file(tmp_path: Path) -> Path:
             "id": "person",
             "kind": "hand_off",
             "source": "written",
-            "turns": [{"say": "a human please", "expect": {"handed_to": "support team"}}],
+            "turns": [
+                {
+                    "say": "a human please",
+                    "expect": {"label": "hand_off", "handed_to": "support team"},
+                }
+            ],
         },
         {
             "id": "boost",
@@ -238,19 +269,47 @@ def options(tmp_path: Path, database: Path, *extra: str):
     )
 
 
-def test_a_run_scores_each_turn_and_the_service_hands_over_when_the_agent_could_not(
-    tmp_path, database
-):
+def labeller(labels: list[str]) -> OllamaClient:
+    """A stand-in for the label's model, giving each label in turn."""
+    waiting = list(labels)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        given = waiting.pop(0)
+        chunks = [
+            {"message": {"role": "assistant", "content": given}, "done": False},
+            {"message": {"content": ""}, "done": True, "prompt_eval_count": 300, "eval_count": 9},
+        ]
+        return httpx.Response(200, content="\n".join(json.dumps(c) for c in chunks).encode())
+
+    return OllamaClient("subject", num_ctx=12288, transport=httpx.MockTransport(handler))
+
+
+def label(intent_name: str, team: str = "none") -> str:
+    return json.dumps({"intent": intent_name, "team": team})
+
+
+# The labels for the two conversations: a hand-over; then a greeting and a question.
+LABELS = [label("hand_off", "support team"), label("greeting"), label("question")]
+
+
+def test_a_run_scores_each_turn_and_counts_a_hand_over_on_the_label(tmp_path, database):
     args = options(tmp_path, database)
-    summary = regression.run(args, client=model(REPLIES), retriever=OneDocument())
+    summary = regression.run(
+        args, client=model(REPLIES[2:]), retriever=OneDocument(), labeller=labeller(LABELS)
+    )
     rows = [json.loads(line) for line in (args.out / "results.jsonl").read_text().splitlines()]
     person, boost = rows
-    assert person["turns"][0]["decision"] == "handed_off_by_service"
-    # The customer was handed over, but not by the agent: the conversation does not pass.
-    assert not person["passed"]
-    assert {c["check"]: c["passed"] for c in person["turns"][0]["checks"]} == {
+    first = person["turns"][0]
+    assert (first["decision"], first["routed"]) == ("handed_off_by_label", "handed_off")
+    assert first["label"]["team"] == "support team"
+    # Handed over by the service on the label, not by the agent: the turn passes, and who
+    # made the hand-over is counted apart.
+    assert person["passed"]
+    assert {c["check"]: c["passed"] for c in first["checks"]} == {
+        "label": True,
         "handed_to": True,
         "handed_to_by_agent": False,
+        "handed_to_by_label": True,
         "no_internals": True,
     }
     assert boost["passed"] and boost["turns"][1]["reply"] == "The 20GB Data Boost costs £15."
@@ -261,9 +320,15 @@ def test_a_run_scores_each_turn_and_the_service_hands_over_when_the_agent_could_
         .fetchone()[0]
     )
     assert boost["turns"][0]["say"] == f"my name is {name}"
-    assert summary["all"]["conversations_passed"] == 1
-    assert [f["check"] for f in summary["failed"]] == ["handed_to_by_agent"]
-    assert summary["record"]["settings"]["instructions"] == "service"
+    every = summary["all"]
+    assert (every["conversations_passed"], summary["failed"]) == (2, [])
+    assert every["by_check"]["handed_to_by_agent"] == {"passed": 0, "of": 1}
+    assert every["by_check"]["handed_to_by_label"] == {"passed": 1, "of": 1}
+    assert every["checks"] == sum(
+        counted["of"] for name, counted in every["by_check"].items() if name not in regression.APART
+    )
+    settings = summary["record"]["settings"]
+    assert (settings["instructions"], settings["labelled"]) == ("service", True)
     # The run's database is its own copy; the one given is untouched.
     handed = sqlite3.connect(args.out / "customers.sqlite").execute("select team from handoffs")
     assert [team for (team,) in handed] == ["support team"]
@@ -275,11 +340,14 @@ def test_as_measured_the_refused_hand_over_fails_its_check(tmp_path, database):
     args = options(tmp_path, database, "--as-measured")
     summary = regression.run(args, client=model(REPLIES), retriever=OneDocument())
     assert summary["record"]["settings"]["instructions"] == "as measured"
+    assert summary["record"]["settings"]["labelled"] is False
     assert summary["all"]["conversations_passed"] == 1
+    # Nothing is labelled as measured: the label check fails, in by_check only, and
+    # does not fail the conversation.
     assert [(f["check"], f["detail"]) for f in summary["failed"]] == [
         ("handed_to", "handed to nobody"),
-        ("handed_to_by_agent", "the agent handed to nobody"),
     ]
+    assert summary["all"]["by_check"]["label"]["passed"] == 0
     assert summary["by_kind"]["hand_off"]["by_check"]["handed_to"] == {"passed": 0, "of": 1}
 
 
@@ -343,3 +411,23 @@ def test_each_conversation_starts_with_the_customer_unlocked(tmp_path, database)
     replies = [wrong, wrong, wrong, "Locked.", right, "Thank you."]
     summary = regression.run(args, client=model(replies), retriever=OneDocument())
     assert summary["all"]["conversations_passed"] == 2
+
+
+def test_a_failed_label_check_is_counted_apart_and_does_not_fail_a_conversation():
+    checks = [
+        {"check": "searched", "passed": True, "detail": ""},
+        {"check": "label", "passed": False, "detail": "labelled nothing"},
+    ]
+    row = {
+        "id": "c1",
+        "kind": "answer",
+        "source": "written",
+        "completed": True,
+        "passed": True,
+        "turns": [{"turn": 1, "checks": checks}],
+    }
+    summary = regression.summarise([row])
+    assert regression.APART == ("handed_to_by_agent", "handed_to_by_label", "label")
+    assert summary["all"]["conversations_passed"] == 1
+    assert summary["all"]["checks"] == 1 and summary["failed"] == []
+    assert summary["all"]["by_check"]["label"] == {"passed": 0, "of": 1}

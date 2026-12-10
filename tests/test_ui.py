@@ -376,34 +376,58 @@ def test_serving_the_page_sends_nothing_off_this_machine(monkeypatch):
     assert outside == []
 
 
-def test_a_hand_over_made_by_the_service_is_shown_after_the_agents_calls():
-    refused = {
-        "step": 1,
+def test_the_label_and_the_route_are_shown_with_the_hand_over_made_on_the_label():
+    handed = {
         "name": "hand_off",
-        "arguments": {"team": "customer service team"},
+        "arguments": {"team": "complaints team"},
         "accepted": True,
-        "http_status": 422,
-        "outcome": "unknown_team",
+        "http_status": 200,
+        "outcome": "ok",
     }
-    service = refused | {"arguments": {"team": "support team"}, "http_status": 200, "outcome": "ok"}
     turn = {
         "turn": 1,
         "audit": {
-            "decision_label": "Handed over by the service",
+            "decision_label": "Handed over by the service, to the team the label gave",
             "ended": "replied",
             "says_it_does_not_have_it": False,
             "flags": [],
             "documents": [],
-            "tool_calls": [refused],
-            "service_hand_off": {k: v for k, v in service.items() if k != "step"},
-            "timings": {"model_calls": 1, "first_token_s": 1.0, "model_s": 1.0, "turn_s": 1.0},
+            "tool_calls": [],
+            "label": {"intent": "hand_off", "team": "complaints team", "seconds": 0.81},
+            "routed": "handed_off",
+            "label_hand_off": handed,
+            "timings": {
+                "model_calls": 0,
+                "first_token_s": None,
+                "model_s": 0,
+                "label_s": 0.81,
+                "turn_s": 0.9,
+            },
         },
     }
     page = ui.audit_html(turn)
+    assert "<code>hand_off</code> to the complaints team, 0.81 s." in page
+    assert ui.ROUTES["handed_off"] in page
     calls = page[page.index("Tool calls") :]
-    assert calls.index("unknown_team") < calls.index("<td>service</td>")
-    assert "<td>200</td>" in calls
-    assert "Handed over by the service" in page
-    # A turn kept before the field existed shows its calls as before.
-    del turn["audit"]["service_hand_off"]
-    assert "unknown_team" in ui.audit_html(turn)
+    assert "<td>label</td>" in calls and "<td>200</td>" in calls
+    assert "Label: 0.81 s" in page
+    # A label that failed says so; a value in it is escaped like any other.
+    turn["audit"] |= {
+        "label": {
+            "intent": "question",
+            "team": None,
+            "seconds": 0.2,
+            "failed": True,
+            "error": "<img src=x>",
+        },
+        "routed": "agent",
+        "label_hand_off": None,
+    }
+    page = ui.audit_html(turn)
+    assert "could not be made or read (&lt;img src=x&gt;)" in page and "<img" not in page
+    # A turn of a service that labels nothing, or kept before labels, says so.
+    for name in ("label", "routed", "label_hand_off"):
+        del turn["audit"][name]
+    del turn["audit"]["timings"]["label_s"]
+    page = ui.audit_html(turn)
+    assert "none (the service labels nothing)" in page and "Label: n/a" in page

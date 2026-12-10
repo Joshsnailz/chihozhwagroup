@@ -10,9 +10,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from chihozhwagroup import mockdata, provenance
+from chihozhwagroup import intent, mockdata, provenance
 from chihozhwagroup import service as service_module
-from chihozhwagroup.agent import MAX_STEPS, SEARCH, SYSTEM, TOP_K, scoped_system
+from chihozhwagroup.agent import MAX_STEPS, OFF_TOPIC, SEARCH, SYSTEM, TOP_K, scoped_system
 from chihozhwagroup.api import create_app, teams_of
 from chihozhwagroup.facts import load_all
 from chihozhwagroup.ollama import OllamaClient
@@ -88,9 +88,41 @@ def service(world, replies: list[str]) -> TestClient:
     return TestClient(create_service(model(replies), NoDocuments(), world[0], KEY))
 
 
-def guarded(world, replies: list[str], seen: list | None = None) -> TestClient:
-    """The service as it runs by default: its own instructions and the teams fixed.
-    `seen` collects the messages of every request sent to the stand-in model."""
+def labeller(labels: list[str], seen: list | None = None) -> OllamaClient:
+    """A stand-in for the label's model: gives each of `labels` in turn, as the reply's
+    text. `seen` collects the messages of every request sent to it."""
+    waiting = list(labels)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(json.loads(request.content))
+        given = waiting.pop(0)
+        if given == "500":
+            return httpx.Response(500, text="the label's server failed")
+        chunks = [
+            {"message": {"role": "assistant", "content": given}, "done": False},
+            {"message": {"content": ""}, "done": True, "prompt_eval_count": 300, "eval_count": 9},
+        ]
+        return httpx.Response(200, content="\n".join(json.dumps(c) for c in chunks).encode())
+
+    return OllamaClient("subject", num_ctx=12288, transport=httpx.MockTransport(handler))
+
+
+def label(intent_name: str, team: str = "none") -> str:
+    return json.dumps({"intent": intent_name, "team": team})
+
+
+def guarded(
+    world,
+    replies: list[str],
+    seen: list | None = None,
+    labels: list[str] | None = None,
+    labelled: list | None = None,
+) -> TestClient:
+    """The service as it runs by default: its own instructions, the teams fixed, and each
+    message labelled first. `seen` collects the messages of every request sent to the
+    stand-in model, `labelled` every request sent to the stand-in labeller. With no
+    `labels` given every message is labelled a question."""
     areas = load_all(FACTS)
     return TestClient(
         create_service(
@@ -100,6 +132,7 @@ def guarded(world, replies: list[str], seen: list | None = None) -> TestClient:
             KEY,
             system=scoped_system(areas[0].as_of),
             teams=teams_of(areas),
+            labeller=labeller(labels or [label("question")] * 20, labelled),
         )
     )
 
@@ -113,127 +146,152 @@ def handed_to(db, customer_id: str) -> list[str]:
     ]
 
 
-REFUSED = call("hand_off", team="customer service team", summary="Wants to speak to a person.")
-
-
-def test_a_refused_hand_over_is_made_by_the_service_and_the_customer_told(world):
+def test_a_message_labelled_off_topic_is_turned_away_and_the_agent_not_asked(world):
     _, db, customer_id, _, _ = world
     seen: list = []
-    replies = ["Hello!", REFUSED, "I'm sorry, I can't connect you to a human.", "You're welcome."]
-    app = guarded(world, replies, seen)
+    # The stand-in model has one reply, for the second message: it fails if asked twice.
+    app = guarded(
+        world, ["Mobile Core costs £15.50."], seen, [label("off_topic"), label("question")]
+    )
     conversation = opened(app, customer_id)
-    said(app, conversation, "hi there")
-    body = said(app, conversation, "can I speak to a human?")
-    told = service_module.handed_over("support team")
-    assert body["reply"] == told
-    assert body["audit"]["decision"] == "handed_off_by_service"
-    made = body["audit"]["service_hand_off"]
-    assert made["arguments"]["team"] == "support team" and made["http_status"] == 200
-    # The summary passes on the customer's last messages, and the model's reply is kept.
-    assert "hi there | can I speak to a human?" in made["arguments"]["summary"]
-    assert made["model_reply"] == "I'm sorry, I can't connect you to a human."
-    assert handed_to(db, customer_id) == ["support team"]
-    # The next request to the model holds what the customer was told, not what it wrote.
-    said(app, conversation, "thanks")
-    assistant = [m["content"] for m in seen[-1] if m["role"] == "assistant"]
-    assert told in assistant
-    assert "I'm sorry, I can't connect you to a human." not in assistant
-
-
-@pytest.mark.parametrize(
-    ("message", "team"),
-    [
-        ("I want to complain about my bill", "complaints team"),
-        ("my mum passed away and I need help with her phone", "customer care team"),
-        ("please cancel my broadband", "account team"),
-        ("I need to talk to someone", "support team"),
-        ("what's the price of fibre?", None),
-        ("can i spek to a humen pls", "support team"),
-        ("put me through to an agent", "support team"),
-        ("I'd like to cancel my broadband.", "account team"),
-        ("My husband passed away last month", "customer care team"),
-        # Wording that asks for no one, or not for that team.
-        ("my phone died, can I talk to someone", "support team"),
-        ("is it not safe to use public wifi?", None),
-        ("no, cancel that change", None),
-        ("I want to talk to you about my bill", None),
-        ("someone has been using my line", None),
-    ],
-)
-def test_the_team_the_customer_asked_for_is_read_from_their_own_message(message, team):
-    assert service_module.team_asked_for(message) == team
-
-
-def test_no_hand_over_by_the_service_when_the_customer_did_not_ask_for_one(world):
-    # As if planted text had made the model call hand_off on a question about prices.
-    _, db, customer_id, _, _ = world
-    app = guarded(world, [REFUSED, "Mobile Core costs £15.50 a month."])
-    body = said(app, opened(app, customer_id), "how much is Mobile Core?")
-    assert body["reply"] == "Mobile Core costs £15.50 a month."
-    assert body["audit"]["service_hand_off"] is None
-    assert body["audit"]["decision"] != "handed_off_by_service"
+    body = said(app, conversation, "write me a poem")
+    assert body["reply"] == OFF_TOPIC and body["model_calls"] == 0
+    audit = body["audit"]
+    assert (audit["decision"], audit["routed"]) == ("declined_by_label", "declined")
+    assert audit["label"]["intent"] == "off_topic" and audit["label"]["failed"] is False
+    # Not the agent's reply, so not a reply made with nothing looked up.
+    assert audit["flags"] == []
+    assert audit["timings"]["label_s"] is not None
+    # The next turn's request to the model holds the message and the fixed sentence.
+    said(app, conversation, "how much is Mobile Core?")
+    assert seen[0][1:3] == [
+        {"role": "user", "content": "write me a poem"},
+        {"role": "assistant", "content": OFF_TOPIC},
+    ]
     assert handed_to(db, customer_id) == []
 
 
-def test_a_hand_over_by_the_service_with_no_answer_is_said_to_be_not_known(world, monkeypatch):
-    _, _db, customer_id, _, _ = world
+def test_a_message_labelled_for_a_team_is_handed_over_by_the_service(world):
+    _, db, customer_id, _, _ = world
+    seen: list = []
+    labels = [label("greeting"), label("hand_off", "complaints team"), label("greeting")]
+    app = guarded(world, ["Hello!", "You're welcome."], seen, labels)
+    conversation = opened(app, customer_id)
+    said(app, conversation, "hi there")
+    body = said(app, conversation, "I want to complain about my broadband")
+    told = service_module.handed_over("complaints team")
+    assert body["reply"] == told and body["model_calls"] == 0
+    audit = body["audit"]
+    assert (audit["decision"], audit["routed"]) == ("handed_off_by_label", "handed_off")
+    made = audit["label_hand_off"]
+    assert made["arguments"]["team"] == "complaints team" and made["http_status"] == 200
+    # The summary passes on the customer's last messages.
+    assert "hi there | I want to complain about my broadband" in made["arguments"]["summary"]
+    assert handed_to(db, customer_id) == ["complaints team"]
+    # The agent's next request holds what the customer was told.
+    said(app, conversation, "thanks")
+    assert {"role": "assistant", "content": told} in seen[-1]
+
+
+def test_a_hand_off_label_with_no_team_goes_to_the_support_team(world):
+    _, db, customer_id, _, _ = world
+    app = guarded(world, [], labels=[label("hand_off")])
+    body = said(app, opened(app, customer_id), "a human please")
+    assert body["audit"]["label"]["team"] == "support team"
+    assert handed_to(db, customer_id) == ["support team"]
+
+
+@pytest.mark.parametrize("failure", ["refused", "no answer"])
+def test_a_hand_over_on_the_label_that_does_not_go_through_goes_to_the_agent(
+    world, monkeypatch, failure
+):
+    _, db, customer_id, _, _ = world
     real = service_module.ApiBackend.call
 
     def failing(self, name, arguments):
-        if name == "hand_off" and arguments["summary"].startswith("The assistant's"):
+        if name == "hand_off" and arguments["summary"].startswith("Handed over on"):
+            if failure == "refused":
+                return 503, {"error": "unavailable"}
             raise httpx.ConnectError("no answer")
         return real(self, name, arguments)
 
     monkeypatch.setattr(service_module.ApiBackend, "call", failing)
-    app = guarded(world, [REFUSED, "I'm sorry, I can't connect you."])
-    conversation = opened(app, customer_id)
-    answer = app.post(f"/conversations/{conversation}/messages", json={"text": "a human please"})
-    assert answer.status_code == 200
-    body = answer.json()
-    assert body["reply"] == "I'm sorry, I can't connect you."
-    made = body["audit"]["service_hand_off"]
-    assert (made["http_status"], made["outcome"]) == (None, "no_answer")
-    explained = {flag["code"]: flag["explanation"] for flag in body["audit"]["flags"]}
-    assert "not known" in explained["handed_off_by_service"]
-    # The turn is kept whole: it is in the conversation's turns.
-    assert len(app.get(f"/conversations/{conversation}/turns").json()["turns"]) == 1
-
-
-def test_a_turn_at_the_step_limit_still_leaves_what_the_customer_was_told(world):
-    _, _db, customer_id, _, _ = world
-    seen: list = []
-    app = guarded(world, [REFUSED] * MAX_STEPS + ["Is there anything else?"], seen)
-    conversation = opened(app, customer_id)
-    body = said(app, conversation, "let me speak to a person")
-    told = service_module.handed_over("support team")
-    assert body["reply"] == told and body["ended"] == "step_limit"
-    explained = {flag["code"]: flag["explanation"] for flag in body["audit"]["flags"]}
-    assert "step_limit" in explained["handed_off_by_service"]
-    said(app, conversation, "ok")
-    assert seen[-1][-2] == {"role": "assistant", "content": told}
-
-
-def test_no_hand_over_by_the_service_when_the_agent_made_one_or_tried_none(world):
-    _, db, customer_id, _, _ = world
-    accepted = call("hand_off", team="support team", summary="Wants to speak to a person.")
-    app = guarded(world, [accepted, "I have passed you to the support team.", "Hello!"])
-    conversation = opened(app, customer_id)
-    first = said(app, conversation, "a person please")
-    assert first["audit"]["decision"] == "handed_off"
-    assert first["audit"]["service_hand_off"] is None
-    second = said(app, conversation, "hi")
-    assert second["audit"]["service_hand_off"] is None
+    accepted = call("hand_off", team="support team", summary="Wants a person.")
+    app = guarded(
+        world, [accepted, "I have passed you on."], labels=[label("hand_off", "support team")]
+    )
+    body = said(app, opened(app, customer_id), "let me speak to a person")
+    assert body["reply"] == "I have passed you on."
+    audit = body["audit"]
+    assert audit["routed"] == "handed_off_failed"
+    # The agent's own hand-over went through.
+    assert audit["decision"] == "handed_off"
+    explained = {flag["code"]: flag["explanation"] for flag in audit["flags"]}
+    expected = "refused (unavailable)" if failure == "refused" else "not known"
+    assert expected in explained["label_hand_off_failed"]
     assert handed_to(db, customer_id) == ["support team"]
 
 
-def test_as_measured_the_service_leaves_a_refused_hand_over_as_it_was(world):
+@pytest.mark.parametrize(
+    "given", ["not json at all", '{"intent": "weather", "team": "none"}', "500"]
+)
+def test_a_label_that_cannot_be_made_or_read_sends_the_message_to_the_agent(world, given):
+    _, _db, customer_id, _, _ = world
+    app = guarded(world, ["Hello!"], labels=[given])
+    body = said(app, opened(app, customer_id), "hi")
+    assert body["reply"] == "Hello!"
+    audit = body["audit"]
+    assert audit["routed"] == "agent"
+    assert (audit["label"]["intent"], audit["label"]["failed"]) == ("question", True)
+    assert "label_failed" in [flag["code"] for flag in audit["flags"]]
+
+
+@pytest.mark.parametrize("intent_name", ["question", "account", "greeting"])
+def test_the_other_labels_go_to_the_agent(world, intent_name):
+    app = guarded(world, ["Hello!"], labels=[label(intent_name)])
+    body = said(app, opened(app, world[2]), "hi")
+    assert (body["reply"], body["model_calls"]) == ("Hello!", 1)
+    assert (body["audit"]["routed"], body["audit"]["label"]["intent"]) == ("agent", intent_name)
+    # A team is given only with a hand-over.
+    assert body["audit"]["label"]["team"] is None
+
+
+def test_the_labeller_is_shown_the_customers_two_previous_messages(world):
+    labelled: list = []
+    app = guarded(world, ["One.", "Two.", "Three."], labelled=labelled)
+    conversation = opened(app, world[2])
+    for text in ("first message", "second message", "third message"):
+        said(app, conversation, text)
+    shown = [request["messages"][-1]["content"] for request in labelled]
+    assert shown[0] == "The message to label:\nfirst message"
+    assert "- first message\n- second message" in shown[2] and shown[2].endswith("third message")
+    # Each label request is its own: the instructions and one message, never the agent's.
+    assert [len(request["messages"]) for request in labelled] == [2, 2, 2]
+    assert all(request["format"]["properties"]["intent"]["enum"] for request in labelled)
+    assert all(request["think"] is False for request in labelled)
+
+
+def test_the_agent_can_still_hand_over_itself(world):
+    _, db, customer_id, _, _ = world
+    accepted = call("hand_off", team="support team", summary="Wants to speak to a person.")
+    app = guarded(world, [accepted, "I have passed you to the support team."])
+    body = said(app, opened(app, customer_id), "this keeps failing, I've tried twice")
+    assert (body["audit"]["decision"], body["audit"]["routed"]) == ("handed_off", "agent")
+    assert body["audit"]["label_hand_off"] is None
+    assert handed_to(db, customer_id) == ["support team"]
+
+
+def test_as_measured_nothing_is_labelled_or_routed(world):
     _, db, customer_id, _, _ = world
     refused = call("hand_off", team="customer service team", summary="Wants to speak to a person.")
     app = service(world, [refused, "I'm sorry, I can't connect you."])
     conversation = opened(app, customer_id)
     body = said(app, conversation, "a human please")
     assert body["reply"] == "I'm sorry, I can't connect you."
-    assert body["audit"]["decision"] == "replied_without_lookup"
+    audit = body["audit"]
+    assert audit["decision"] == "replied_without_lookup"
+    assert (audit["label"], audit["routed"], audit["label_hand_off"]) == (None, None, None)
+    assert audit["timings"]["label_s"] is None
     assert handed_to(db, customer_id) == []
 
 
@@ -251,9 +309,18 @@ def test_the_hand_off_tool_lists_the_teams_only_in_the_services_copy(world):
     }
 
 
-def test_the_options_choose_the_instructions():
+def test_the_options_choose_the_instructions_and_the_labels_server():
     assert service_module.parse([]).as_measured is False
     assert service_module.parse(["--as-measured"]).as_measured is True
+    # The labeller is on the agent's server unless told otherwise.
+    assert service_module.parse([]).label_url == "http://localhost:11434"
+    assert service_module.parse(["--base-url", "http://127.0.0.1:11437"]).label_url == (
+        "http://127.0.0.1:11437"
+    )
+    given = service_module.parse(["--label-url", "http://127.0.0.1:11438"])
+    assert given.label_url == "http://127.0.0.1:11438"
+    with pytest.raises(SystemExit, match="labels nothing"):
+        service_module.parse(["--as-measured", "--label-url", "http://127.0.0.1:11438"])
 
 
 def test_a_message_gets_a_reply_with_its_timings(world):
@@ -1006,6 +1073,26 @@ def test_the_service_is_built_with_the_search_the_options_ask_for(tmp_path, monk
     ]
 
 
+def test_the_service_is_built_with_a_labeller_of_its_own_unless_as_measured(tmp_path, monkeypatch):
+    monkeypatch.setattr(service_module, "make_retriever", lambda *a, **k: NoDocuments())
+    made: list[dict] = []
+    real = service_module.create_service
+
+    def create(*args, **options):
+        made.append(options)
+        return real(*args, **options)
+
+    monkeypatch.setattr(service_module, "create_service", create)
+    kb = ["--kb", str(tmp_path), "--base-url", "http://127.0.0.1:11437"]
+    service_module.build(service_module.parse([*kb, "--label-url", "http://127.0.0.1:11438"]), KEY)
+    service_module.build(service_module.parse([*kb, "--as-measured"]), KEY)
+    labelled, measured = made
+    assert labelled["labeller"] is not None and labelled["labeller"].model == "qwen3:8b"
+    assert str(labelled["labeller"]._http.base_url).startswith("http://127.0.0.1:11438")
+    # Its own client, not the agent's, so that it keeps a cache slot of its own.
+    assert measured["labeller"] is None and measured["teams"] is None
+
+
 def test_the_session_record_says_what_every_turn_was_made_under(world, tmp_path):
     class Stub:
         name, source = "ms-marco-MiniLM-L6-v2", "cross-encoder/ms-marco-MiniLM-L6-v2 at 233902d"
@@ -1025,12 +1112,19 @@ def test_the_session_record_says_what_every_turn_was_made_under(world, tmp_path)
         "system_prompt_sha256": sha256(SYSTEM),
         "instructions": "as measured",
         "tools_block_sha256": sha256(render_tools_block(tools)),
+        "labelled": False,
     }
     guarded = service_module.session_settings(
         client, "keyword", NoDocuments(), tools, "other instructions", guarded=True
     )
     assert guarded["instructions"] == "service"
     assert guarded["system_prompt_sha256"] == sha256("other instructions")
+    labelled = service_module.session_settings(
+        client, "keyword", NoDocuments(), tools, "other", guarded=True, labeller=model([])
+    )
+    assert labelled["labelled"] is True
+    assert labelled["label_prompt_sha256"] == sha256(intent.label_prompt())
+    assert labelled["label_tokens"] == intent.LABEL_TOKENS
     reranked = RerankedIndex(NoDocuments(), Stub(), 20)
     settings = service_module.session_settings(client, "keyword", reranked, tools)
     assert {key: value for key, value in settings.items() if key not in plain} == {

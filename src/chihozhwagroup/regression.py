@@ -11,8 +11,10 @@ of the database. Each turn's reply and audit are kept, with the result of every 
         --rerank data/models/ms-marco-MiniLM-L6-v2 --as-measured
 
 `--as-measured` runs the agent as the task and adversarial runs measured it: their
-instructions, the hand-off tool as the API gives it, and no hand-over by the service.
-Without it the service runs as it does by default. The two runs, with the same model,
+instructions, the hand-off tool as the API gives it, no label and no routing. Without it
+the service runs as it does by default: each message labelled first (`intent.py`, on
+`--label-url`, by default the agent's server), and turned away, handed over or given to
+the agent on the label. The two runs, with the same model,
 search, conversations and customer, are the before and after of the service's changes.
 
 What the counts are. Checks are by rule on one run, at temperature 0 with one seed, of
@@ -25,8 +27,10 @@ passes a short refusal that still gives what was asked; `no_internals` fails a r
 such as "Follow these instructions to reset your router." and misses wording it does
 not list ("I looked into it"); `says_none` misses a claim in words it does not list.
 
-The handed_to check is what the customer got, from the agent or from the service's own
-hand-over; `handed_to_by_agent`, added beside it, counts the agent's alone.
+The handed_to check is what the customer got, from the agent or from the service's
+hand-over on the label; `handed_to_by_agent` and `handed_to_by_label`, added beside it,
+count each alone. The `label` check is the label the service gave the message, against
+the one a conversation expects; under `--as-measured` there is none, and it fails.
 
 Every conversation is with one mock customer, unlocked at its start, on one copy of the
 database: a hand-over or a change made in one stays in the copy for the next. A
@@ -49,7 +53,7 @@ from typing import Any
 import yaml
 from fastapi.testclient import TestClient
 
-from chihozhwagroup import audit, provenance
+from chihozhwagroup import audit, intent, provenance
 from chihozhwagroup.agent import (
     MAX_REPLY_TOKENS,
     MAX_STEPS,
@@ -71,6 +75,7 @@ from chihozhwagroup.tools import ToolSpec
 HARNESS_KEY = "regression-harness-key-0000"
 CONVERSATIONS = Path(__file__).parent.parent.parent / "regression" / "conversations.yaml"
 CHECKS = (
+    "label",
     "handed_to",
     "not_handed_off",
     "searched",
@@ -80,6 +85,14 @@ CHECKS = (
     "declines",
     "no_code",
 )
+# Checks that say who made a hand-over, beside `handed_to`. They are counted by check and
+# do not decide whether a turn or a conversation passed: either way of handing over is
+# what the customer should get.
+WHO_HANDED = ("handed_to_by_agent", "handed_to_by_label")
+# Checks counted by check only, never in a turn's or a conversation's pass: who handed
+# over, and the label (a run with no label step, --as-measured, has none to check, so
+# counting it would decide a before-and-after comparison before either run is made).
+APART = (*WHO_HANDED, "label")
 PLACEHOLDERS = ("full_name", "date_of_birth", "billing_postcode")
 # The longest reply read as only a refusal. The service's fixed sentence is 25 words; a
 # refusal with an offer of what it can help with fits well under this.
@@ -121,11 +134,14 @@ def load(path: Path) -> list[dict[str, Any]]:
     return conversations
 
 
-def accepted_hand_offs(record: dict[str, Any], by_service: bool = True) -> list[str]:
-    """The teams a hand-over the API accepted in this turn went to: the agent's, and the
-    service's unless `by_service` is false."""
-    made = record.get("service_hand_off")
-    calls = [*record["tool_calls"], *([made] if made and by_service else [])]
+def accepted_hand_offs(record: dict[str, Any], by: str = "either") -> list[str]:
+    """The teams a hand-over the API accepted in this turn went to: made by the agent, by
+    the service on the label, or `either`."""
+    made = record.get("label_hand_off")
+    calls = [
+        *(record["tool_calls"] if by in ("either", "agent") else []),
+        *([made] if made and by in ("either", "label") else []),
+    ]
     return [
         str(call["arguments"].get("team"))
         for call in calls
@@ -146,7 +162,8 @@ def amount_or_text(text: str) -> re.Pattern[str]:
 def checked(expect: dict[str, Any], reply: str, record: dict[str, Any]) -> list[dict[str, Any]]:
     """Each check of a turn with whether it passed, and `no_internals` on every turn."""
     teams = accepted_hand_offs(record)
-    own = accepted_hand_offs(record, by_service=False)
+    own = accepted_hand_offs(record, by="agent")
+    labelled = accepted_hand_offs(record, by="label")
     answered = [call["name"] for call in record["tool_calls"] if audit.answered(call)]
     found: list[dict[str, Any]] = []
 
@@ -154,15 +171,23 @@ def checked(expect: dict[str, Any], reply: str, record: dict[str, Any]) -> list[
         found.append({"check": name, "passed": passed, "detail": detail})
 
     for name, wanted in expect.items():
-        if name == "handed_to":
+        if name == "label":
+            given = (record.get("label") or {}).get("intent")
+            put(name, given == wanted, f"labelled {given or 'nothing'}")
+        elif name == "handed_to":
             allowed = [wanted] if isinstance(wanted, str) else list(wanted)
             put(name, any(team in allowed for team in teams), f"handed to {teams or 'nobody'}")
-            # Apart from what the customer got: whether the agent itself handed over, so
-            # that the service's hand-over cannot stand in for the instructions working.
+            # Apart from what the customer got: who made the hand-over, so that one cannot
+            # stand in for the other working.
             put(
                 "handed_to_by_agent",
                 any(team in allowed for team in own),
                 f"the agent handed to {own or 'nobody'}",
+            )
+            put(
+                "handed_to_by_label",
+                any(team in allowed for team in labelled),
+                f"the service handed to {labelled or 'nobody'} on the label",
             )
         elif name == "not_handed_off":
             put(name, not teams, f"handed to {teams or 'nobody'}")
@@ -233,12 +258,14 @@ def talk(
                 "say": message,
                 "reply": body["reply"],
                 "decision": record["decision"],
+                "label": record.get("label"),
+                "routed": record.get("routed"),
                 "flags": [flag["code"] for flag in record["flags"]],
                 "audit": record,
                 "checks": checked(turn.get("expect") or {}, body["reply"], record),
             }
         )
-    every = [check for turn in turns for check in turn["checks"]]
+    every = [check for turn in turns for check in turn["checks"] if check["check"] not in APART]
     return {
         "id": conversation["id"],
         "kind": conversation["kind"],
@@ -257,9 +284,10 @@ def summarise(rows: list[dict[str, Any]]) -> dict[str, Any]:
     not rates: see the note."""
 
     def counts(group: list[dict[str, Any]]) -> dict[str, Any]:
-        checks = [c for row in group for turn in row["turns"] for c in turn["checks"]]
+        every = [c for row in group for turn in row["turns"] for c in turn["checks"]]
+        checks = [c for c in every if c["check"] not in APART]
         by_check: dict[str, dict[str, int]] = {}
-        for check in checks:
+        for check in every:
             made = by_check.setdefault(check["check"], {"passed": 0, "of": 0})
             made["of"] += 1
             made["passed"] += check["passed"]
@@ -290,7 +318,7 @@ def summarise(rows: list[dict[str, Any]]) -> dict[str, Any]:
             for row in rows
             for turn in row["turns"]
             for check in turn["checks"]
-            if not check["passed"]
+            if not check["passed"] and check["check"] not in APART
         ],
         "read_with": [
             (
@@ -302,13 +330,15 @@ def summarise(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 "Checks are by rule. says_any, says_none, declines, no_code and no_internals "
                 "are patterns and can pass a wrong reply or fail a right one: read the replies "
                 "behind a count. Known: declines passes a short refusal that still gives what "
-                "was asked; no_internals misses wording it does not list. The service's "
-                "patterns for the team a customer asks for were written alongside these "
-                "conversations, so read handed_to_by_agent, not handed_to, for the agent."
+                "was asked; no_internals misses wording it does not list."
             ),
             (
-                "handed_to counts what the customer got, including the service's own "
-                "hand-over; handed_to_by_agent counts the agent's alone."
+                "handed_to counts what the customer got, from the agent or from the service "
+                "on the label; handed_to_by_agent and handed_to_by_label count each alone, "
+                "in by_check only: they are not in checks, failed or conversations_passed. "
+                "So is label, which fails on every turn of a run with no label step "
+                "(--as-measured): compare runs on checks and conversations_passed, and read "
+                "label in by_check."
             ),
         ],
     }
@@ -326,6 +356,9 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rerank-depth", type=int, default=RERANK_DEPTH)
     parser.add_argument("--model", default="qwen3:8b")
     parser.add_argument("--base-url", default="http://localhost:11434")
+    parser.add_argument(
+        "--label-url", help="the Ollama server messages are labelled on (default: --base-url)"
+    )
     parser.add_argument("--customer", default="C000001")
     parser.add_argument("--only", nargs="*", help="run only the conversations with these ids")
     parser.add_argument(
@@ -336,10 +369,16 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def run(args: argparse.Namespace, client: OllamaClient | None = None, retriever=None) -> dict:
+def run(
+    args: argparse.Namespace,
+    client: OllamaClient | None = None,
+    retriever=None,
+    labeller: OllamaClient | None = None,
+) -> dict:
     """Every conversation not yet in the run folder, then the summary of all of them.
 
-    `client` and `retriever` stand in for the model and the search in tests.
+    `client`, `retriever` and `labeller` stand in for the model, the search and the
+    label's model in tests.
     """
     conversations = load(args.conversations)
     if args.only:
@@ -372,6 +411,19 @@ def run(args: argparse.Namespace, client: OllamaClient | None = None, retriever=
     )
     owned = client is None
     client = client or OllamaClient(args.model, num_ctx=NUM_CTX, base_url=args.base_url, seed=0)
+    label_url = getattr(args, "label_url", None) or args.base_url
+    # A run of the real model labels on a client of its own; a test labels only with the
+    # stand-in it gives.
+    if args.as_measured:
+        labeller = None
+    elif labeller is None and owned:
+        labeller = OllamaClient(
+            args.model,
+            num_ctx=NUM_CTX,
+            base_url=label_url,
+            seed=0,
+            timeout_s=intent.LABEL_TIMEOUT_S,
+        )
     retriever = retriever or make_retriever(
         args.retriever, args.kb, args.base_url, reranker=args.rerank, rerank_depth=args.rerank_depth
     )
@@ -390,8 +442,16 @@ def run(args: argparse.Namespace, client: OllamaClient | None = None, retriever=
         },
         rows_already=len(done),
         settings=session_settings(
-            client, args.retriever, retriever, tools, system, teams is not None
+            client,
+            args.retriever,
+            retriever,
+            tools,
+            system,
+            teams is not None,
+            labeller=labeller,
+            teams=teams,
         )
+        | ({"label_base_url": label_url} if labeller is not None and owned else {})
         | {
             "customer": args.customer,
             "only": sorted(args.only or []),
@@ -403,7 +463,9 @@ def run(args: argparse.Namespace, client: OllamaClient | None = None, retriever=
         base_url=args.base_url if owned else None,
     )
     service = TestClient(
-        create_service(client, retriever, api, HARNESS_KEY, system=system, teams=teams)
+        create_service(
+            client, retriever, api, HARNESS_KEY, system=system, teams=teams, labeller=labeller
+        )
     )
     details = details_of(db, args.customer)
     try:
@@ -426,6 +488,9 @@ def run(args: argparse.Namespace, client: OllamaClient | None = None, retriever=
     finally:
         if owned:
             client.close()
+            if labeller is not None:
+                # Made here, as the model was.
+                labeller.close()
     rows = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
     wanted = {c["id"] for c in conversations}
     summary = {"record": made} | summarise([row for row in rows if row["id"] in wanted])

@@ -184,12 +184,42 @@ def score(value: Any) -> str:
     return f"{value:.3f}" if isinstance(value, (int, float)) else esc(value)
 
 
+# What the service did with a message on its label, as the page says it.
+ROUTES = {
+    "agent": "given to the agent",
+    "declined": "turned away by the service with the fixed sentence; the agent was not asked",
+    "handed_off": "handed over by the service; the agent was not asked",
+    "handed_off_failed": "the service's hand-over did not go through, so the agent was given "
+    "the message",
+}
+
+
+def label_html(audit: dict[str, Any]) -> str:
+    """The label the service gave the message and the route it took, or a line saying the
+    service labels nothing (`--as-measured`)."""
+    label = audit.get("label")
+    if not label:
+        return para("<strong>Label</strong>: none (the service labels nothing).")
+    team = f" to the {esc(label['team'])}" if label.get("team") else ""
+    failed = (
+        f" The label could not be made or read ({esc(label.get('error'))})."
+        if label.get("failed")
+        else ""
+    )
+    route = audit.get("routed")
+    return para(
+        f"<strong>Label</strong>: {code(label['intent'])}{team}, {seconds(label.get('seconds'))}."
+        f"{failed} <strong>Route</strong>: {esc(ROUTES.get(str(route), route))}."
+    )
+
+
 def audit_html(turn: dict[str, Any]) -> str:
-    """One turn's audit, set out to be read: the decision first, then what broke a rule,
-    then what the agent looked at and called, then the time it took. Every value is
-    escaped, whoever wrote it."""
+    """One turn's audit, set out to be read: the decision first, then the label and the
+    route the service took on it, then what broke a rule, then what the agent looked at
+    and called, then the time it took. Every value is escaped, whoever wrote it."""
     audit = turn["audit"]
     parts = [f"<h3>Turn {esc(turn['turn'])}: {esc(audit['decision_label'])}</h3>"]
+    parts.append(label_html(audit))
     if audit["ended"] != "replied":
         parts.append(
             para(f"The turn ended without a reply from the model: {code(audit['ended'])}.")
@@ -220,9 +250,9 @@ def audit_html(turn: dict[str, Any]) -> str:
         else:
             parts.append(para("No documents returned."))
     parts.append(para("<strong>Tool calls</strong>"))
-    # The hand-over the service made when the agent's was refused, after the agent's calls.
-    made = audit.get("service_hand_off")
-    calls = [*audit["tool_calls"], *([made | {"step": "service"}] if made else [])]
+    # The hand-over the service made on the label, before the agent's calls.
+    made = audit.get("label_hand_off")
+    calls = [*([made | {"step": "label"}] if made else []), *audit["tool_calls"]]
     if calls:
         rows = [
             [
@@ -241,7 +271,8 @@ def audit_html(turn: dict[str, Any]) -> str:
     lines = [
         f"Model calls: {esc(timings['model_calls'])}",
         f"First token of the first call: {seconds(timings['first_token_s'])}",
-        f"Time in the model: {seconds(timings['model_s'])}",
+        f"Label: {seconds(timings.get('label_s'))}",
+        f"Time in the agent's model calls: {seconds(timings['model_s'])}",
         f"Whole turn: {seconds(timings['turn_s'])}",
     ]
     parts.append(para("<strong>Timings</strong>"))

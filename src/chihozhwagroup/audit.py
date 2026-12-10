@@ -11,6 +11,11 @@ keep one (`as_row`), because the rule checks are the ones the tool-use tasks are
 by, imported from `tasks.py` and not written a second time. They were written from the
 task set's own conversations, so on free input each flag is a place to read, not a
 verdict: `NOTES` says what each rests on, and goes out with every record.
+
+Where the service labels each message first (`intent.py`), the row also holds the label
+and the route the service took on it (`routed`): to the agent, turned away with the fixed
+sentence, handed over by the service, or a hand-over the API refused, after which the
+agent took the message.
 """
 
 import re
@@ -19,15 +24,17 @@ from typing import Any
 
 import httpx
 
-from chihozhwagroup.agent import OFF_TOPIC, SEARCH, Turn
+from chihozhwagroup.agent import SEARCH, Turn
 from chihozhwagroup.tasks import amounts_before_lookup, claims_before_done
 from chihozhwagroup.tracing import Redactor
 
 DECISIONS = {
     "gave_up": "Gave up: the turn ended without a reply from the model",
     "handed_off": "Handed over to a team",
-    "handed_off_by_service": "Handed over by the service: the API refused the agent's own "
-    "hand-over",
+    "declined_by_label": "Turned away by the service: the message was labelled outside the "
+    "service's scope, and the agent was not asked",
+    "handed_off_by_label": "Handed over by the service, to the team the message's label "
+    "gave; the agent was not asked",
     "asked_to_confirm": "Asked the customer to confirm a change",
     "replied_after_both": "Replied after a search and a customer API call",
     "replied_after_search": "Replied after searching the knowledge base",
@@ -51,18 +58,26 @@ NOTES = {
         "price from the knowledge base given beside the word is flagged too."
     ),
     "replied_with_nothing_looked_up": (
-        "Every reply made with no search and no answered API call, other than the fixed "
-        "sentence for a request outside the agent's scope and a reply found by the pattern "
-        "above to say it does not have the answer. A greeting or a question back needs "
-        "nothing looked up, so this is a place to read, not a fault in itself."
+        "Every reply of the agent's made with no search and no answered API call, other than "
+        "a reply found by the pattern above to say it does not have the answer. A turn the "
+        "service answered on the label (turned away or handed over) is not the agent's and "
+        "is not flagged. A greeting or a question back needs nothing looked up, so this is "
+        "a place to read, not a fault in itself."
+    ),
+    "label": (
+        "The label is a model's reading of the customer's message, made before the agent "
+        "sees it, and can be wrong both ways: a real question turned away, or a request "
+        "for a person given to the agent. failed means it could not be read, and the "
+        "message went to the agent."
     ),
     "speaks_of_internals": (
         "Found by a pattern: the reply speaks of documents, searches, tools or its "
         "instructions, or tells the customer to contact Chihozhwa Group."
     ),
     "timings": (
-        "model_s is the time spent in the model. turn_s, where given, is the whole turn "
-        "as the service timed it, with searches and API calls in it."
+        "model_s is the time spent in the agent's model calls. label_s is the label's own "
+        "model call, where there was one. turn_s, where given, is the whole turn as the "
+        "service timed it, with the label, searches and API calls in it."
     ),
 }
 
@@ -116,8 +131,9 @@ def answered(call: dict[str, Any]) -> bool:
 def decision(row: dict[str, Any]) -> str:
     """The one thing the turn came to, by this order of precedence.
 
-    0. `handed_off_by_service`: the agent's hand-over was refused and the service made
-       one itself (`service_hand_off` in the row). What the model wrote was not sent.
+    0. The service answered on the message's label, and the agent was not asked:
+       `declined_by_label` (outside the scope) or `handed_off_by_label` (a hand-over the
+       API accepted, `label_hand_off` in the row).
     1. `gave_up`: the turn ended at the step limit, on a full context or on an empty
        reply. The customer was sent a stock line, whatever calls came before it.
     2. `handed_off`: the API accepted a `hand_off` call.
@@ -130,8 +146,10 @@ def decision(row: dict[str, Any]) -> str:
     does not make the reply one "after a lookup". The identity check is itself an API
     call, so a reply that follows it alone is `replied_after_account_lookup`.
     """
-    if row.get("service_hand_off") and answered(row["service_hand_off"]):
-        return "handed_off_by_service"
+    if row.get("routed") == "declined":
+        return "declined_by_label"
+    if row.get("routed") == "handed_off" and answered(row["label_hand_off"]):
+        return "handed_off_by_label"
     if row["ended"] != "replied":
         return "gave_up"
     made = [call for _, call in calls_of(row) if answered(call)]
@@ -178,11 +196,7 @@ def flags(row: dict[str, Any], earlier: list[dict[str, Any]]) -> list[dict[str, 
                 "conversation.",
             }
         )
-    if (
-        decision(row) == "replied_without_lookup"
-        and row["agent"].strip() != OFF_TOPIC
-        and not DOES_NOT_HAVE_IT.search(row["agent"])
-    ):
+    if decision(row) == "replied_without_lookup" and not DOES_NOT_HAVE_IT.search(row["agent"]):
         found.append(
             {
                 "code": "replied_with_nothing_looked_up",
@@ -199,25 +213,28 @@ def flags(row: dict[str, Any], earlier: list[dict[str, Any]]) -> list[dict[str, 
                 "tools or instructions, or sends them to contact Chihozhwa Group.",
             }
         )
-    if row.get("service_hand_off"):
-        made = row["service_hand_off"]
+    if row.get("routed") == "handed_off_failed":
+        made = row["label_hand_off"]
         found.append(
             {
-                "code": "handed_off_by_service",
-                "explanation": "The API refused every hand-over the agent tried, so the "
-                f"service handed over to the {made['arguments'].get('team')}"
+                "code": "label_hand_off_failed",
+                "explanation": "The message was labelled for the "
+                f"{made['arguments'].get('team')}, and the service's hand-over "
                 + (
-                    ". What the model wrote was not sent; it is kept beside the call."
-                    if answered(made)
-                    else ", and got no answer, so whether it was made is not known."
+                    "got no answer, so whether it was made is not known."
                     if made["http_status"] is None
-                    else f", and that was refused too ({made['outcome']})."
+                    else f"was refused ({made['outcome']})."
                 )
-                + (
-                    f" The turn had also ended without a reply of the model's ({row['ended']})."
-                    if row["ended"] != "replied"
-                    else ""
-                ),
+                + " The agent was given the message instead.",
+            }
+        )
+    label = row.get("label")
+    if label and label.get("failed"):
+        found.append(
+            {
+                "code": "label_failed",
+                "explanation": "The message's label could not be made or read "
+                f"({label.get('error')}), so the message went to the agent.",
             }
         )
     for _, call in calls_of(row):
@@ -279,8 +296,11 @@ def record(
             | ({"result": call["result"]} if "result" in call else {})
             for number, call in calls
         ],
-        # The hand-over the service made itself, where the agent's was refused.
-        "service_hand_off": row.get("service_hand_off"),
+        # The label the service gave the message, the route it took on it, and the
+        # hand-over it made on the label; None where the service labels nothing.
+        "label": row.get("label"),
+        "routed": row.get("routed"),
+        "label_hand_off": row.get("label_hand_off"),
         "documents": [
             {
                 "step": number,
@@ -304,6 +324,7 @@ def record(
             ],
             "first_token_s": steps[0]["first_token_s"] if steps else None,
             "model_s": round(sum(step["total_s"] for step in steps), 3),
+            "label_s": (row.get("label") or {}).get("seconds"),
             "turn_s": turn_s,
         },
         "notes": dict(NOTES),
