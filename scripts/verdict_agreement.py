@@ -10,7 +10,9 @@ beside the rule's.
 
 `--check` looks only at the sheet: which rows are still to do, and any cell it cannot
 read. Without it every row has to be filled in, because the output shows the rule's
-verdicts and the keys.
+verdicts and the keys. For a held-out sheet a message about a row names it by its
+number alone, and a cell that cannot be read is named by its column and not shown: what
+was typed there may be a note or a key's value.
 
 The sheet withholds the key, the question's type and the verdicts of the rule and the
 judge. It cannot know what else was in view while it was marked: `label_agreement.py`
@@ -122,17 +124,26 @@ def filled(row: dict) -> bool:
     return bool(row["verdict"])
 
 
-def problems(rows: list[dict]) -> list[str]:
+def where(row: dict, held_out: bool = False) -> str:
+    """How a message names a row: by its number, and by its id unless the sheet is held-out."""
+    return f"row {row['number']}" + ("" if held_out else f" ({row['id']})")
+
+
+def unread(row: dict, column: str, allowed: str, held_out: bool = False) -> str:
+    """What is said of a cell that cannot be read. A held-out sheet's cell is not shown:
+    what was typed in the wrong column may be a note or the value of a key."""
+    shown = "is" if held_out else f"is '{row[column]}',"
+    return f"{where(row, held_out)}: {column} {shown} not {allowed}"
+
+
+def problems(rows: list[dict], held_out: bool = False) -> list[str]:
     found = []
     for row in rows:
-        where = f"row {row['number']} ({row['id']})"
         if not filled(row):
             if row["note"]:
-                found.append(f"{where}: there is a note and no verdict")
+                found.append(f"{where(row, held_out)}: there is a note and no verdict")
         elif labels.tidy(row["verdict"]) not in VERDICTS:
-            found.append(
-                f"{where}: verdict is '{row['verdict']}', not one of {', '.join(VERDICTS)}"
-            )
+            found.append(unread(row, "verdict", f"one of {', '.join(VERDICTS)}", held_out))
     return found
 
 
@@ -356,7 +367,8 @@ def main() -> None:
             f"The sheet has {len(rows)} rows ({len(set(ids))} ids) and was written with "
             f"{record['rows']}. A row has been added, removed or repeated."
         )
-    found = problems(rows)
+    held_out = record["labels_made_from"]["split"] == "held_out"
+    found = problems(rows, held_out)
     to_do = [row for row in rows if not filled(row)]
     if args.check:
         print(f"{len(rows) - len(to_do)} of {len(rows)} rows are filled in.")
@@ -377,10 +389,10 @@ def main() -> None:
         raise SystemExit(f"{run_record_file} is not there: {args.run} is not a run folder.")
     results = written.replies(args.run)
     for row in rows:
-        where = f"Row {row['number']} ({row['id']})"
+        named = "R" + where(row, held_out)[1:]
         if written.cells_hash(row) != record["cells_sha256"].get(row["id"]):
             raise SystemExit(
-                f"{where}: the cells are not the ones the sheet was written with. A "
+                f"{named}: the cells are not the ones the sheet was written with. A "
                 "column no longer lines up with the rest, or a cell other than the "
                 "verdict and the note was changed."
             )
@@ -388,7 +400,7 @@ def main() -> None:
         if result.get("action") != row["reply_action"] or written.one_line(
             written.reply_of(result)
         ) != written.one_line(row["reply"]):
-            raise SystemExit(f"{where}: the run no longer holds the reply that was marked.")
+            raise SystemExit(f"{named}: the run no longer holds the reply that was marked.")
     run_record = json.loads(run_record_file.read_text(encoding="utf-8"))
     # A run scored again is scored whole, so its last mark is where every verdict of
     # the rule comes from. One never scored again was scored as it ran, at each commit.
@@ -413,7 +425,6 @@ def main() -> None:
         raise SystemExit(f"{args.questions} is not the question file the run was made from.")
     lines = args.questions.read_text(encoding="utf-8").splitlines()
     questions = {q["id"]: q for q in map(json.loads, lines) if q["id"] in set(ids)}
-    held_out = record["labels_made_from"]["split"] == "held_out"
     result = {
         "sheet": args.sheet.name,
         "split": record["labels_made_from"]["split"],

@@ -465,6 +465,27 @@ def test_filled_verdicts_beside_the_key_are_set_beside_the_rules(
     }
     assert result["by_kind"][kinds.LEVEL]["rows"] == 0
     assert list(result["by_kind"]) == list(kinds.KINDS)
+    # The pass mark is read where the key fits: five rows, all passed by the rule and one
+    # marked wrong, so kappa is 0. The mark is its two clauses, and the 20 points between
+    # the shares right are a figure beside it.
+    assert result["pass_mark"] == {
+        "kappa_at_least": 0.8,
+        "interval_low_at_least": 0.6,
+        "over": "the rows not marked as asking something else than the key answers",
+        "kappa": 0.0,
+        "interval_low": fits["cohens_kappa_resampled_by_answer_key"]["interval_95"][0],
+        "met": False,
+        "interval": "the one from resampling answer keys",
+        "beside_the_mark": {"points_apart": 20.0, "note": module.NOT_A_CLAUSE},
+    }
+    assert (
+        "two clauses" in result["read_with"][4]
+        and "no clause of the mark" in (result["read_with"][4])
+    )
+    # No baseline was given, so nothing is said of replies it gave too.
+    assert result["baseline"] is None
+    assert result["word_for_word_the_baselines_reply"] == {"not_counted": module.NO_BASELINE}
+    assert module.SEEN_BEFORE not in result["read_with"]
     assert result["by_run"]["run-a"]["rows"] == 5 and result["by_run"]["run-b"] == {
         "rows": 1,
         "answer_keys": 1,
@@ -520,6 +541,161 @@ def test_a_rule_that_fails_a_reply_marked_right_is_counted_the_other_way(
     assert result["kinds_read_at_commit"] == result["rule_scored_at_commit"] == "bbb"
     assert result["read_with"] == list(module.READ_WITH)
     assert set(result["worked_out_with"]) >= {"python", "scipy", "scikit-learn", "statsmodels"}
+
+
+def test_the_pass_mark_is_read_where_the_key_fits_with_the_interval_by_answer_key(monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    module = agreement_script(monkeypatch)
+
+    def mark(pairs: list[tuple[bool, bool]], key=str) -> dict:
+        """The mark on these rows of (rule, hand), each on the answer key `key` gives it."""
+        return module.pass_mark(module.against([(r, h, key(n)) for n, (r, h) in enumerate(pairs)]))
+
+    def apart(told: dict) -> float:
+        return told["beside_the_mark"]["points_apart"]
+
+    agree = [(True, True)] * 95 + [(False, False)] * 40
+    close = [*agree, (True, False), (False, True)]
+    met = mark(close)
+    assert met["met"] is True and met["kappa"] > 0.9 and met["interval_low"] >= 0.6
+    assert (apart(met), met["over"], met["interval"]) == (
+        0.0,
+        module.KEY_FITS,
+        module.BY_ANSWER_KEY,
+    )
+    # The mark for this sample is two clauses. It has none on the shares right, which the
+    # mark of the other sample's script has.
+    assert module.PASS_MARK == {"kappa_at_least": 0.8, "interval_low_at_least": 0.6}
+    assert "shares_within_points" in module.marks.PASS_MARK
+    assert set(met) == {
+        *("kappa_at_least", "interval_low_at_least", "over", "interval"),
+        *("kappa", "interval_low", "met", "beside_the_mark"),
+    }
+    assert met["beside_the_mark"]["note"] == module.NOT_A_CLAUSE
+    assert "is not a clause of it" in module.NOT_A_CLAUSE
+    # Kappa short of the mark, with a narrow interval and the shares right the same.
+    many = [(True, True)] * 300 + [(False, False)] * 140
+    short = mark([*many, *[(True, False), (False, True)] * 30])
+    assert 0.6 <= short["interval_low"] < short["kappa"] < 0.8
+    assert apart(short) == 0.0 and short["met"] is False
+    # The low end of the interval short of it. The interval is the one that resamples
+    # answer keys: the same rows that meet the mark with a key apiece do not on two keys,
+    # where a resample that draws one key twice holds no agreement beyond chance.
+    on_two = module.against([(r, h, "a" if r and h else "b") for r, h in close])
+    grouped = module.pass_mark(on_two)
+    assert grouped["kappa"] == met["kappa"] and apart(grouped) == 0.0
+    assert grouped["interval_low"] < 0.6 and grouped["met"] is False
+    assert on_two["cohens_kappa"]["interval_95"][0] >= 0.6
+    assert (
+        grouped["interval_low"]
+        == (on_two["cohens_kappa_resampled_by_answer_key"]["interval_95"][0])
+    )
+    # The rule's share right more than five points from the hand's, above it and below:
+    # both clauses hold, so the mark is met, and the points are given beside it. The
+    # other sample's mark, which has a clause on them, is not met on the same rows.
+    for pair in ((True, False), (False, True)):
+        rows = [*agree, *[pair] * 9]
+        far = mark(rows)
+        assert far["kappa"] >= 0.8 and far["interval_low"] >= 0.6
+        assert apart(far) == 6.2 and far["met"] is True
+        assert module.marks.pass_mark(module.marks.against(rows, "rule"))["met"] is False
+    # The points are worked out from the counts, on either side of five: 90 of 120 by the
+    # rule and 84 by hand, then one row fewer. Neither moves the mark.
+    edge = [(True, True)] * 84 + [(True, False)] * 6 + [(False, False)] * 30
+    for rows, points in ((edge, 5.0), (edge[:-1], 5.0), ([*edge, (True, False)], 5.8)):
+        told = mark(rows)
+        assert apart(told) == points
+        assert told["met"] is (told["kappa"] >= 0.8 and told["interval_low"] >= 0.6)
+    # No mark where kappa is not defined, or there is no row, and no points then.
+    assert mark([(True, True)] * 3)["met"] is None
+    assert "beside_the_mark" not in mark([(True, True)] * 3)
+    none = module.pass_mark(module.against([]))
+    assert none["met"] is None and none["over"] == module.KEY_FITS
+
+
+def baseline_run(runs: Path, replies: dict[str, tuple[str, str]], **inputs) -> Path:
+    """A run of the same questions as the sheet's runs, to compare their replies with."""
+    folder = runs / "baseline"
+    folder.mkdir()
+    made = json.loads((runs / "run-a" / "run.json").read_text())
+    made = {"inputs": made["inputs"] | inputs, "commits": ["aaa"]}
+    (folder / "run.json").write_text(json.dumps(made))
+    by_id = {q["id"]: q for q in QUESTIONS}
+    rows = [
+        {"id": i, "text": f" as asked {i}? ", "reply": reply} | score(by_id[i], action, reply)
+        for i, (action, reply) in replies.items()
+    ]
+    (folder / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return folder
+
+
+def test_replies_that_are_word_for_word_the_baselines_are_counted(drawn, monkeypatch, capsys):
+    sheet, runs, write, read_back = drawn
+    write_sheet(monkeypatch, capsys, write)
+    fill(sheet, VERDICTS)
+    module = agreement_script(monkeypatch)
+    baseline = baseline_run(
+        runs,
+        {
+            # The same reply as the run's, to three questions where the key fits.
+            "k-1": RUN_A["k-1"],
+            "k-5": RUN_A["k-5"],
+            "k-6": RUN_A["k-6"],
+            # The same words where the baseline did not answer, and the same but for a
+            # line end: neither is the baseline's reply word for word.
+            "k-2": ("decline", RUN_A["k-2"][1]),
+            "k-4": ("answer", "You set it yourself in the app."),
+            # The same reply on a row marked as asking something else, and on the row
+            # marked unsure, which is in neither count.
+            "k-11": RUN_B["k-11"],
+            "k-3": RUN_A["k-3"],
+        },
+    )
+    command = [*read_back, "--runs", str(runs), "--baseline", str(baseline)]
+    monkeypatch.setattr(sys, "argv", command)
+    module.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["word_for_word_the_baselines_reply"] == {
+        "where_the_key_fits": {"count": 3, "of": 5},
+        "all_rows_given_a_verdict": {"count": 4, "of": 6},
+        "where_the_key_fits_by_run": {
+            "run-a": {"count": 3, "of": 5},
+            "run-b": {"count": 0, "of": 0},
+        },
+    }
+    assert result["baseline"] == {
+        "run": "baseline",
+        "results_sha256": file_hash(baseline / "results.jsonl"),
+    }
+    assert result["read_with"][-1] == module.SEEN_BEFORE
+    assert "not a new one for the rule to read" in module.SEEN_BEFORE
+    # Nothing else of the comparison moves with the baseline given.
+    monkeypatch.setattr(sys, "argv", [*read_back, "--runs", str(runs)])
+    module.main()
+    plain = json.loads(capsys.readouterr().out)
+    moved = sorted(name for name in result if result[name] != plain[name])
+    assert moved == ["baseline", "read_with", "word_for_word_the_baselines_reply"]
+    # A baseline with no row for a question of the sheet is not compared: a run that is
+    # not finished would have a reply it has not given yet counted as one that differs.
+    whole = (baseline / "results.jsonl").read_text()
+    rows = whole.splitlines(keepends=True)
+    assert len(rows) == 7
+    (baseline / "results.jsonl").write_text("".join(rows[:2] + rows[3:6]))
+    stops(module, monkeypatch, command, "baseline has no row for 2 of the sheet's 7 questions (")
+    stops(module, monkeypatch, command, "give --baseline a run that is finished")
+    (baseline / "results.jsonl").write_text("")
+    stops(module, monkeypatch, command, "no row for 7 of the sheet's 7 questions (rows 1 to 7)")
+    (baseline / "results.jsonl").write_text(whole)
+    # One of the sheet's own runs is not a baseline for them.
+    own = [*read_back, "--runs", str(runs), "--baseline", str(runs / "run-a")]
+    stops(module, monkeypatch, own, "run-a is one of the sheet's runs")
+    (baseline / "results.jsonl").unlink()
+    stops(module, monkeypatch, command, "results.jsonl is not there")
+    (baseline / "run.json").unlink()
+    stops(module, monkeypatch, command, "run.json is not there: it is not a run folder")
+    baseline.rmdir()
+    baseline_run(runs, {"k-1": RUN_A["k-1"]}, wording="another")
+    stops(module, monkeypatch, command, "baseline is not made from the questions, wording")
 
 
 def test_kappa_is_resampled_by_answer_key(monkeypatch):

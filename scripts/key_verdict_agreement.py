@@ -8,9 +8,20 @@ back and sets the hand's verdict beside the rule's on the same reply.
 
     uv run python scripts/key_verdict_agreement.py data/labels/key-verdicts-development.csv --runs data/runs --out data/labels/key-verdicts-development-agreement.json
 
+    uv run python scripts/key_verdict_agreement.py data/labels/key-verdicts-development.csv --runs data/runs --baseline data/runs/baseline-development-f307f40
+
 `--check` looks only at the sheet: which rows are still to do, and any cell it cannot
 read. Without it every row has to be filled in, because the output shows the rule's
 verdicts. `--runs` is the folder the sheet's runs are in.
+
+`--baseline` is the folder of the run the sheet's runs are changes to. With it the
+output counts the replies that are word for word that run's reply to the same question:
+a change run often gives the baseline's reply again, and where the rule was written
+with the baseline's replies in view such a reply is not a new one for it. The baseline
+has to be made from the same questions, wording and knowledge base as the sheet's runs,
+to hold a row for every question of the sheet, and may not be one of them: a run that
+is not finished would have its missing rows counted as replies it did not give.
+Without `--baseline` the count is left out, and the output says so.
 
 Before anything is compared, each row's cells are checked against the hash in the
 sheet's record, and its reply against the run's rows as they are now. The runs have to
@@ -27,6 +38,13 @@ What is reported:
   because several rows may rest on one key and are not independent. The second is the
   one to go by. The Wilson interval counts rows apart.
 - The same over the rows not marked as asking something else than the key answers.
+- The pass mark, which was set before the sheet was marked. It has two clauses: kappa
+  of 0.80 or more, and the lower end of its interval at 0.60 or more. It is taken over
+  the rows where the key fits the question as asked, and the interval is the one from
+  resampling answer keys. How far the share right by rule is from the share right by
+  hand is given beside the mark, in points. That is a figure to read and not a clause:
+  the mark for this sample was set without one, so whether it is met does not depend
+  on it. (The mark `verdict_agreement.py` holds, for another sample, has such a clause.)
 - By kind of key and by run: the rows, the answer keys they rest on, and how many the
   rule passed that the hand marked wrong and failed that the hand marked right.
 - Every disagreement, to be read by hand, with the key, the reply and both verdicts.
@@ -73,6 +91,39 @@ READ_WITH = (
         "every row has the one verdict from both counts as kappa 1."
     ),
     "The counts by kind and by run are small. They show where to read, not a rate.",
+    (
+        "The pass mark was set before the sheet was marked, and has two clauses: kappa "
+        "of 0.80 or more, and the lower end of its interval at 0.60 or more. It is taken "
+        "over the rows not marked as asking something else than the key answers, with "
+        "the interval of kappa that resamples answer keys. `beside_the_mark` gives how "
+        "far the share right by rule is from the share right by hand, in points: a "
+        "figure to read, which is no clause of the mark and does not decide `met`. It "
+        "is a mark for this sample, read with the marker having seen the key."
+    ),
+)
+# The mark for this sample, set before the sheet was marked: these two clauses and no
+# other. The mark of `verdict_agreement.py` has a third, on the shares right, which was
+# not set for this sample.
+PASS_MARK = {name: marks.PASS_MARK[name] for name in ("kappa_at_least", "interval_low_at_least")}
+KEY_FITS = "the rows not marked as asking something else than the key answers"
+BY_ANSWER_KEY = "the one from resampling answer keys"
+NOT_A_CLAUSE = (
+    "How far the share right by rule is from the share right by hand, in points, worked "
+    "out from the counts. It is given to be read beside the mark and is not a clause of "
+    "it: `met` is decided on kappa and the lower end of its interval alone."
+)
+WORD_FOR_WORD = "word_for_word_the_baselines_reply"
+NO_BASELINE = (
+    "Not counted: give --baseline the folder of the run the sheet's runs are changes to, "
+    "to count the replies that are word for word its reply to the same question."
+)
+SEEN_BEFORE = (
+    f"`{WORD_FOR_WORD}` counts the replies that are the baseline's reply to the same "
+    "question, letter for letter, where the baseline answered too. Such a reply is not "
+    "a new one for the rule to read: where the rule was written or changed with the "
+    "baseline's replies in view, it may have been shaped on that very text. The count "
+    "says how many of the rows are of that kind. The agreement is not given apart for "
+    "them here."
 )
 
 
@@ -80,10 +131,7 @@ def problems(rows: list[dict]) -> list[str]:
     found = marks.problems(rows)
     for row in rows:
         if labels.tidy(row["asks_something_else"]) not in ("", "yes", "no"):
-            found.append(
-                f"row {row['number']} ({row['id']}): asks_something_else is "
-                f"'{row['asks_something_else']}', not yes, no or empty"
-            )
+            found.append(marks.unread(row, "asks_something_else", "yes, no or empty"))
     return found
 
 
@@ -138,6 +186,60 @@ def against(marked: list[tuple[bool, bool, str]]) -> dict:
     }
 
 
+def pass_mark(result: dict) -> dict:
+    """Whether the rule's agreement with the hand, where the key fits, meets the mark.
+
+    The mark is kappa and the lower end of its interval, and nothing else. The interval
+    read is the one from resampling answer keys, since several rows may rest on one key.
+    The points between the two shares right are given beside it and decide nothing.
+    """
+    mark = PASS_MARK | {"over": KEY_FITS, "interval": BY_ANSWER_KEY}
+    measured = result.get("cohens_kappa_resampled_by_answer_key", {})
+    if measured.get("kappa") is None:
+        return mark | {"met": None, "note": "kappa is not defined on these rows"}
+    by_rule, by_hand = result["right_by_the_rule"]["count"], result["right_by_hand"]["count"]
+    return mark | {
+        "kappa": measured["kappa"],
+        "interval_low": measured["interval_95"][0],
+        "met": measured["kappa"] >= PASS_MARK["kappa_at_least"]
+        and measured["interval_95"][0] >= PASS_MARK["interval_low_at_least"],
+        "beside_the_mark": {
+            "points_apart": round(100 * abs(by_rule - by_hand) / result["rows"], 1),
+            "note": NOT_A_CLAUSE,
+        },
+    }
+
+
+def word_for_word(
+    ids: list[str], fits: set[str], drawn: dict[str, dict], results: dict, baseline: dict
+) -> dict:
+    """How many of the marked replies are the baseline's reply to the same question.
+
+    `ids` are the rows given a verdict of right or wrong, and `fits` those among them
+    where the key fits the question as asked.
+    """
+
+    def same(i: str) -> bool:
+        # The baseline holds a row for every question of the sheet: that is checked
+        # before anything is counted, so no reply is missed for want of a row.
+        before = baseline[i]
+        reply = results[drawn[i]["run"]][i]["reply"]
+        return before.get("action") == "answer" and before.get("reply") == reply
+
+    def counted(among: list[str]) -> dict:
+        return {"count": sum(1 for i in among if same(i)), "of": len(among)}
+
+    where_it_fits = [i for i in ids if i in fits]
+    runs = sorted({drawn[i]["run"] for i in ids})
+    return {
+        "where_the_key_fits": counted(where_it_fits),
+        "all_rows_given_a_verdict": counted(ids),
+        "where_the_key_fits_by_run": {
+            run: counted([i for i in where_it_fits if drawn[i]["run"] == run]) for run in runs
+        },
+    }
+
+
 def counts(marked: list[tuple[bool, bool, str]]) -> dict:
     pairs = [(rule, hand) for rule, hand, _ in marked]
     return {
@@ -150,8 +252,16 @@ def counts(marked: list[tuple[bool, bool, str]]) -> dict:
     }
 
 
-def agreement(rows: list[dict], drawn: dict[str, dict], results: dict[str, dict]) -> dict:
-    """`drawn` is the record's run and kind of each row; `results` each run's rows by id."""
+def agreement(
+    rows: list[dict],
+    drawn: dict[str, dict],
+    results: dict[str, dict],
+    baseline: dict[str, dict] | None = None,
+) -> dict:
+    """`drawn` is the record's run and kind of each row; `results` each run's rows by id.
+
+    `baseline` is the baseline run's rows by id, where its replies are to be compared.
+    """
 
     def by_rule(i: str) -> bool:
         return bool(results[drawn[i]["run"]][i]["correct"])
@@ -185,14 +295,21 @@ def agreement(rows: list[dict], drawn: dict[str, dict], results: dict[str, dict]
         }
 
     runs = sorted({entry["run"] for entry in drawn.values()})
+    where_it_fits = against(marked(i for i in hand if i in fits))
     return {
         "rows": len(rows),
         "verdicts": dict(Counter(labels.tidy(row["verdict"]) for row in rows).most_common()),
         "marked_as_asking_something_else": sum(
             1 for row in rows if labels.tidy(row["asks_something_else"]) == "yes"
         ),
+        "pass_mark": pass_mark(where_it_fits),
         "rule_against_hand": against(marked(hand)),
-        "rule_against_hand_where_the_key_fits": against(marked(i for i in hand if i in fits)),
+        "rule_against_hand_where_the_key_fits": where_it_fits,
+        WORD_FOR_WORD: (
+            {"not_counted": NO_BASELINE}
+            if baseline is None
+            else word_for_word(list(hand), fits, drawn, results, baseline)
+        ),
         "by_kind": split_by("kind", list(written.KINDS)),
         "by_run": split_by("run", runs),
         "to_read": {
@@ -208,6 +325,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("sheet", type=data_path)
     parser.add_argument("--runs", type=data_path, help="the folder the sheet's runs are in")
+    parser.add_argument(
+        "--baseline", type=data_path, help="the run folder the sheet's runs are changes to"
+    )
     parser.add_argument("--check", action="store_true", help="look at the sheet only")
     parser.add_argument("--out", type=data_path)
     args = parser.parse_args()
@@ -275,6 +395,37 @@ def main() -> None:
         if result.get("correct") is None:
             raise SystemExit(f"{where}: the run has no verdict of the rule on this reply.")
     rule_at = scored_at(records)
+    baseline, compared_with = None, None
+    if args.baseline:
+        if args.baseline.name in record["runs"]:
+            raise SystemExit(
+                f"{args.baseline.name} is one of the sheet's runs: its replies would each "
+                "be compared with themselves. Give --baseline the run they are changes to."
+            )
+        baseline_record_file = args.baseline / "run.json"
+        if not baseline_record_file.exists():
+            raise SystemExit(f"{baseline_record_file} is not there: it is not a run folder.")
+        made = written.made_from(json.loads(baseline_record_file.read_text(encoding="utf-8")))
+        if any(made != written.made_from(record["runs"][name]) for name in record["runs"]):
+            raise SystemExit(
+                f"{args.baseline.name} is not made from the questions, wording and knowledge "
+                "base the sheet's runs were made from, so its reply to a question is not a "
+                "reply to the same thing asked."
+            )
+        baseline = verdict_sheet.replies(args.baseline)
+        without = [row for row in rows if row["id"] not in baseline]
+        if without:
+            raise SystemExit(
+                f"{args.baseline.name} has no row for {len(without)} of the sheet's "
+                f"{len(rows)} questions (rows "
+                f"{labels.still_to_do(rows, lambda row: row['id'] in baseline)}). A reply "
+                "it has not given would be counted as one that differs: give --baseline a "
+                "run that is finished and asked every question of the sheet."
+            )
+        compared_with = {
+            "run": args.baseline.name,
+            "results_sha256": file_hash(args.baseline / "results.jsonl"),
+        }
     at = commit()
     if args.out:
         if args.out in (args.sheet, record_file) or args.out.exists():
@@ -294,14 +445,19 @@ def main() -> None:
     result = {
         "sheet": args.sheet.name,
         "runs": sorted(record["runs"]),
-        "read_with": [*READ_WITH, *([another_rule] if record["commit"] != rule_at else [])],
+        "read_with": [
+            *READ_WITH,
+            *([another_rule] if record["commit"] != rule_at else []),
+            *([SEEN_BEFORE] if baseline is not None else []),
+        ],
         "kinds_read_at_commit": record["commit"],
         "sheet_sha256": file_hash(args.sheet),
         "made_from": {k: v for k, v in record.items() if k not in ("row", "runs")},
         "rule_scored_at_commit": rule_at,
+        "baseline": compared_with,
         "compared_at_commit": at,
         "worked_out_with": labels.versions(),
-    } | agreement(rows, drawn, results)
+    } | agreement(rows, drawn, results, baseline)
     text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

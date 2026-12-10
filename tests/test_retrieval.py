@@ -717,7 +717,8 @@ def test_the_questions_a_comparison_measures_are_chosen_and_told(tmp_path):
         questions=file, kb=kb, split="development", not_in=file, sample=0, seed=1, depths=[5],
         rerank=[], rerank_depth=50, wording=None, expected=None,
     )  # fmt: skip
-    told = compare.measured_on(args, asked[:2])
+    plain = {"keyword": compare.index_of(KeywordIndex(kb))}
+    told = compare.measured_on(args, asked[:2], plain)
     assert (
         told["questions"]
         == baseline.provenance.file_hash(file)
@@ -729,7 +730,7 @@ def test_the_questions_a_comparison_measures_are_chosen_and_told(tmp_path):
     folder.mkdir()
     (folder / "model.onnx").write_bytes(b"weights")
     args.rerank, args.rerank_depth = [folder], 20
-    told = compare.measured_on(args, asked[:2])
+    told = compare.measured_on(args, asked[:2], plain)
     assert told["rerankers"] == {"some-reranker": baseline.provenance.file_hash(folder)}
     assert told["rerank_depth"] == 20
     # Nothing is said of wording or of an expected action where neither was asked for.
@@ -737,7 +738,7 @@ def test_the_questions_a_comparison_measures_are_chosen_and_told(tmp_path):
     # The record says how deep the one search went, and that a shallower figure is cut
     # from it.
     args.depths = [5, 20, 10]
-    told = compare.measured_on(args, asked[:2])
+    told = compare.measured_on(args, asked[:2], plain)
     assert (told["depths"], told["searched_to_depth"]) == ([5, 20, 10], 20)
     assert told["shallower_depths"] == compare.CUT_FROM_ONE_SEARCH
     assert "the best of that one search, cut to the depth" in told["shallower_depths"]
@@ -820,6 +821,70 @@ def test_a_comparison_reads_the_questions_as_an_answering_run_asks_them(
     monkeypatch.setattr("sys.argv", ["compare_retrievers.py", *nothing])
     with pytest.raises(SystemExit, match="No question is left to measure"):
         compare.main()
+
+
+def test_each_share_of_a_comparison_has_its_count_beside_it(tmp_path, monkeypatch, capsys):
+    compare = load("compare_retrievers")
+    kb, questions, wording = as_asked(tmp_path)
+    given = ["--kb", str(kb), "--questions", str(questions), "--split", "development"]
+    given += ["--depths", "1", "3", "--wording", str(wording), "--sections"]
+    measured = compared(compare, monkeypatch, capsys, *given)
+    whole = measured["searches"]["keyword"]
+    # Two of the three questions find the page that states their fact first, and all
+    # three have it in the best three.
+    assert (whole["questions"], whole["coverage_at_1"]) == (3, 0.6667)
+    assert whole["coverage_at_1_counted"] == {"count": 2, "of": 3}
+    assert whole["coverage_at_3_counted"] == {"count": 3, "of": 3}
+    assert whole["any_relevant_at_1_counted"] == {"count": 2, "of": 3}
+    # No question has a trap: the share is not given, and its count says out of none.
+    assert whole["trap_at_1"] is None and whole["trap_at_1_counted"] == {"count": 0, "of": 0}
+    # Every name an earlier result has is still there, with the value it had.
+    assert [name for name in whole if not name.endswith("_counted")] == [
+        *("questions", "ms_per_question"),
+        *("coverage_at_1", "any_relevant_at_1", "trap_at_1", "questions_with_a_trap"),
+        *("coverage_at_3", "any_relevant_at_3", "trap_at_3"),
+    ]
+    assert (whole["coverage_at_3"], whole["any_relevant_at_1"]) == (1.0, 0.6667)
+    cut = measured["searches"]["keyword, by section"]
+    assert "coverage_at_1_from_whole_documents_counted" in cut
+    assert "questions_with_a_section_at_1" in cut and "documents_cut_into_sections" in cut
+    # Each count gives the share beside it, in every search.
+    for search in measured["searches"].values():
+        counts = {name: value for name, value in search.items() if name.endswith("_counted")}
+        assert len(counts) == 2 * (4 if "documents_cut_into_sections" in search else 3)
+        for name, told in counts.items():
+            share = search[name.removesuffix("_counted")]
+            assert set(told) == {"count", "of"} and type(told["count"]) is int
+            assert share == (round(told["count"] / told["of"], 4) if told["of"] else None)
+    # What the figures rest on is said with what they were measured on.
+    notes = measured["measured_on"]["read_with"]
+    assert notes[:2] == list(compare.READ_WITH) and len(notes) == 3
+    assert "under the same name ending `_counted`" in notes[0]
+    assert "machine-reworded form" in notes[1] and "that rewording's known error" in notes[1]
+    # The time is said of the searches that were made: both are keyword searches, which
+    # call no model, and nothing is said of an embedding model or a reranker.
+    assert notes[2] == (f"{compare.TIMED} No model is called by: keyword; keyword, by section.")
+    assert "`ms_per_question` is the time a search took as this process measured it" in notes[2]
+    assert "It is not the wait of a customer: no chat model is called" in notes[2]
+    assert list(measured) == ["measured_on", "searches", "measured_with"]
+
+
+def test_a_trap_is_counted_out_of_the_questions_that_have_one(tmp_path):
+    compare = load("compare_retrievers")
+    kb = small_kb(tmp_path)
+    records = [json.loads(line) for line in (kb / "manifest.jsonl").read_text().splitlines()]
+    relevance = DocumentIndex([record | {"doc_id": record["path"]} for record in records])
+    # The page about the bill states the value that is this question's trap. It is not
+    # the first page found, and is among the best three.
+    trapped = a_question(id="q-1", traps=[{"atom": "policy.bill.day", "value": 1}])
+    plain = a_question(id="q-2", text="When is the bill sent?", needs=[need("policy.bill.day", 1)])
+    search = compare.measure(KeywordIndex(kb), [trapped, plain], relevance, [1, 3])
+    assert search["questions_with_a_trap"] == 1
+    assert (search["trap_at_1"], search["trap_at_1_counted"]) == (0.0, {"count": 0, "of": 1})
+    assert (search["trap_at_3"], search["trap_at_3_counted"]) == (1.0, {"count": 1, "of": 1})
+    assert search["coverage_at_1_counted"] == {"count": 2, "of": 2}
+    # Whole documents alone: nothing is said of sections.
+    assert not any("whole_documents" in name or "section" in name for name in search)
 
 
 def test_a_comparison_is_kept_with_its_options_indexes_and_libraries(tmp_path, monkeypatch, capsys):
@@ -939,6 +1004,67 @@ def test_a_dense_and_a_fused_search_are_recorded_with_what_they_rank_with(tmp_pa
     assert compare.index_of(HybridIndex(keywords, dense, depth=20))["fusion"]["depth"] == 20
     # Keyword search is recorded with neither.
     assert set(compare.index_of(keywords)) == {"index_entries", "documents", "bm25"}
+
+
+def test_the_note_on_a_searchs_time_says_what_that_search_calls(tmp_path, monkeypatch, capsys):
+    compare = load("compare_retrievers")
+    kb, questions, _ = as_asked(tmp_path)
+    made = []
+
+    def stand_in(name: str, kb_dir: Path, **options):
+        """The searches as the command builds them, with a stand-in for the embedding model."""
+        made.append(name)
+        keywords = KeywordIndex(kb_dir)
+        if name == "keyword":
+            return keywords
+        dense = DenseIndex(keywords, WordEmbedder(), None)
+        return dense if name == "dense" else HybridIndex(keywords, dense)
+
+    monkeypatch.setattr(compare, "make_retriever", stand_in)
+    given = ["compare_retrievers.py", "--kb", str(kb), "--questions", str(questions)]
+    given += ["--split", "development", "--depths", "1"]
+    monkeypatch.setattr("sys.argv", [*given, "--retrievers", "dense", "hybrid"])
+    compare.main()
+    note = json.loads(capsys.readouterr().out)["measured_on"]["read_with"][-1]
+    assert made == ["dense", "hybrid"]
+    # Every question of a dense or fused search is sent to the embedding model: the note
+    # does not say that no model is called, or that nothing is sent or received.
+    assert note == (
+        f"{compare.TIMED} Every question is sent to the embedding model and its answer "
+        "waited for, a request to the model's server, and that wait is in the time of: "
+        "dense (stand-in-embedder); hybrid (stand-in-embedder)."
+    )
+    assert "No model is called" not in note and "nothing is sent or received" not in note
+    # With keyword search beside them, each is said for the search it holds for.
+    monkeypatch.setattr("sys.argv", [*given, "--retrievers", "keyword", "dense"])
+    compare.main()
+    note = json.loads(capsys.readouterr().out)["measured_on"]["read_with"][-1]
+    assert "No model is called by: keyword. Every question is sent" in note
+    assert note.endswith("in the time of: dense (stand-in-embedder).")
+    # A reranked search: the first search under it calls no model, and the reranker reads
+    # every pair. It is not among the searches that call none.
+    first = KeywordIndex(kb)
+
+    class Stand:
+        source = "repository: someone/tiny"
+
+    name = "keyword, best 20 reranked by tiny"
+    indexes = {
+        "keyword": compare.index_of(first),
+        name: compare.index_of(RerankedIndex(first, Stand(), 20)),
+    }
+    note = compare.timed(indexes)
+    assert note == (
+        f"{compare.TIMED} No model is called by: keyword. A reranker reads every pair of "
+        "question and document in this process, after the first search, and that is in the "
+        f"time of: {name}."
+    )
+    # A reranker over a dense search is said under both.
+    dense = DenseIndex(first, WordEmbedder(), None)
+    both = compare.timed({"reranked dense": compare.index_of(RerankedIndex(dense, Stand(), 20))})
+    assert "No model is called by" not in both
+    assert "in the time of: reranked dense (stand-in-embedder)." in both
+    assert both.endswith("that is in the time of: reranked dense.")
 
 
 def test_a_reranked_search_is_recorded_with_the_index_under_it(tmp_path):

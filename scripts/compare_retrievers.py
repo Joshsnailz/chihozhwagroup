@@ -54,6 +54,16 @@ answering run's rows give. The result says so where it is read: `measured_on` ho
 the depth the one search was made to, and a note that a shallower figure is cut from
 it.
 
+Each share is given with its count beside it, under the same name ending `_counted`:
+`count` of `of` questions. The count of a trap is out of the questions that have one.
+`measured_on` holds a `read_with` list of what the figures rest on and do not show:
+that a question a wording file rewords is measured in its reworded form and carries
+that rewording's known error, and what `ms_per_question` holds. That last note is
+written from the searches that were made: keyword search calls no model, dense and
+fused search send every question to the embedding model and wait for its answer, and a
+reranked search has the reranker read every pair, and each of those is in the time of
+the search that does it. For none of them is it the wait of a customer.
+
 `--out` writes the result with what it was measured on: the files' hashes, the options,
 each reranker folder's hash and the commit. `measured_with` holds the options as given,
 the versions of the libraries, and for each search how many entries its index holds and
@@ -99,6 +109,54 @@ CUT_FROM_ONE_SEARCH = (
     "always the five a search for five gives: a shallower figure can differ a little from "
     "the one a search made to that depth gives, and from an answering run's rows."
 )
+READ_WITH = (
+    (
+        "Each share has its count beside it under the same name ending `_counted`: "
+        "`count` of `of` questions. `trap_at_N` is out of the questions that have a trap, "
+        "and is not given where there is none."
+    ),
+    (
+        "The questions are measured in the wording the files give them. Where a wording "
+        "file gives a question a machine-reworded form, that form is the one searched "
+        "with, and it carries that rewording's known error: some rewordings ask something "
+        "else than the question the answer key was built for, and coverage is still "
+        "counted against that key. `of_each_wording`, where it is given, says how many "
+        "questions were asked in each wording."
+    ),
+)
+TIMED = (
+    "`ms_per_question` is the time a search took as this process measured it, the "
+    "questions one after another, with whatever else the machine was doing, and the "
+    "first question may carry the cost of loading. It is not the wait of a customer: no "
+    "chat model is called and no reply is written. What the time holds differs by search."
+)
+
+
+def timed(indexes: dict[str, dict]) -> str:
+    """What `ms_per_question` holds for each search made, by what the search ranks with.
+
+    `indexes` is what `index_of` gives for each search, under the search's name.
+    """
+    embedded = {
+        name: told["embedding"]["model"] for name, told in indexes.items() if "embedding" in told
+    }
+    reranked = [name for name, told in indexes.items() if "reranker_source" in told]
+    plain = [name for name in indexes if name not in embedded and name not in reranked]
+    said = [TIMED]
+    if plain:
+        said.append(f"No model is called by: {'; '.join(plain)}.")
+    if embedded:
+        models = "; ".join(f"{name} ({model})" for name, model in embedded.items())
+        said.append(
+            "Every question is sent to the embedding model and its answer waited for, a "
+            f"request to the model's server, and that wait is in the time of: {models}."
+        )
+    if reranked:
+        said.append(
+            "A reranker reads every pair of question and document in this process, after "
+            f"the first search, and that is in the time of: {'; '.join(reranked)}."
+        )
+    return " ".join(said)
 
 
 def rows(path: Path) -> list[dict]:
@@ -136,13 +194,23 @@ def measure(retriever, questions: list[dict], relevance: DocumentIndex, depths: 
                 with_trap += 1
                 trapped += any(path in traps for path in top)
         result[f"coverage_at_{depth}"] = round(covered / len(questions), 4)
+        result[f"coverage_at_{depth}_counted"] = counted(covered, len(questions))
         if by_section:
-            result[f"coverage_at_{depth}_from_whole_documents"] = round(surely / len(questions), 4)
+            name = f"coverage_at_{depth}_from_whole_documents"
+            result[name] = round(surely / len(questions), 4)
+            result[f"{name}_counted"] = counted(surely, len(questions))
             result[f"questions_with_a_section_at_{depth}"] = with_section
         result[f"any_relevant_at_{depth}"] = round(found / len(questions), 4)
+        result[f"any_relevant_at_{depth}_counted"] = counted(found, len(questions))
         result[f"trap_at_{depth}"] = round(trapped / with_trap, 4) if with_trap else None
+        result[f"trap_at_{depth}_counted"] = counted(trapped, with_trap)
         result["questions_with_a_trap"] = with_trap
     return result
+
+
+def counted(count: int, of: int) -> dict[str, int]:
+    """The count a share was worked out from, and how many questions it is out of."""
+    return {"count": int(count), "of": of}
 
 
 def chosen(
@@ -169,8 +237,12 @@ def chosen(
     return kept
 
 
-def measured_on(args: argparse.Namespace, questions: list[dict]) -> dict:
-    """What a result was measured on, so that it can be made again and is not read as more."""
+def measured_on(args: argparse.Namespace, questions: list[dict], indexes: dict[str, dict]) -> dict:
+    """What a result was measured on, so that it can be made again and is not read as more.
+
+    `indexes` is each search's index as `index_of` gives it: the note on the time a
+    search took says what that search calls.
+    """
     told = {
         "commit": commit(),
         "questions": file_hash(args.questions),
@@ -184,6 +256,7 @@ def measured_on(args: argparse.Namespace, questions: list[dict]) -> dict:
         "depths": args.depths,
         "searched_to_depth": max(args.depths),
         "shallower_depths": CUT_FROM_ONE_SEARCH,
+        "read_with": [*READ_WITH, timed(indexes)],
         "rerank_depth": args.rerank_depth if args.rerank else None,
         "rerankers": {folder.name: file_hash(folder) for folder in args.rerank},
     }
@@ -349,7 +422,7 @@ def main() -> None:
         }
         indexes[name] = index_of(reranked)
     measured = {
-        "measured_on": measured_on(args, questions),
+        "measured_on": measured_on(args, questions, indexes),
         "searches": result,
         "measured_with": measured_with(args, indexes),
     }

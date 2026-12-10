@@ -86,6 +86,9 @@ QUESTIONS = [
     question(12, needs=[*ZONE[:1], question(11)["needs"][0]]),
     question(13, key="lookup:plan-11"),
 ]
+# What no output for the held-out sheet may hold of its one row, g-6: the key's value,
+# the key's id past the colon, the question, the answer and the question's id.
+HIDDEN = ("£16.06", "plan-6", "plan 6", "1606", "g-6")
 # The verdict, asks_something_else and note for each row of the development sheet.
 MARKS = {
     "g-1": ("wrong", "", "adds the setup fee"),
@@ -410,7 +413,7 @@ def test_the_rows_kept_back_are_written_to_a_sheet_of_their_own(made, monkeypatc
     )
     module.main()
     result = json.loads(capsys.readouterr().out)
-    assert result["rows"] == 2 and len(result["read_with"]) == 5
+    assert result["rows"] == 2 and len(result["read_with"]) == len(module.READ_WITH) + 1
     assert "not in an earlier sheet of the split (gold-keys.csv: 6 rows)" in result["read_with"][-1]
     # Nothing is left once every row is in an earlier sheet, and an earlier sheet has to
     # be one of this split's.
@@ -428,22 +431,184 @@ def test_the_rows_kept_back_are_written_to_a_sheet_of_their_own(made, monkeypatc
     assert not sheet.with_name("third.csv").exists()
 
 
-def test_the_count_of_a_held_out_sheet_says_what_may_be_changed_from_it(made, monkeypatch, capsys):
+def held_out_sheet(made, monkeypatch, capsys, marks: dict[str, tuple[str, str, str]]) -> Path:
+    """A held-out sheet of the one held-out gold question that is not blind, filled in."""
     questions, sheet, write = made
     apart = sheet.with_name("held-out.csv")
     held_out = [*write[:-6], "--wording", "--split", "held_out", "--out", str(apart)]
     write_sheet(monkeypatch, capsys, with_both(held_out, questions))
-    fill(apart, {"g-6": ("wrong", "", "the fee is left out")})
+    fill(apart, marks)
+    return apart
+
+
+@pytest.mark.parametrize("verdict", ["wrong", "unsure"])
+def test_the_count_of_a_held_out_sheet_holds_no_key_question_or_note(
+    made, monkeypatch, capsys, tmp_path, verdict
+):
+    questions = made[0]
+    apart = held_out_sheet(made, monkeypatch, capsys, {"g-6": (verdict, "yes", "the fee, £3")})
+    module = counting(monkeypatch)
+    out = tmp_path / "held-out-counts.json"
+    command = ["gold_key_counts.py", str(apart), "--questions", str(questions), "--out", str(out)]
+    monkeypatch.setattr(sys, "argv", command)
+    module.main()
+    printed = capsys.readouterr().out
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert json.loads(printed) == result
+    assert len(result["read_with"]) == len(module.READ_WITH) + 2
+    assert result["read_with"][-2:] == [module.HELD_OUT, module.BY_NUMBER_ALONE]
+    # The row is listed by its number, its type and the first part of its answer key's id.
+    listed = {"number": "1", "type": "lookup", "answer_key_prefix": "lookup"}
+    other = "unsure" if verdict == "wrong" else "wrong"
+    assert result["to_put_right"] == {verdict: [listed], other: []}
+    assert result["verdicts"] == {verdict: 1}
+    assert result["answer_keys_marked_wrong"] == (1 if verdict == "wrong" else 0)
+    # The row is not reworded and is marked as asking something else: counted apart, and
+    # named by its number in the sheet where a development sheet's count gives its id.
+    assert result["rows_not_reworded_marked_as_asking_something_else"] == {
+        "count": 1,
+        "of": 1,
+        "numbers": ["1"],
+    }
+    # Nothing of the key's value, its id past the colon, the question, the wording or the
+    # note is in what is written or printed, and no question's id.
+    for hidden in (*HIDDEN, "the fee", "£3"):
+        assert hidden not in printed, hidden
+    assert "no question's id is" in module.BY_NUMBER_ALONE
+    # The sheet itself still holds them: it is the output that leaves them out.
+    assert "£16.06" in apart.read_text(encoding="utf-8-sig")
+
+
+def test_the_count_of_a_held_out_sheet_names_no_question_that_was_kept_back(
+    made, monkeypatch, capsys
+):
+    questions = made[0]
+    apart = held_out_sheet(made, monkeypatch, capsys, {"g-6": ("right", "", "")})
+    # A held-out sheet written while two of its split's questions were kept back.
+    record_file = apart.with_suffix(".json")
+    record = json.loads(record_file.read_text())
+    assert record["kept_back"]["ids"] == []
+    record["kept_back"]["ids"] = ["g-77", "g-78"]
+    record_file.write_text(json.dumps(record))
     module = counting(monkeypatch)
     monkeypatch.setattr(
         sys, "argv", ["gold_key_counts.py", str(apart), "--questions", str(questions)]
     )
     module.main()
-    result = json.loads(capsys.readouterr().out)
-    assert len(result["read_with"]) == 5
-    assert result["read_with"][-1].startswith("This is a held-out sheet.")
-    assert "recorded with its date as an exception" in result["read_with"][-1]
-    assert [row["id"] for row in result["to_put_right"]["wrong"]] == ["g-6"]
+    printed = capsys.readouterr().out
+    result = json.loads(printed)
+    # How many, and why, and not which.
+    assert result["made_from"]["kept_back"] == {
+        "because": record["kept_back"]["because"],
+        "count": 2,
+    }
+    assert any(
+        note.startswith("2 gold questions of this split were kept back")
+        for note in (result["read_with"])
+    )
+    assert result["rows_not_reworded_marked_as_asking_something_else"] == {
+        "count": 0,
+        "of": 1,
+        "numbers": [],
+    }
+    for hidden in (*HIDDEN, "g-77", "g-78"):
+        assert hidden not in printed, hidden
+    # A development sheet's count still says which were kept back.
+    assert module.made_from(
+        {"split": "development", "kept_back": {"ids": ["g-12"]}, "row": {}}
+    ) == {
+        "split": "development",
+        "kept_back": {"ids": ["g-12"]},
+    }
+
+
+def test_the_check_of_a_held_out_sheet_shows_no_cell_and_no_id(made, monkeypatch, capsys):
+    questions = made[0]
+    # Text meant for the note, typed into the two columns before it.
+    typed = ("the fee, £3 is left out", "should be £16.06 plus fee", "")
+    apart = held_out_sheet(made, monkeypatch, capsys, {"g-6": typed})
+    module = counting(monkeypatch)
+    read_back = ["gold_key_counts.py", str(apart), "--questions", str(questions)]
+
+    def checked() -> str:
+        monkeypatch.setattr(sys, "argv", [*read_back, "--check"])
+        module.main()
+        out = capsys.readouterr().out
+        for hidden in (*HIDDEN, "the fee", "£3", "left out", "plus fee"):
+            assert hidden not in out, hidden
+        return out
+
+    out = checked()
+    # The row and the column are named, and what the cell holds is not shown.
+    assert "row 1: verdict is not one of right, wrong, unsure" in out
+    assert "row 1: asks_something_else is not yes, no or empty" in out
+    assert "1 of 1 rows are filled in." in out
+    stops(module, monkeypatch, read_back, "1 of 1 rows are filled in, and 2 cells cannot be read")
+    fill(apart, {"g-6": ("", "", "the fee, £3")})
+    assert "row 1: there is a note and no verdict" in checked()
+    fill(apart, {"g-6": ("", "yes", "")})
+    assert "row 1: asks_something_else is filled in and there is no verdict" in checked()
+    # Marked as asking something else and not reworded: said by the row's number.
+    fill(apart, {"g-6": ("right", "yes", "")})
+    out = checked()
+    assert "Every filled-in row can be read." in out and "rows 1. They are counted apart" in out
+    # A development sheet's check still shows the cell and the id (the test of a
+    # part-filled sheet has them), and so does the function unless it is told otherwise.
+    row = {"number": "4", "id": "g-9", "verdict": "ok", "asks_something_else": "eh", "note": ""}
+    assert module.problems([row]) == [
+        "row 4 (g-9): verdict is 'ok', not one of right, wrong, unsure",
+        "row 4 (g-9): asks_something_else is 'eh', not yes, no or empty",
+    ]
+    assert module.problems([row], held_out=True) == [
+        "row 4: verdict is not one of right, wrong, unsure",
+        "row 4: asks_something_else is not yes, no or empty",
+    ]
+
+
+def test_a_held_out_sheet_says_what_is_and_is_not_changed_from_it(made, monkeypatch, capsys):
+    questions = made[0]
+    apart = held_out_sheet(made, monkeypatch, capsys, {"g-6": ("wrong", "", "the fee")})
+    module = counting(monkeypatch)
+    monkeypatch.setattr(
+        sys, "argv", ["gold_key_counts.py", str(apart), "--questions", str(questions)]
+    )
+    module.main()
+    notes = json.loads(capsys.readouterr().out)["read_with"]
+    assert notes[-2].startswith("This is a held-out sheet. Nothing about the agent")
+    assert "a key marked wrong here stays as built" in notes[-2]
+    assert "listed by its row number, its type of question" in notes[-1]
+    # No sheet's count speaks of a key being put right in the facts or the generator.
+    assert not any("put right" in note or "exception" in note for note in notes)
+
+
+def test_the_count_says_what_the_check_cannot_catch_and_what_becomes_of_a_wrong_key(
+    made, monkeypatch, capsys
+):
+    questions, sheet, write = made
+    write_sheet(monkeypatch, capsys, write)
+    fill(sheet, MARKS)
+    module = counting(monkeypatch)
+    monkeypatch.setattr(
+        sys, "argv", ["gold_key_counts.py", str(sheet), "--questions", str(questions)]
+    )
+    module.main()
+    notes = json.loads(capsys.readouterr().out)["read_with"]
+    assert notes[: len(module.READ_WITH)] == list(module.READ_WITH)
+    assert module.BLIND_SPOT in notes and module.STAYS_AS_BUILT in notes
+    assert "A key built from too few facts follows from them and is still wrong" in (
+        module.BLIND_SPOT
+    )
+    assert "a cheaper way of doing the same thing rests on a fact the key leaves out" in (
+        module.BLIND_SPOT
+    )
+    # It says what the check does not look for, and nothing of how many keys had the fault:
+    # that is not counted here.
+    assert "a key marked right is not shown to be free of it" in module.BLIND_SPOT
+    assert "most of" not in module.BLIND_SPOT and "have had" not in module.BLIND_SPOT
+    assert "stays as it was built: the questions are not built again" in module.STAYS_AS_BUILT
+    assert "given a second time with the questions left out" in module.STAYS_AS_BUILT
+    # A development sheet is not a held-out one: neither held-out note is given.
+    assert module.HELD_OUT not in notes and module.BY_NUMBER_ALONE not in notes
 
 
 def test_no_gold_key_sheet_is_written_over_or_from_a_changed_checkout(made, monkeypatch, capsys):
@@ -616,7 +781,8 @@ def test_filled_gold_keys_are_counted_and_the_wrong_ones_listed_with_their_reach
     assert "plan 9" not in text and "plan 6" not in text and "g-9" not in text
     assert result["made_from"]["rows"] == 6 and "row" not in result["made_from"]
     # The two rows kept back when the sheet was written are said beside the count.
-    assert len(result["read_with"]) == 5 and "numpy" in result["worked_out_with"]
+    assert len(result["read_with"]) == len(module.READ_WITH) + 1
+    assert "numpy" in result["worked_out_with"]
     assert result["read_with"][-1].startswith("2 gold questions of this split were kept back")
     stops(module, monkeypatch, sys.argv, "is already there, and is not written over")
     stops(module, monkeypatch, [*read_back, "--out", str(sheet)], "is not written over")
@@ -682,3 +848,373 @@ def test_a_gold_key_sheet_that_no_longer_matches_its_record_is_not_counted(
     record = sheet.with_suffix(".json")
     record.unlink()
     stops(module, monkeypatch, read_back, "gold-keys.json is not there")
+
+
+def counts_file(folder: Path, name: str, sheet: str, **changes) -> Path:
+    """A file of counts as the script writes it, for a sheet of 10 rows with 2 marked wrong."""
+    wrong = [
+        {"number": "3", "id": "g-3", "answer_key": "trip:Peru:plan-1:7", "key": "£35", "note": "n"},
+        {"number": "8", "id": "g-8", "answer_key": "lookup:plan-8", "key": "£8", "note": ""},
+    ]
+    held = {
+        "sheet": sheet,
+        "read_with": ["a note"],
+        "sheet_sha256": f"hash of {sheet}",
+        "made_from": {"commit": "sss", "split": "development", "rows": 10, "already_in": {}},
+        "counted_at_commit": "abc",
+        "rows": 10,
+        "verdicts": {"right": 7, "wrong": 2, "unsure": 1},
+        "key_right": {"count": 7, "of": 9, "unsure": 1, "answer_keys": 9},
+        "answer_keys_marked_wrong": 2,
+        "to_put_right": {"wrong": wrong, "unsure": []},
+    } | changes
+    file = folder / name
+    file.write_text(json.dumps(held), encoding="utf-8")
+    return file
+
+
+def held_out_counts(folder: Path, name: str = "held-out.json") -> Path:
+    """A count of a held-out sheet: its wrong rows carry the first part of the id alone."""
+    return counts_file(
+        folder,
+        name,
+        "gold-keys-held-out.csv",
+        made_from={"commit": "sss", "split": "held_out", "rows": 4},
+        rows=4,
+        verdicts={"right": 3, "wrong": 1},
+        key_right={"count": 3, "of": 4, "unsure": 0, "answer_keys": 4},
+        answer_keys_marked_wrong=1,
+        to_put_right={
+            "wrong": [{"number": "2", "type": "compute", "answer_key_prefix": "trip"}],
+            "unsure": [],
+        },
+    )
+
+
+def add_up(module, monkeypatch, capsys, *command: str) -> dict:
+    monkeypatch.setattr(sys, "argv", ["gold_key_counts.py", "--sum", *command])
+    module.main()
+    return json.loads(capsys.readouterr().out)
+
+
+def test_counts_of_several_sheets_are_added_with_each_files_own_beside_the_total(
+    monkeypatch, capsys, tmp_path
+):
+    module = counting(monkeypatch)
+    first = counts_file(tmp_path, "first.json", "gold-keys.csv")
+    second = counts_file(
+        tmp_path,
+        "second.json",
+        "gold-keys-2.csv",
+        made_from={"commit": "sss", "split": "development", "rows": 3, "already_in": {"a": 10}},
+        rows=3,
+        verdicts={"right": 2, "wrong": 1},
+        key_right={"count": 2, "of": 3, "unsure": 0, "answer_keys": 3},
+        answer_keys_marked_wrong=1,
+        to_put_right={"wrong": [{"number": "1", "answer_key": "trip:Chile:plan-2:3"}]},
+    )
+    out = tmp_path / "kept" / "sum.json"
+    result = add_up(module, monkeypatch, capsys, str(first), str(second), "--out", str(out))
+    assert json.loads(out.read_text(encoding="utf-8")) == result
+    assert result["sum_of"] == ["first.json", "second.json"]
+    assert result["summed_at_commit"] == "abc" and result["read_with"] == list(module.SUMMED)
+    assert result["each"][0] == {
+        "counts": "first.json",
+        "counts_sha256": file_hash(first),
+        "sheet": "gold-keys.csv",
+        "sheet_sha256": "hash of gold-keys.csv",
+        "split": "development",
+        "counted_at_commit": "abc",
+        "rows": 10,
+        "right": 7,
+        "wrong": 2,
+        "unsure": 1,
+        "answer_keys": 9,
+        "answer_keys_marked_wrong": 2,
+        "wrong_by_answer_key_prefix": {"lookup": 1, "trip": 1},
+        # No sheet of that name is in the folder of the count.
+        "sheet_beside_the_count": module.NOT_COMPARED,
+    }
+    # A verdict no row was given is a count of none.
+    assert (result["each"][1]["unsure"], result["each"][1]["counts_sha256"]) == (
+        0,
+        file_hash(second),
+    )
+    assert result["total"] == {
+        "sheets": 2,
+        "rows": 13,
+        "right": 9,
+        "wrong": 3,
+        "unsure": 1,
+        "answer_keys": 12,
+        "answer_keys_marked_wrong": 3,
+        "wrong_by_answer_key_prefix": {"lookup": 1, "trip": 2},
+    }
+    assert result["by_split"] == {"development": result["total"]}
+    # The sheets are counted apart and added, and the sum is no share and has no interval.
+    notes = result["read_with"]
+    assert "marked at different times, each is counted by itself" in notes[0]
+    assert notes[1].startswith("No share and no interval is given for the sum.")
+    assert "a key that two sheets hold is counted in each" in notes[2]
+    assert module.BLIND_SPOT in notes and module.STAYS_AS_BUILT in notes
+    figures = json.dumps({k: v for k, v in result.items() if k != "read_with"})
+    assert "share" not in figures and "interval" not in figures
+    # Of a key marked wrong only the first part of its id is carried: no value, no note.
+    for hidden in ("Peru", "Chile", "plan-8", "£35", "£8", '"n"', "g-3"):
+        assert hidden not in figures, hidden
+    stops(module, monkeypatch, sys.argv, "is already there, and is not written over")
+
+
+def test_a_count_of_a_held_out_sheet_is_added_by_its_figures_alone(monkeypatch, capsys, tmp_path):
+    module = counting(monkeypatch)
+    first = counts_file(tmp_path, "first.json", "gold-keys.csv")
+    held_out = held_out_counts(tmp_path)
+    result = add_up(module, monkeypatch, capsys, str(first), str(held_out))
+    assert result["read_with"] == [*module.SUMMED, module.FIGURES_ALONE]
+    assert result["each"][1]["wrong_by_answer_key_prefix"] == {"trip": 1}
+    assert result["total"]["wrong_by_answer_key_prefix"] == {"lookup": 1, "trip": 2}
+    assert (result["total"]["rows"], result["total"]["right"]) == (14, 10)
+    assert list(result["by_split"]) == ["development", "held_out"]
+    assert result["by_split"]["held_out"] == {
+        "sheets": 1,
+        "rows": 4,
+        "right": 3,
+        "wrong": 1,
+        "unsure": 0,
+        "answer_keys": 4,
+        "answer_keys_marked_wrong": 1,
+        "wrong_by_answer_key_prefix": {"trip": 1},
+    }
+    # A count written before the held-out output left the values out still holds them.
+    # They are not carried into the sum.
+    older = counts_file(
+        tmp_path,
+        "older.json",
+        "gold-keys-held-out.csv",
+        made_from={"commit": "sss", "split": "held_out", "rows": 10},
+    )
+    text = json.dumps(add_up(module, monkeypatch, capsys, str(first), str(older)))
+    assert "Peru" not in text and "£35" not in text and '"n"' not in text
+
+
+def test_a_sum_refuses_what_is_not_a_count_a_file_twice_and_two_counts_of_a_sheet(
+    monkeypatch, capsys, tmp_path
+):
+    module = counting(monkeypatch)
+    first = counts_file(tmp_path, "first.json", "gold-keys.csv")
+    second = counts_file(tmp_path, "second.json", "gold-keys-2.csv", sheet_sha256="other")
+    second.write_text(second.read_text().replace('"already_in": {}', '"already_in": {"a": 1}'))
+
+    def refused(*command: str, message: str) -> None:
+        stops(module, monkeypatch, ["gold_key_counts.py", "--sum", *command], message)
+
+    refused(str(first), message="adds two or more files of counts")
+    refused(str(first), str(first), message="A file is given to --sum twice")
+    copy = tmp_path / "copy.json"
+    copy.write_bytes(first.read_bytes())
+    refused(str(first), str(copy), message="copy.json and first.json are one file under two names")
+    # The same sheet counted before and after a mark was changed, under two file names.
+    later = counts_file(tmp_path, "later.json", "gold-keys.csv", sheet_sha256="marked again")
+    refused(
+        str(first),
+        str(second),
+        str(later),
+        message="later.json and first.json are both counts of the sheet gold-keys.csv",
+    )
+    # And under another sheet name, with the record of the same sheet.
+    renamed = counts_file(tmp_path, "renamed.json", "a-copy.csv", sheet_sha256="marked again")
+    refused(str(first), str(renamed), message="renamed.json and first.json are both counts")
+    refused(str(first), str(tmp_path / "none.json"), message="none.json is not there")
+    # Not a count of this script's: other JSON, no JSON, a sum, and figures that do not add up.
+    for name, held in (
+        ("other.json", '{"rows": 3}'),
+        ("list.json", "[1, 2]"),
+        ("words.json", "not json"),
+        ("sum.json", json.dumps(add_up(module, monkeypatch, capsys, str(first), str(second)))),
+    ):
+        (tmp_path / name).write_text(held)
+        refused(str(first), str(tmp_path / name), message=f"{name} is not a count written by this")
+    short = counts_file(tmp_path, "short.json", "gold-keys-3.csv", rows=11)
+    refused(str(first), str(short), message="short.json is not a count written by this script")
+    fewer = counts_file(tmp_path, "fewer.json", "gold-keys-3.csv", to_put_right={"wrong": []})
+    refused(str(first), str(fewer), message="fewer.json is not a count written by this script")
+    words = counts_file(tmp_path, "words-in.json", "gold-keys-3.csv", rows="10")
+    refused(str(first), str(words), message="words-in.json is not a count written by this script")
+    # Fields that are text in a count of this script's and are something else here: the
+    # commit, the sheet's name and hash, and the id of a key marked wrong.
+    wrong = {"number": "3", "answer_key": "trip:Peru:plan-1:7"}
+    for name, changes in (
+        ("commit-as-a-record.json", {"counted_at_commit": {"at": "abc"}}),
+        ("commit-as-a-number.json", {"counted_at_commit": 7}),
+        ("no-commit-text.json", {"counted_at_commit": ""}),
+        ("sheet-as-a-list.json", {"sheet": ["gold-keys-3.csv"]}),
+        ("no-sheet-hash.json", {"sheet_sha256": None}),
+        ("sheet-elsewhere.json", {"sheet": "../gold-keys-3.csv"}),
+        ("id-as-a-number.json", {"to_put_right": {"wrong": [wrong, wrong | {"answer_key": 8}]}}),
+        # Under the name a held-out count gives the first part of the id, a sentence.
+        (
+            "a-note-for-a-kind.json",
+            {
+                "to_put_right": {
+                    "wrong": [wrong, {"answer_key_prefix": "a whole sentence of note text"}]
+                }
+            },
+        ),
+        ("no-kind.json", {"to_put_right": {"wrong": [wrong, {"answer_key_prefix": None}]}}),
+    ):
+        odd = counts_file(tmp_path, name, **({"sheet": "gold-keys-3.csv"} | changes))
+        refused(str(first), str(odd), message=f"{name} is not a count written by this script")
+    # Both forms of a key marked wrong go through the same reading: a whole id given
+    # under the held-out name is still cut at its first colon.
+    whole = [wrong, {"answer_key_prefix": "lookup:plan-8"}]
+    third = {"commit": "sss", "split": "development", "rows": 10, "already_in": {"a": 10}}
+    cut = counts_file(
+        tmp_path, "cut.json", "gold-keys-3.csv", made_from=third, to_put_right={"wrong": whole}
+    )
+    summed = add_up(module, monkeypatch, capsys, str(first), str(cut))
+    assert summed["each"][1]["wrong_by_answer_key_prefix"] == {"lookup": 1, "trip": 1}
+    assert "plan-8" not in json.dumps(summed) and "Peru" not in json.dumps(summed)
+    # A sum is of counts already written: it takes no sheet, and has nothing to check.
+    stops(
+        module,
+        monkeypatch,
+        ["gold_key_counts.py", "sheet.csv", "--sum", str(first), str(second)],
+        "leave the sheet and --check off",
+    )
+    stops(
+        module,
+        monkeypatch,
+        ["gold_key_counts.py", "--check", "--sum", str(first), str(second)],
+        "leave the sheet and --check off",
+    )
+    stops(module, monkeypatch, ["gold_key_counts.py"], "Give the sheet to count, or --sum")
+
+
+def test_a_sum_is_kept_only_where_it_and_every_count_in_it_are_from_a_commit(
+    monkeypatch, capsys, tmp_path
+):
+    first = counts_file(tmp_path, "first.json", "gold-keys.csv")
+    second = counts_file(tmp_path, "second.json", "gold-keys-2.csv", made_from={"split": "x"})
+    out = tmp_path / "sum.json"
+    command = ["gold_key_counts.py", "--sum", str(first), str(second)]
+    for at in ("abc-changed", None):
+        late = counting(monkeypatch, at)
+        # Printed from any checkout, and kept only from a commit.
+        monkeypatch.setattr(sys, "argv", command)
+        late.main()
+        assert json.loads(capsys.readouterr().out)["summed_at_commit"] == at
+        stops(late, monkeypatch, [*command, "--out", str(out)], "This code is not from a commit")
+    module = counting(monkeypatch)
+    for at in ("abc-changed", None):
+        third = {"commit": "sss", "split": "development", "rows": 10, "already_in": {"a": 10}}
+        printed = counts_file(
+            tmp_path, "printed.json", "gold-keys-3.csv", counted_at_commit=at, made_from=third
+        )
+        stops(
+            module,
+            monkeypatch,
+            [*command, str(printed), "--out", str(out)],
+            "printed.json is not from a commit with nothing changed",
+        )
+    assert not out.exists()
+    # Neither a count that is added nor the sheet's own files are written over.
+    stops(module, monkeypatch, [*command, "--out", str(first)], "is not written over")
+    # A count printed outside a checkout holds no commit: it is added, and the sum is
+    # not kept.
+    loose = counts_file(
+        tmp_path, "loose.json", "gold-keys-4.csv", counted_at_commit=None, made_from=third
+    )
+    monkeypatch.setattr(sys, "argv", [*command, str(loose)])
+    module.main()
+    assert json.loads(capsys.readouterr().out)["each"][2]["counted_at_commit"] is None
+
+
+def test_each_count_of_a_sum_is_checked_by_itself_and_two_of_one_name_are_refused(
+    monkeypatch, capsys, tmp_path
+):
+    module = counting(monkeypatch)
+    out = tmp_path / "sum.json"
+    for folder in ("a", "b", "c"):
+        (tmp_path / folder).mkdir()
+    # Two files of one name in two folders, the first counted from a changed checkout.
+    # Named by file name alone, the second would stand in for the first.
+    changed = counts_file(
+        tmp_path / "a", "counts.json", "gold-keys.csv", counted_at_commit="abc-changed"
+    )
+    other = {"commit": "sss", "split": "development", "rows": 10, "already_in": {"a": 10}}
+    clean = counts_file(tmp_path / "b", "counts.json", "gold-keys-2.csv", made_from=other)
+    one_name = "2 of the files given to --sum are called counts.json"
+    command = ["gold_key_counts.py", "--sum", str(changed), str(clean)]
+    stops(module, monkeypatch, [*command, "--out", str(out)], one_name)
+    stops(module, monkeypatch, command, one_name)
+    stops(module, monkeypatch, ["gold_key_counts.py", "--sum", str(clean), str(changed)], one_name)
+    assert not out.exists()
+    # Under names of their own, the count from the changed checkout is found wherever it
+    # is in the order, and named.
+    first = counts_file(
+        tmp_path / "a", "first.json", "gold-keys.csv", counted_at_commit="abc-changed"
+    )
+    second = counts_file(tmp_path / "b", "second.json", "gold-keys-2.csv", made_from=other)
+    third = counts_file(
+        tmp_path / "c", "third.json", "gold-keys-3.csv", made_from=other | {"rows": 9}
+    )
+    for order in ((first, second, third), (second, first, third), (third, second, first)):
+        command = ["gold_key_counts.py", "--sum", *map(str, order)]
+        stops(
+            module,
+            monkeypatch,
+            [*command, "--out", str(out)],
+            "first.json is not from a commit with nothing changed, so the sum could not",
+        )
+        # Without --out it is printed, with each count's own commit beside its figures.
+        monkeypatch.setattr(sys, "argv", command)
+        module.main()
+        printed = json.loads(capsys.readouterr().out)
+        assert {part["counts"]: part["counted_at_commit"] for part in printed["each"]} == {
+            "first.json": "abc-changed",
+            "second.json": "abc",
+            "third.json": "abc",
+        }
+    assert not out.exists()
+    # With every count from a commit the sum is kept.
+    kept = add_up(module, monkeypatch, capsys, str(second), str(third), "--out", str(out))
+    assert kept["sum_of"] == ["second.json", "third.json"] and out.exists()
+
+
+def test_a_sum_refuses_a_count_whose_sheet_has_been_changed_since(monkeypatch, capsys, tmp_path):
+    module = counting(monkeypatch)
+    sheet = tmp_path / "gold-keys.csv"
+    sheet.write_text("number,id,verdict\n1,g-1,right\n", encoding="utf-8")
+    first = counts_file(tmp_path, "first.json", "gold-keys.csv", sheet_sha256=file_hash(sheet))
+    other = {"commit": "sss", "split": "development", "rows": 10, "already_in": {"a": 10}}
+    second = counts_file(tmp_path, "second.json", "gold-keys-2.csv", made_from=other)
+    # The first count's sheet is beside it and is the sheet that was counted. The second's
+    # is not there: nothing is compared, and the sum says so.
+    result = add_up(module, monkeypatch, capsys, str(first), str(second))
+    assert [part["sheet_beside_the_count"] for part in result["each"]] == [
+        module.AS_COUNTED,
+        module.NOT_COMPARED,
+    ]
+    assert module.AS_COUNTED == "there, with the hash the count holds"
+    assert "may be of the sheet as it was" in module.NOT_COMPARED
+    note = next(note for note in result["read_with"] if "`sheet_beside_the_count`" in note)
+    assert "A count whose sheet has been changed since is refused" in note
+    assert "Where the sheet is not there nothing was compared" in note
+    # Nothing of the sheet is carried into the sum: its hash alone is taken.
+    assert "g-1" not in json.dumps(result)
+    # A mark is changed after the count was made: the count is of the sheet as it was.
+    sheet.write_text("number,id,verdict\n1,g-1,wrong\n", encoding="utf-8")
+    out = tmp_path / "sum.json"
+    for command in ((str(first), str(second)), (str(second), str(first), "--out", str(out))):
+        stops(
+            module,
+            monkeypatch,
+            ["gold_key_counts.py", "--sum", *command],
+            "first.json is a count of the sheet gold-keys.csv as it was: the sheet beside "
+            "it has been changed since it was counted",
+        )
+    assert not out.exists()
+    # Counted again, the count is added.
+    again = counts_file(tmp_path, "again.json", "gold-keys.csv", sheet_sha256=file_hash(sheet))
+    result = add_up(module, monkeypatch, capsys, str(again), str(second))
+    assert result["each"][0]["sheet_beside_the_count"] == module.AS_COUNTED

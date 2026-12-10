@@ -975,6 +975,25 @@ def test_a_held_out_sheet_of_verdicts_says_what_its_rows_are_for(marked, monkeyp
     module.main()
     result = json.loads(capsys.readouterr().out)
     assert result["split"] == "held_out" and result["read_with"][-1] == module.HELD_OUT
+    # A cell of a held-out sheet that cannot be read is named by its row's number and its
+    # column. What was typed there is not shown, and neither is the question's id.
+    fill(sheet, {"q-3": {"verdict": "the key says £3"}, "q-4": {"verdict": "", "note": "odd"}})
+    monkeypatch.setattr(sys, "argv", [read[0], read[1], "--check"])
+    module.main()
+    shown = capsys.readouterr().out
+    assert "row 3: verdict is not one of right, wrong, unsure" in shown
+    assert "row 4: there is a note and no verdict" in shown
+    for hidden in ("the key says", "£3", "q-3", "q-4", "odd"):
+        assert hidden not in shown, hidden
+    stops(module, monkeypatch, read, "7 of 8 rows are filled in, and 2 cells cannot be read")
+    # A row whose cells are no longer the ones written is named by its number alone.
+    verdicts(sheet)
+    fill(sheet, {"q-4": {"note": "", "reply": "another reply"}})
+    monkeypatch.setattr(sys, "argv", read)
+    with pytest.raises(SystemExit) as stopped:
+        module.main()
+    assert str(stopped.value).startswith("Row 4: the cells are not the ones the sheet was")
+    assert "q-4" not in str(stopped.value)
 
 
 def test_the_pass_mark_and_kappa_where_it_is_not_defined(monkeypatch):

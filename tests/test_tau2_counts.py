@@ -285,6 +285,18 @@ def test_the_output_says_what_the_files_were_made_with_and_that_it_is_no_score(
     assert first.startswith("These counts are not comparable with published scores.")
     assert "the simulated customer is the same model as the agent (subject:8b)" in first
     assert "a context of 12,288 tokens" in first and "each task was run once" in first
+    # The benchmark's commit is not one this script knows the version of, and it says so.
+    assert first.endswith(
+        "The files name the benchmark's commit (bench-c) and no version. Which version "
+        "that commit is, and whether these tasks are its base set, is not known to this "
+        "script, so the note does not say."
+    )
+    assert result["benchmark"] == {
+        "commit": "bench-commit",
+        "version": None,
+        "base_set_by_split": None,
+        "tasks_counted_by_split": {"test": 5, "train": 2},
+    }
     made = result["each"]["run-train"]["made_with"]
     assert made == {
         "benchmark_commit": "bench-commit",
@@ -307,6 +319,62 @@ def test_the_output_says_what_the_files_were_made_with_and_that_it_is_no_score(
         other = tmp_path / "other.json"
         stops(module, monkeypatch, [str(test), "--out", str(other)], "nothing changed")
         assert not other.exists()
+
+
+def test_the_first_note_says_which_tasks_of_which_version_the_files_hold(
+    results, monkeypatch, capsys, tmp_path
+):
+    module, _, _ = results
+    known = "a" * 40
+    told = {
+        "version": "9.1.0",
+        "base_set": {"telecom": {"train": 2, "test": 5}},
+        "against_earlier_versions": "Not the tasks of an earlier version.",
+    }
+    monkeypatch.setitem(module.BENCHMARK, known, told)
+    test = write(tmp_path / "known" / "run-test", TEST_TASKS, TEST, git_commit=known)
+    train = write(tmp_path / "known" / "run-train", TRAIN_TASKS, TRAIN, git_commit=known)
+    # Both splits of the base set, each with the number of tasks the benchmark has in it.
+    whole = counts(module, monkeypatch, capsys, str(test), str(train))
+    assert whole["read_with"][0].endswith(
+        "alone. The files hold the 7 tasks of the telecom base set, which is its train "
+        "and test splits (2 train and 5 test), at version 9.1.0 of the benchmark (commit "
+        "aaaaaaa). Not the tasks of an earlier version."
+    )
+    assert whole["benchmark"] == {
+        "commit": known,
+        "version": "9.1.0",
+        "base_set_by_split": {"train": 2, "test": 5},
+        "tasks_counted_by_split": {"test": 5, "train": 2},
+    }
+    # One split alone is not the base set, and the note says how much of it this is.
+    part = counts(module, monkeypatch, capsys, str(test))
+    assert part["read_with"][0].endswith(
+        "The files hold 5 tasks of the telecom tasks at version 9.1.0 of the benchmark "
+        "(commit aaaaaaa), by split 5 test: not the whole base set, which is 7 tasks (2 "
+        "train and 5 test). Not the tasks of an earlier version."
+    )
+    # A split with fewer tasks than the benchmark has in it is not the base set either.
+    short = write(tmp_path / "short" / "run-test", TEST_TASKS[:2], TEST[:2], git_commit=known)
+    fewer = counts(module, monkeypatch, capsys, str(short), str(train))["read_with"][0]
+    assert "by split 2 test and 2 train: not the whole base set, which is 7 tasks" in fewer
+    # Another domain at a commit that is known: the version is said, and no base set.
+    other = INFO["environment_info"] | {"domain_name": "retail"}
+    retail = write(
+        tmp_path / "retail" / "run-test", TEST_TASKS, TEST, git_commit=known, environment_info=other
+    )
+    elsewhere = counts(module, monkeypatch, capsys, str(retail))
+    assert elsewhere["read_with"][0].endswith(
+        "The files hold 5 tasks of the retail tasks at version 9.1.0 of the benchmark "
+        "(commit aaaaaaa). The size of that domain's base set is not known to this script. "
+        "Not the tasks of an earlier version."
+    )
+    assert elsewhere["benchmark"]["base_set_by_split"] is None
+    # What is kept for the commit the project ran the benchmark at.
+    kept = module.BENCHMARK["eb922f20204e3ed2e639699c87c6844f294d48e2"]
+    assert kept["version"] == "2.0.0" and kept["base_set"] == {"telecom": {"train": 74, "test": 40}}
+    assert sum(kept["base_set"]["telecom"].values()) == 114
+    assert "not input-identical to one of an earlier version" in kept["against_earlier_versions"]
 
 
 def made_with(agent: dict, customer: dict) -> dict:
@@ -482,13 +550,57 @@ def test_a_hand_over_listed_for_the_customer_is_not_one_the_agent_is_to_make(
 
 def test_what_the_files_do_not_record_is_listed(results, monkeypatch, capsys, tmp_path):
     module, test, _ = results
-    # Neither side was given a thinking or a temperature setting.
-    missing = counts(module, monkeypatch, capsys, str(test))["not_recorded"]
-    assert len(missing) == 4
+    # Neither side was given a thinking setting, a temperature or a seed.
+    result = counts(module, monkeypatch, capsys, str(test))
+    missing = result["not_recorded"]
+    assert len(missing) == 8
     assert "The commit of this project's code" in missing[0]
     assert "quantisation" in missing[1]
     assert missing[2].startswith("Whether the model was thinking, for the agent and the simulated")
     assert missing[3].startswith("The temperature, for the agent and the simulated customer")
+    # The file holds the run's seed, and here none with a conversation. Neither is said
+    # to be the seed a request carried.
+    assert missing[4] == (
+        "The seed the model was called with, for the agent and the simulated customer: "
+        "`seed` is not among the options the run was given (`llm_args`). The results hold "
+        "the run's seed (300) and none with a conversation. The seed in `made_with` is the "
+        "run's. No request to a model is kept, so which seed went out with one, the "
+        "conversation's, the run's or the default of the code that made the run, is not in "
+        "a file."
+    )
+    assert result["each"]["run-test"]["conversation_seeds"] == {
+        "conversations": 5,
+        "with_a_seed": 0,
+        "distinct_values": 0,
+        "equal_to_the_runs_seed": 0,
+    }
+    # What no file holds, whatever the run was given.
+    assert missing[5:] == [module.SERVER, module.AS_SENT, module.RAN_ON]
+    assert "`OLLAMA_NUM_PARALLEL`" in module.SERVER and "(`base_url`)" in module.SERVER
+    assert "A hash of the system prompt and of the tools" in module.AS_SENT
+    assert "The Python and the library versions of the benchmark's own" in module.RAN_ON
+    # Each conversation's own seed is counted: three with one value, which is not the
+    # run's, one with the run's and one with none, and both files' conversations are in
+    # the note.
+    seeded = [
+        run | {"seed": seed}
+        for run, seed in zip(TEST, (626729, 626729, 300, 626729, None), strict=True)
+    ]
+    with_seeds = write(tmp_path / "seeded" / "run-test", TEST_TASKS, seeded)
+    train = write(tmp_path / "seeded" / "run-train", TRAIN_TASKS, TRAIN)
+    result = counts(module, monkeypatch, capsys, str(with_seeds), str(train))
+    assert result["each"]["run-test"]["conversation_seeds"] == {
+        "conversations": 5,
+        "with_a_seed": 4,
+        "distinct_values": 2,
+        "equal_to_the_runs_seed": 1,
+    }
+    assert result["each"]["run-train"]["conversation_seeds"]["with_a_seed"] == 0
+    assert (
+        "The results hold the run's seed (300) and a seed with 4 of the 7 conversations (2 "
+        "values, 1 of the conversations with the run's own). The seed in `made_with`"
+    ) in result["not_recorded"][4]
+    assert result["each"]["run-test"]["made_with"]["seed"] == 300
     # A setting a side was given is in `made_with`, and is not listed.
     given = SIDE | {"llm_args": {"num_ctx": 12288, "think": False, "temperature": 0}}
     folder = write(
@@ -498,7 +610,8 @@ def test_what_the_files_do_not_record_is_listed(results, monkeypatch, capsys, tm
         agent_info=given | {"implementation": "ollama_client"},
     )
     missing = counts(module, monkeypatch, capsys, str(folder))["not_recorded"]
-    assert len(missing) == 4 and all("for the simulated customer:" in m for m in missing[2:])
+    assert len(missing) == 8 and all("for the simulated customer:" in m for m in missing[2:4])
+    assert "for the agent and the simulated customer: `seed`" in missing[4]
     both = write(
         tmp_path / "both" / "run-test",
         TEST_TASKS,
@@ -506,7 +619,20 @@ def test_what_the_files_do_not_record_is_listed(results, monkeypatch, capsys, tm
         agent_info=given | {"implementation": "ollama_client"},
         user_info=given | {"implementation": "ollama_client_user"},
     )
-    assert len(counts(module, monkeypatch, capsys, str(both))["not_recorded"]) == 2
+    missing = counts(module, monkeypatch, capsys, str(both))["not_recorded"]
+    assert len(missing) == 6 and missing[2].startswith("The seed the model was called with")
+    # A seed the run was given for each side is in `made_with`, and is not listed.
+    seeded = given | {"llm_args": given["llm_args"] | {"seed": 7}}
+    every = write(
+        tmp_path / "every" / "run-test",
+        TEST_TASKS,
+        TEST,
+        agent_info=seeded | {"implementation": "ollama_client"},
+        user_info=seeded | {"implementation": "ollama_client_user"},
+    )
+    result = counts(module, monkeypatch, capsys, str(every))
+    assert result["not_recorded"][2:] == [module.SERVER, module.AS_SENT, module.RAN_ON]
+    assert result["each"]["run-test"]["made_with"]["agent"]["llm_args"]["seed"] == 7
 
 
 def test_files_that_cannot_be_counted_or_counted_together_stop_it(results, monkeypatch, tmp_path):

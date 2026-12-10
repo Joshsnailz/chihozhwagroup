@@ -54,11 +54,21 @@ together have to be made with the same benchmark commit, models and settings, an
 not share a task.
 
 The counts are not a score to set beside published ones. The output says what the
-files were made with, and its first note says why. `not_recorded` lists what a label
-for these counts needs and no results file holds: the commit of this project's code,
-the model's quantisation, and the thinking and temperature settings where the run was
-given none. Until a run keeps a record of its own, they come from the command the run
-was started with.
+files were made with, and its first note says why. The note ends with which tasks the
+files hold: a results file names the benchmark's commit and no version, so the version
+and the size of each split of the base set are kept here for the commits this project
+has run the benchmark at (`BENCHMARK`), and `benchmark` in the output gives them with
+the tasks counted in each split. For a commit that is not listed the note says so and
+names no version.
+
+`not_recorded` lists what a label for these counts needs and no results file holds: the
+commit of this project's code, the model's quantisation, the thinking and temperature
+settings where the run was given none, the seed the model was called with, the settings
+of the server the requests went to, a hash of the system prompt and the tools as sent,
+and the versions of the benchmark's own environment. Until a run keeps a record of its
+own, they come from the command the run was started with. A file does hold the run's
+seed and a seed with each conversation, and `conversation_seeds` counts those for each
+file, so that the seed in `made_with` is not read as the one every request carried.
 
 The output is not written over an earlier one, and with `--out` this code has to be at
 a commit with nothing changed, so the counts can be worked out again.
@@ -95,6 +105,43 @@ PROVIDERS = ("ollama_chat/", "ollama/")
 NOT_MARKED = (
     "Not counted: this side was not called through this project's client, which is what "
     "marks such a call."
+)
+# The benchmark at the commits this project has run it at. A results file names the
+# commit and no version: the version is from `pyproject.toml` in the benchmark's
+# checkout at that commit, and the number of tasks in each split of a domain's base set
+# from its `split_tasks.json`, where the train and test splits share no task and are
+# together the base set.
+BENCHMARK = {
+    "eb922f20204e3ed2e639699c87c6844f294d48e2": {
+        "version": "2.0.0",
+        "base_set": {"telecom": {"train": 74, "test": 40}},
+        "against_earlier_versions": (
+            "By the benchmark's own change log, a run of version 2.0 is not "
+            "input-identical to one of an earlier version: tasks were replaced under the "
+            "ids they had and the simulated customer's prompt was changed. So a count "
+            "here is not set beside a score from an earlier version either."
+        ),
+    },
+}
+SERVER = (
+    "The settings of the Ollama server the requests went to: how many it serves at once "
+    "(its slots, `OLLAMA_NUM_PARALLEL`) and whether its slots keep one prompt cache "
+    "between them (`OLLAMA_MULTIUSER_CACHE`). `run_tau2.py` is run against a second server started "
+    "for the benchmark with settings of its own, and the options the run was given hold "
+    "that server's address at most (`base_url`)."
+)
+AS_SENT = (
+    "A hash of the system prompt and of the tools as each side's model was sent them. A "
+    "file holds the benchmark's policy text, its own hashes and versions of its tasks "
+    "and rules (`language_context`, where a conversation has one) and the messages of "
+    "each conversation. The prompt the client builds, with the tools written into it, is "
+    "not among the messages."
+)
+RAN_ON = (
+    "The Python and the library versions of the benchmark's own environment, which is "
+    "apart from this project's. A file names the benchmark's commit and no version of "
+    "anything it ran on, and `worked_out_with` here is the Python that counted, not the "
+    "one that ran the benchmark."
 )
 # What has to be the same in files that are counted together.
 SAME = ("benchmark_commit", "domain", "trials", "seed", "max_steps", "max_errors")
@@ -136,13 +183,16 @@ def results_file(path: Path) -> Path:
     return file
 
 
+def split_of(run: dict) -> str | None:
+    """The split of the tasks the conversation's task was chosen from, where it is told."""
+    chosen = (run.get("language_context") or {}).get("task_selection") or {}
+    return chosen.get("task_split_name")
+
+
 def made_with(held: dict) -> dict:
     """What a results file says it was made with."""
     info = held["info"]
-    splits = {
-        ((run.get("language_context") or {}).get("task_selection") or {}).get("task_split_name")
-        for run in held["simulations"]
-    }
+    splits = {split_of(run) for run in held["simulations"]}
 
     def side(told: dict) -> dict:
         return {name: told.get(name) for name in ("implementation", "llm", "llm_args")}
@@ -237,22 +287,111 @@ def not_comparable(made: dict) -> str:
     )
 
 
-def not_recorded(made: dict) -> list[str]:
-    """What a label for the counts needs and a results file does not hold."""
+def seeds(runs: list[dict], of_the_run: object) -> dict[str, int]:
+    """The seeds a file holds with its conversations, counted and not listed."""
+    held = [run.get("seed") for run in runs]
+    return {
+        "conversations": len(held),
+        "with_a_seed": sum(1 for seed in held if seed is not None),
+        "distinct_values": len({seed for seed in held if seed is not None}),
+        "equal_to_the_runs_seed": sum(
+            1 for seed in held if seed is not None and seed == of_the_run
+        ),
+    }
+
+
+def seeds_held(made: dict, held: dict[str, int]) -> str:
+    """What the files hold of seeds, for the note on the seed the model was called with."""
+    if not held["with_a_seed"]:
+        return f"The results hold the run's seed ({made['seed']}) and none with a conversation"
+    values = "value" if held["distinct_values"] == 1 else "values"
+    return (
+        f"The results hold the run's seed ({made['seed']}) and a seed with "
+        f"{held['with_a_seed']:,} of the {held['conversations']:,} conversations "
+        f"({held['distinct_values']:,} {values}, {held['equal_to_the_runs_seed']:,} of the "
+        "conversations with the run's own)"
+    )
+
+
+def not_recorded(made: dict, held: dict[str, int]) -> list[str]:
+    """What a label for the counts needs and a results file does not hold.
+
+    `held` counts the seeds the conversations of all the files carry.
+    """
     missing = [
         "The commit of this project's code the run was made from.",
         "The model's quantisation and digest, and the version of Ollama that served it.",
     ]
+
+    def without(option: str) -> str:
+        sides = [SPOKEN[side] for side in SPOKEN if option not in (made[side]["llm_args"] or {})]
+        return " and the ".join(sides)
+
     options = {"think": "Whether the model was thinking", "temperature": "The temperature"}
     for option, name in options.items():
-        without = [SPOKEN[side] for side in SPOKEN if option not in (made[side]["llm_args"] or {})]
-        if without:
+        if without(option):
             missing.append(
-                f"{name}, for the {' and the '.join(without)}: `{option}` is not among the "
+                f"{name}, for the {without(option)}: `{option}` is not among the "
                 "options the run was given (`llm_args`), so the setting of the code that "
                 "made the run applied, and the file does not say what it was."
             )
-    return missing
+    if without("seed"):
+        missing.append(
+            f"The seed the model was called with, for the {without('seed')}: `seed` is "
+            f"not among the options the run was given (`llm_args`). {seeds_held(made, held)}"
+            ". The seed in `made_with` is the run's. No request to a model is kept, so "
+            "which seed went out with one, the conversation's, the run's or the default "
+            "of the code that made the run, is not in a file."
+        )
+    return [*missing, SERVER, AS_SENT, RAN_ON]
+
+
+def which_tasks(made: dict, by_split: dict[str, int]) -> dict:
+    """The benchmark's version and base set, where known here, and the tasks counted."""
+    known = BENCHMARK.get(made["benchmark_commit"]) or {}
+    return {
+        "commit": made["benchmark_commit"],
+        "version": known.get("version"),
+        "base_set_by_split": (known.get("base_set") or {}).get(made["domain"]),
+        "tasks_counted_by_split": by_split,
+    }
+
+
+def several(counts: dict[str, int]) -> str:
+    """Counts by name as words: '74 train and 40 test'."""
+    said = [f"{count:,} {name}" for name, count in counts.items()]
+    return " and ".join([", ".join(said[:-1]), said[-1]] if len(said) > 1 else said)
+
+
+def tasks_held(made: dict, by_split: dict[str, int]) -> str:
+    """The end of the first note: which tasks these are, of which version."""
+    told = which_tasks(made, by_split)
+    counted = sum(by_split.values())
+    if told["version"] is None:
+        return (
+            f" The files name the benchmark's commit ({str(told['commit'])[:7]}) and no "
+            "version. Which version that commit is, and whether these tasks are its base "
+            "set, is not known to this script, so the note does not say."
+        )
+    base = told["base_set_by_split"]
+    at = f"version {told['version']} of the benchmark (commit {told['commit'][:7]})"
+    if base and by_split == base:
+        tasks = (
+            f" The files hold the {counted:,} tasks of the {made['domain']} base set, "
+            f"which is its {' and '.join(base)} splits ({several(base)}), at {at}."
+        )
+    elif base:
+        tasks = (
+            f" The files hold {counted:,} tasks of the {made['domain']} tasks at {at}, by "
+            f"split {several(by_split)}: not the whole base set, which is "
+            f"{sum(base.values()):,} tasks ({several(base)})."
+        )
+    else:
+        tasks = (
+            f" The files hold {counted:,} tasks of the {made['domain']} tasks at {at}. "
+            "The size of that domain's base set is not known to this script."
+        )
+    return f"{tasks} {BENCHMARK[told['commit']]['against_earlier_versions']}"
 
 
 def scored(run: dict) -> bool:
@@ -434,14 +573,17 @@ def main() -> None:
         each[name] = {
             "results_sha256": file_hash(file),
             "made_with": made,
+            "conversation_seeds": seeds(runs, made["seed"]),
             "tasks_in_the_file": len(tasks),
         } | counted(runs, tasks, through_the_client(made))
         all_runs += runs
         all_tasks |= tasks
+    by_split = dict(Counter(str(split_of(run) or "no split named") for run in all_runs))
     result = {
-        "read_with": [not_comparable(first), *READ_WITH],
+        "read_with": [not_comparable(first) + tasks_held(first, by_split), *READ_WITH],
         "counted_at_commit": at,
-        "not_recorded": not_recorded(first),
+        "benchmark": which_tasks(first, by_split),
+        "not_recorded": not_recorded(first, seeds(all_runs, first["seed"])),
         "worked_out_with": {"python": platform.python_version()},
         "each": each,
         "all_together": {"results": names}
