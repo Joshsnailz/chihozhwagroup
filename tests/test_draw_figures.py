@@ -932,6 +932,36 @@ def test_three_checks_with_one_pass_mark_are_named_with_commas(figures):
     )
 
 
+def test_a_pass_mark_of_two_clauses_is_named_with_two(figures):
+    # The key-verdict file records kappa and the low end of its interval, and gives the
+    # points between the shares beside the mark, where they decide nothing.
+    two = {
+        "kappa_at_least": 0.75,
+        "interval_low_at_least": 0.55,
+        "kappa": 0.7755,
+        "met": True,
+        "beside_the_mark": {"points_apart": 3.2, "note": "decides nothing"},
+    }
+    marked = copy.deepcopy(KEY) | {"pass_mark": two}
+    held = sources(figures, {"rule": RULE, "key": marked, "judge": JUDGE})
+    fig = figures.agreement_figure(held["rule"], held["key"], held["judge"])
+    joined = " ".join(said(fig).split())
+    assert (
+        "Pass mark, check 2: kappa at least 0.75 and the low end of its interval at least "
+        "0.55." in joined
+    )
+    # The rule's file, with three clauses, keeps its own note.
+    assert "within 4 points" in joined and "Pass mark, checks 1 and 3:" in joined
+    assert "3.2" not in joined
+    only_key = " ".join(said(figures.agreement_figure(key=held["key"])).split())
+    assert "within" not in only_key and "met" in only_key
+    # A third clause recorded as something other than a number still stops.
+    odd = copy.deepcopy(marked)
+    odd["pass_mark"]["shares_within_points"] = "five"
+    with pytest.raises(SystemExit, match="not a number"):
+        figures.agreement_figure(key=figures.Source("key.json", odd))
+
+
 def test_the_table_is_drawn_from_the_files_given_alone(figures):
     held = sources(figures, {"rule": RULE, "key": KEY, "judge": JUDGE})
     only_rule = said(figures.agreement_figure(rule=held["rule"]))

@@ -1320,10 +1320,18 @@ def agreement_figure(
             if not isinstance(held, bool):
                 raise Lacking(f"{source.name} holds `{mark}.met` as {held!r}, not true or false.")
             met = "met" if held else "not met"
+            # A mark of two clauses (kappa and the low end of its interval) records no
+            # distance between the shares; one of three does. A distance given beside a
+            # mark of two decides nothing and is not shown as a clause.
+            within = (
+                source.number(mark, "shares_within_points")
+                if "shares_within_points" in source.need(mark)
+                else None
+            )
             terms = (
                 source.number(mark, "kappa_at_least"),
                 source.number(mark, "interval_low_at_least"),
-                source.number(mark, "shares_within_points"),
+                within,
             )
             marks.setdefault(terms, []).append(str(numbered))
         elif check.pass_mark:
@@ -1364,9 +1372,13 @@ def agreement_figure(
         return f"checks {', '.join(numbers[:-1])} and {numbers[-1]}"
 
     notes = [
-        f"Pass mark, {named(numbers)}: kappa at least {to_two(kappa)}, the low end of its "
-        f"interval at least {to_two(low)}, and the two shares marked right within "
-        f"{within:g} points of each other."
+        f"Pass mark, {named(numbers)}: kappa at least {to_two(kappa)}"
+        + (
+            f", the low end of its interval at least {to_two(low)}, and the two shares "
+            f"marked right within {within:g} points of each other."
+            if within is not None
+            else f" and the low end of its interval at least {to_two(low)}."
+        )
         for (kappa, low, within), numbers in marks.items()
     ]
     notes += [f"{name} records no pass mark." for name in unmarked]
