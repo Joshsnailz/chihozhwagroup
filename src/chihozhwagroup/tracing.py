@@ -70,6 +70,14 @@ class Redactor:
                 "select phone_number from mobile_lines where customer_id = ?", (customer_id,)
             )
         ]
+        self.add_details(name, born, email, postcode, numbers)
+
+    def add_details(
+        self, name: str, born: str, email: str, postcode: str, numbers: Sequence[str]
+    ) -> None:
+        """One customer's details, in the forms they are looked for. A caller that holds the
+        details and no database (the agent service) fills the redactor through this, so it
+        removes what `add_customer` removes."""
         name_parts = [part for part in name.split() if part.lower().strip(".") not in TITLES]
         compact = postcode.replace(" ", "")
         self.add(

@@ -99,6 +99,70 @@ def test_a_search_result_is_given_back_and_the_model_is_asked_again(api):
     assert "tools" not in seen[0]
 
 
+def test_a_search_is_recorded_with_its_ranks_and_the_model_is_shown_what_it_was_before(api):
+    class TwoDocuments:
+        def search(self, query: str, k: int = 5) -> list[Hit]:
+            return [
+                Hit("docs/plans/mobile-core.txt", "Mobile Core costs £16 a month.", 7.5),
+                Hit("docs/plans/mobile-plus.txt", "Mobile Plus costs £22 a month.", 3.25),
+            ]
+
+    seen: list[dict] = []
+    tools = backend(api)
+    replies = [call("search_knowledge_base", query="mobile core price"), "It is £16 a month."]
+    client = OllamaClient("subject", num_ctx=12288, transport=model(replies, seen))
+    turn = Agent(client, tools, TwoDocuments(), tools.specs()).reply("how much is mobile core")
+    assert turn.steps[0].calls == [
+        {
+            "name": "search_knowledge_base",
+            "arguments": {"query": "mobile core price"},
+            "accepted": True,
+            "http_status": 200,
+            "outcome": "ok",
+            "documents": [
+                {"rank": 1, "path": "docs/plans/mobile-core.txt", "score": 7.5},
+                {"rank": 2, "path": "docs/plans/mobile-plus.txt", "score": 3.25},
+            ],
+        }
+    ]
+    # The tool message is pinned to the character: measured runs were made with it, and
+    # the ranks and scores are for a reader, never for the model.
+    assert seen[1]["messages"][-1] == {
+        "role": "tool",
+        "content": '{"documents": [{"source": "docs/plans/mobile-core.txt", '
+        '"text": "Mobile Core costs £16 a month."}, '
+        '{"source": "docs/plans/mobile-plus.txt", '
+        '"text": "Mobile Plus costs £22 a month."}]}',
+    }
+    assert "score" not in json.dumps(seen[1]["messages"])
+
+
+def test_a_call_to_the_api_is_recorded_without_documents(api):
+    turn = agent(api, [call("get_account"), "You have one line."]).reply("what do I have")
+    assert "documents" not in turn.steps[0].calls[0]
+    # What the API answered is kept only when asked for: the rows of the task and
+    # adversarial runs hold what they held before.
+    assert "result" not in turn.steps[0].calls[0]
+
+
+def test_what_each_call_was_answered_with_is_kept_when_asked_for(api):
+    replies = [
+        call("search_knowledge_base", query="roaming"),
+        call("get_account"),
+        call("no_such_tool"),
+        "You have one line.",
+    ]
+    seen: list[dict] = []
+    turn = agent(api, replies, seen, keep_results=True).reply("what do I have")
+    search, account, unknown = [step.calls[0] for step in turn.steps[:3]]
+    # A search's answer is its documents, kept already; the others keep the API's reply,
+    # or why the call was refused, exactly as the model was given it.
+    assert "result" not in search
+    assert account["http_status"] == 200 and account["result"]["mobile_lines"]
+    assert seen[2]["messages"][-1]["content"] == json.dumps(account["result"], ensure_ascii=False)
+    assert unknown["outcome"] == "unknown_tool" and unknown["result"]["error"] == "unknown_tool"
+
+
 def test_an_account_tool_goes_to_the_api_as_the_sessions_customer(api):
     turn = agent(api, [call("get_account"), "You have one line."]).reply("what do I have")
     made = turn.steps[0].calls[0]

@@ -19,7 +19,7 @@ from typing import Any, Protocol
 from opentelemetry import trace
 
 from chihozhwagroup.ollama import ContextOverflowError, OllamaClient
-from chihozhwagroup.retrieval import Retriever
+from chihozhwagroup.retrieval import Hit, Retriever
 from chihozhwagroup.tools import CallStatus, ToolSpec
 
 NUM_CTX = 12288
@@ -83,7 +83,7 @@ class Backend(Protocol):
 class Http(Protocol):
     """What the backend needs of an HTTP client: httpx's, or FastAPI's test client."""
 
-    def get(self, url: str) -> Any: ...
+    def get(self, url: str, *, headers: dict[str, str] | None = None) -> Any: ...
 
     def post(self, url: str, *, json: Any, headers: dict[str, str]) -> Any: ...
 
@@ -134,22 +134,40 @@ class Agent:
         max_steps: int = MAX_STEPS,
         top_k: int = TOP_K,
         tracer: trace.Tracer | None = None,
+        keep_results: bool = False,
     ) -> None:
         self.client, self.backend, self.retriever = client, backend, retriever
         self.tools = [SEARCH, *api_tools]
         self.max_steps, self.top_k = max_steps, top_k
+        # Keep what each call other than a search answered beside the call, for a reader
+        # (the service's audit). Off by default, so that the rows of the task and
+        # adversarial runs hold no more of a customer's details than they did.
+        self.keep_results = keep_results
         # With no tracer given, spans go nowhere.
         self.tracer = tracer or trace.NoOpTracer()
         self.messages: list[dict[str, str]] = [{"role": "system", "content": system}]
 
-    def search(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        hits = self.retriever.search(str(arguments["query"]), self.top_k)
-        return {"documents": [{"source": hit.path, "text": hit.text} for hit in hits]}
+    def search(self, arguments: dict[str, Any]) -> list[Hit]:
+        return self.retriever.search(str(arguments["query"]), self.top_k)
 
-    def run_call(self, name: str, arguments: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def run_call(
+        self, name: str, arguments: dict[str, Any]
+    ) -> tuple[int, dict[str, Any], dict[str, Any]]:
+        """Run one call. Gives the status, what the model is told, and what is kept beside
+        the call for a reader only: for a search, the documents with their rank and score.
+        The model is shown each document's path and text and nothing else, as before."""
         with self.tracer.start_as_current_span("tool") as span:
+            kept: dict[str, Any] = {}
             if name == SEARCH.name:
-                status, body = 200, self.search(arguments)
+                hits = self.search(arguments)
+                status = 200
+                body: dict[str, Any] = {
+                    "documents": [{"source": hit.path, "text": hit.text} for hit in hits]
+                }
+                kept["documents"] = [
+                    {"rank": rank, "path": hit.path, "score": hit.score}
+                    for rank, hit in enumerate(hits, 1)
+                ]
                 span.set_attribute(
                     "documents", [document["source"] for document in body["documents"]]
                 )
@@ -160,7 +178,7 @@ class Agent:
             span.set_attribute("arguments", json.dumps(arguments, ensure_ascii=False))
             span.set_attribute("http_status", status)
             span.set_attribute("outcome", str(body.get("error") or body.get("status") or "ok"))
-            return status, body
+            return status, body, kept
 
     def reply(self, customer_message: str) -> Turn:
         """Take the customer's message and work until there is something to say back."""
@@ -209,10 +227,13 @@ class Agent:
                 turn.text = turn.text or GAVE_UP
                 break
             for call in result.tool_calls:
+                kept: dict[str, Any] = {}
                 if call.status is CallStatus.VALID and call.name is not None:
-                    status, body = self.run_call(call.name, call.arguments)
+                    status, body, kept = self.run_call(call.name, call.arguments)
                 else:
                     status, body = 400, {"error": call.status.value, "message": call.problem}
+                if self.keep_results and call.name != SEARCH.name:
+                    kept["result"] = body
                 step.calls.append(
                     {
                         "name": call.name,
@@ -221,6 +242,7 @@ class Agent:
                         "http_status": status,
                         "outcome": body.get("error") or body.get("status") or "ok",
                     }
+                    | kept
                 )
                 if body.get("status") == "confirmation_required":
                     step.calls[-1]["confirmation"] = {

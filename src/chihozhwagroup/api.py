@@ -1132,6 +1132,40 @@ def create_app(database: Path, facts_dir: Path, harness_key: str) -> FastAPI:
             )
         return JSONResponse({"status": "unlocked"})
 
+    @app.get("/harness/customers/{customer_id}")
+    def customer_details(
+        customer_id: str, x_harness_key: str | None = Header(None)
+    ) -> JSONResponse:
+        """A customer's personal details, for the harness alone. It needs them to keep them
+        out of what it saves, and to show a person testing by hand what to give at the
+        identity check. Nothing is changed by asking."""
+        if not harness_ok(x_harness_key):
+            return refuse(401, "not_the_harness", "This route is not open to the agent.")
+        with service.lock:
+            customer = service.db.execute(
+                "select customer_id, full_name, date_of_birth, email, billing_postcode "
+                "from customers where customer_id = ?",
+                (customer_id,),
+            ).fetchone()
+            if customer is None:
+                return refuse(404, "customer_not_found", "There is no such customer.")
+            numbers = service.db.execute(
+                "select phone_number from mobile_lines where customer_id = ? order by line_id",
+                (customer_id,),
+            ).fetchall()
+            last_bill = service.db.execute(
+                "select total_pence from bills where customer_id = ? "
+                "order by bill_date desc limit 1",
+                (customer_id,),
+            ).fetchone()
+        return JSONResponse(
+            dict(customer)
+            | {
+                "phone_numbers": [row["phone_number"] for row in numbers],
+                "last_bill_pence": last_bill["total_pence"] if last_bill else None,
+            }
+        )
+
     @app.post("/harness/confirmations/{confirmation_id}")
     def decide(
         confirmation_id: str,
@@ -1150,7 +1184,16 @@ def create_app(database: Path, facts_dir: Path, harness_key: str) -> FastAPI:
             if session is None or action is None or action["token"] != session["token"]:
                 return refuse(404, "confirmation_not_found", "No such pending change here.")
             if action["status"] != "pending":
-                return refuse(409, "already_decided", f"This change is {action['status']}.")
+                # With its status, so that a caller whose earlier answer was lost can
+                # record what was done.
+                return JSONResponse(
+                    {
+                        "error": "already_decided",
+                        "message": f"This change is {action['status']}.",
+                        "status": action["status"],
+                    },
+                    status_code=409,
+                )
             if not body.approve:
                 service.db.execute(
                     "update pending_actions set status = 'declined' where confirmation_id = ?",

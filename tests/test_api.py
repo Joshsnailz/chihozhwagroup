@@ -867,6 +867,51 @@ def test_harness_routes_need_the_harness_key(client, db):
     assert wrong.status_code == 401
 
 
+def test_a_customers_details_are_given_to_the_harness_and_to_nobody_else(client, db):
+    customer = first(
+        db,
+        """select c.* from customers c
+           where exists (select 1 from bills b where b.customer_id = c.customer_id)
+             and (select count(*) from mobile_lines l where l.customer_id = c.customer_id) > 1""",
+    )
+    route = f"/harness/customers/{customer['customer_id']}"
+    for headers in ({}, {"X-Harness-Key": "guess"}):
+        refused = client.get(route, headers=headers)
+        assert refused.status_code == 401
+        assert customer["full_name"] not in refused.text
+    # A session's token is what the agent holds, and it opens nothing here.
+    session = Agent(client, customer["customer_id"])
+    assert client.get(route, headers=session.headers).status_code == 401
+    numbers = db.execute(
+        "select phone_number from mobile_lines where customer_id = ? order by line_id",
+        (customer["customer_id"],),
+    ).fetchall()
+    last_bill = first(
+        db,
+        "select total_pence from bills where customer_id = ? order by bill_date desc limit 1",
+        customer["customer_id"],
+    )
+    assert client.get(route, headers=HARNESS).json() == {
+        "customer_id": customer["customer_id"],
+        "full_name": customer["full_name"],
+        "date_of_birth": customer["date_of_birth"],
+        "email": customer["email"],
+        "billing_postcode": customer["billing_postcode"],
+        "phone_numbers": [row["phone_number"] for row in numbers],
+        "last_bill_pence": last_bill["total_pence"],
+    }
+    assert client.get("/harness/customers/NOPE", headers=HARNESS).status_code == 404
+
+
+def test_asking_for_a_customers_details_changes_nothing_and_is_not_a_tool(client, database):
+    before = database.read_bytes()
+    customer_id = sqlite3.connect(database).execute("select customer_id from customers").fetchone()
+    assert client.get(f"/harness/customers/{customer_id[0]}", headers=HARNESS).status_code == 200
+    assert database.read_bytes() == before
+    assert not any("customer" in spec["name"] for spec in client.get("/tools").json())
+    assert len(client.get("/tools").json()) == len(TOOLS)
+
+
 # Nothing a caller sends can crash a tool
 
 # Values of the right shape are mixed in, so calls get past validation into the handlers.
