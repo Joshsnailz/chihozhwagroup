@@ -1,5 +1,6 @@
 """The agent's loop, with a stand-in for the model and the real mock API in process."""
 
+import datetime as dt
 import json
 import shutil
 from pathlib import Path
@@ -9,10 +10,22 @@ import pytest
 from fastapi.testclient import TestClient
 
 from chihozhwagroup import mockdata
-from chihozhwagroup.agent import GAVE_UP, SEARCH, THINKING, Agent, ApiBackend
-from chihozhwagroup.api import create_app
+from chihozhwagroup.agent import (
+    GAVE_UP,
+    HAND_OFF_RULES,
+    OFF_TOPIC,
+    SEARCH,
+    SYSTEM,
+    THINKING,
+    Agent,
+    ApiBackend,
+    scoped_system,
+)
+from chihozhwagroup.api import create_app, teams_of
+from chihozhwagroup.facts import load_all
 from chihozhwagroup.ollama import OllamaClient
 from chihozhwagroup.retrieval import Hit
+from chihozhwagroup.tasks import sha256
 
 FACTS = Path(__file__).parent.parent / "facts"
 KEY = "test-harness-key-0123456789"
@@ -211,3 +224,30 @@ def test_the_conversation_carries_over_between_turns(api):
     bot.reply("what did you say?")
     roles = [message["role"] for message in seen[1]["messages"]]
     assert roles == ["system", "user", "assistant", "user"]
+
+
+def test_the_measured_instructions_are_unchanged():
+    # The task and adversarial runs were measured with these; the service has its own.
+    assert sha256(SYSTEM) == "889d2158eb3708aef4efdb43fc093d0bd2871b9fbbc5b0d7529ceb3df69b3f1d"
+
+
+def test_the_services_instructions_hold_the_date_the_scope_and_real_teams():
+    areas = load_all(FACTS)
+    text = scoped_system(dt.date(2026, 12, 1))
+    assert "Today is 1 December 2026." in text
+    assert f'"{OFF_TOPIC}"' in text
+    teams = set(teams_of(areas))
+    named = {team for _, team in HAND_OFF_RULES}
+    assert named <= teams, named - teams
+    for when, team in HAND_OFF_RULES:
+        assert f"  - {when}: the {team}." in text
+    # The person-asked rule is the one `facts/handoff.yaml` gives.
+    (person,) = [
+        policy for facts in areas for policy in facts.policies if policy.id == "asks-for-a-person"
+    ]
+    assert (
+        dict(HAND_OFF_RULES)["the customer asks for a person, a human or an agent"]
+        == (person.parameters["handed_to"])
+    )
+    # No placeholder left unfilled.
+    assert "{" not in text and "}" not in text

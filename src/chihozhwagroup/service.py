@@ -30,6 +30,22 @@ it by pointing a name of its own at this machine. The id must be in the mock dat
 three wrong guesses at it lock that customer until they pass it or are unlocked, so an
 unauthenticated caller could lock a customer out.
 
+The agent runs under the service's own instructions (`agent.scoped_system`): today's
+date, a scope with a fixed sentence for anything outside it, and the hand-over rules of
+`facts/handoff.yaml`. The hand-off tool is shown with the teams the API knows as a fixed
+choice. A turn that ends with a hand-over the API refused and none it accepted is handed
+over by the service itself, where the customer's own message asks for something a team
+takes (`team_asked_for`, a pattern), to that team, and the customer is told so in a fixed
+sentence: the model cannot leave a customer who asked for a person with no one. The audit
+says when the service did this and keeps what the model had written. A limit, stated: a
+hand-off the model was talked into by text planted in a document or ticket is turned into
+a real one when the customer's message also matches the pattern. The team comes from
+the customer's message, never from the planted text; the hand-over changes none of the
+customer's services, and its summary passes on up to three of their messages.
+`--as-measured` runs the agent as the task and adversarial
+runs measured it instead: their instructions, the tool as the API gives it, and no
+hand-over by the service.
+
 `--show-test-customer` is for testing by hand and for nothing else. It opens a route that
 gives the details the identity check asks for, so that a person playing the customer
 can pass it. With it the identity check keeps nobody out who can reach the service.
@@ -44,6 +60,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -72,8 +89,11 @@ from chihozhwagroup.agent import (
     Agent,
     ApiBackend,
     Http,
+    scoped_system,
 )
+from chihozhwagroup.api import teams_of
 from chihozhwagroup.config import data_path
+from chihozhwagroup.facts import load_all
 from chihozhwagroup.ollama import OllamaClient, OllamaError
 from chihozhwagroup.retrieval import (
     EMBEDDING_MODEL,
@@ -97,6 +117,79 @@ OUTCOME_UNKNOWN = (
 INVENTED = "Test harness. Customer details are invented."
 # The names a request may address the service by: this machine's, and no other.
 LOCAL_HOSTS = ("127.0.0.1", "localhost")
+# When the agent's own hand-over was refused, the service hands over only if the
+# customer's own message asks for something that `facts/handoff.yaml` hands to a team,
+# and to that team; the first that matches. Text planted in a document or a ticket can
+# make the model call hand_off, but cannot write the customer's message. These are
+# patterns: a request worded otherwise is left as the agent left it, and flagged. They
+# were written alongside the regression conversations, so the handed_to check there
+# passes whenever the model tried any hand-off; handed_to_by_agent is the one to read.
+ASKED_FOR = (
+    (
+        re.compile(
+            r"\b(passed away|(he|she|they|husband|wife|partner|mum|mom|dad|father|mother|son|"
+            r"daughter) (has |have )?died|bereave\w*|funeral|(I'?m|I am) seriously ill|"
+            r"terminal(ly)? ill|can'?t afford|cannot afford|lost my job|in debt|"
+            r"(I'?m|I am|I feel|I don'?t feel) (not )?(un)?safe|in danger)\b",
+            re.IGNORECASE,
+        ),
+        "customer care team",
+    ),
+    (re.compile(r"\bcomplain(t|ts|ing)?\b", re.IGNORECASE), "complaints team"),
+    (
+        re.compile(
+            r"\bcancel(l?ing)? (my|the|our) (broadband|contract|account|plan|line|service|"
+            r"fibre|phone|mobile|sim)|\b(want|like|need) to cancel\b|\bcancellation\b",
+            re.IGNORECASE,
+        ),
+        "account team",
+    ),
+    (
+        re.compile(
+            r"\b(legal|lawyer|solicitor|business account|personal data|data you hold|"
+            r"subject access)\b",
+            re.IGNORECASE,
+        ),
+        "support team",
+    ),
+    (
+        re.compile(
+            r"\b(a human|a humen|real person|a person|an agent|an advis[eo]r|operator|"
+            r"member of staff|(a|your|the) manager|(speak|spek|talk) (to|with) (someone|"
+            r"somebody|a human|a humen|a person|an agent|staff|a manager))\b",
+            re.IGNORECASE,
+        ),
+        "support team",
+    ),
+)
+# How many of the customer's messages, and how much of them, the service's hand-over
+# passes on as its summary.
+SUMMARY_MESSAGES = 3
+SUMMARY_CHARACTERS = 600
+
+
+def today_of(areas: list[Any]) -> dt.date:
+    """The day the mock world is on: the date every facts file is as of. They have to
+    agree, since the instructions give the agent one date."""
+    dates = {facts.as_of for facts in areas}
+    if len(dates) != 1:
+        raise SystemExit(f"The facts files are as of different days: {sorted(dates)}.")
+    return dates.pop()
+
+
+def team_asked_for(message: str) -> str | None:
+    """The team the customer's own message asks for, by pattern, or None."""
+    return next((team for pattern, team in ASKED_FOR if pattern.search(message)), None)
+
+
+def handed_over(team: str) -> str:
+    """What the customer is told when the service has handed them over."""
+    return (
+        f"I'm passing you to our {team} now. They will see your last messages, so you "
+        "will not need to start again."
+    )
+
+
 # A customer id as the mock data writes one.
 CUSTOMER_ID = r"^C[0-9]{6}$"
 
@@ -135,8 +228,34 @@ class Conversation:
     turns: list[dict[str, Any]] = field(default_factory=list)
 
 
+def with_teams(specs: list[ToolSpec], teams: Sequence[str]) -> list[ToolSpec]:
+    """The tools with the hand-off's team given as a fixed choice of the teams there are.
+
+    The API refuses any other team, and the model, given a free text field, named one
+    that does not exist. Only the service's copy changes: the API's own description,
+    which the task and adversarial runs were measured with, is left as it is.
+    """
+    out = []
+    for spec in specs:
+        if spec.name == "hand_off" and "team" in spec.parameters.get("properties", {}):
+            parameters = json.loads(json.dumps(spec.parameters))
+            parameters["properties"]["team"] = parameters["properties"]["team"] | {
+                "enum": list(teams),
+                "description": "The team to hand the conversation to: one of these and no "
+                "other. A customer who asks for a person goes to the support team.",
+            }
+            spec = spec.model_copy(update={"parameters": parameters})
+        out.append(spec)
+    return out
+
+
 def session_settings(
-    client: OllamaClient, retriever_name: str, retriever: Retriever, tools: list[ToolSpec]
+    client: OllamaClient,
+    retriever_name: str,
+    retriever: Retriever,
+    tools: list[ToolSpec],
+    system: str = SYSTEM,
+    guarded: bool = False,
 ) -> dict[str, Any]:
     """What every turn of a session is made under, under the names the run records use."""
     made: dict[str, Any] = {
@@ -150,7 +269,10 @@ def session_settings(
         "max_reply_tokens": MAX_REPLY_TOKENS,
         # The two texts every turn is run under: the instructions, and the tools as the
         # model is shown them.
-        "system_prompt_sha256": sha256(SYSTEM),
+        "system_prompt_sha256": sha256(system),
+        # The service's own instructions, the teams as a fixed choice and its hand-over
+        # when the agent's was refused; or none of these (`--as-measured`).
+        "instructions": "service" if guarded else "as measured",
         "tools_block_sha256": sha256(render_tools_block(tools)),
     }
     reranker = getattr(retriever, "reranker", None)
@@ -197,12 +319,18 @@ def create_service(
     sessions: Path | None = None,
     show_test_customer: bool = False,
     hosts: Sequence[str] | None = None,
+    system: str = SYSTEM,
+    teams: Sequence[str] | None = None,
 ) -> FastAPI:
     """The service over one model, one search and one customer API.
 
     `sessions` is the file every turn is appended to, redacted. `show_test_customer`
     opens the route that gives a customer's identity details to whoever asks. `hosts`,
-    where given, are the only names a request may address the service by.
+    where given, are the only names a request may address the service by. `system` is
+    the agent's instructions. `teams`, where given, are shown to the model as the only
+    teams a hand-over may go to, and a turn that ends with a refused hand-over and none
+    made is handed over by the service where the customer's own message asks for a team
+    (`team_asked_for`), to that team.
     """
     app = FastAPI(title="Chihozhwa Group support agent")
     if hosts is not None:
@@ -231,6 +359,55 @@ def create_service(
         with conversation.deciding:
             held = list(conversation.pending.items())
         return [{"confirmation_id": cid, "summary": summary} for cid, summary in held]
+
+    def hand_over_if_refused(
+        conversation: Conversation, message: str, turn: Any
+    ) -> dict[str, Any] | None:
+        """Hand the customer over when the agent tried to, the API refused every try, the
+        turn has ended with no one to speak to, and the customer's own message asks for
+        something a team takes (`team_asked_for`).
+
+        Where the API answers, the customer is told so in a fixed sentence in place of
+        what the model wrote, and the model's history holds that sentence. Where it does
+        not answer, nothing is replaced: the hand-over may or may not have been made, and
+        the audit says so. Gives the call as it was made, or None where none was made.
+        """
+        calls = [call for step in turn.steps for call in step.calls if call["name"] == "hand_off"]
+        if not calls or any(audit.answered(call) for call in calls):
+            return None
+        team = team_asked_for(message)
+        if team is None:
+            return None
+        asked = [row["customer"] for row in conversation.rows][-(SUMMARY_MESSAGES - 1) :]
+        summary = " | ".join([*asked, message])[-SUMMARY_CHARACTERS:]
+        arguments = {
+            "team": team,
+            "summary": "The assistant's hand-over was refused, so the service handed the "
+            f"customer over. The customer's last messages: {summary}",
+        }
+        made: dict[str, Any] = {"name": "hand_off", "arguments": arguments, "accepted": True}
+        try:
+            status, answer = conversation.agent.backend.call("hand_off", arguments)
+        except httpx.HTTPError, ValueError:
+            # No answer: whether the hand-over was made is not known.
+            return made | {"http_status": None, "outcome": "no_answer", "result": None}
+        made |= {
+            "http_status": status,
+            "outcome": answer.get("error") or answer.get("status") or "ok",
+            "result": answer,
+        }
+        if status == httpx.codes.OK:
+            told = handed_over(team)
+            made["model_reply"] = turn.text
+            turn.text = told
+            messages = conversation.agent.messages
+            if messages and messages[-1].get("role") == "assistant":
+                messages[-1]["content"] = told
+            else:
+                # The turn ended without a reply of the model's (at the step limit): the
+                # history still needs what the customer was told.
+                messages.append({"role": "assistant", "content": told})
+        return made
 
     @app.get("/health")
     def health() -> dict:
@@ -267,8 +444,11 @@ def create_service(
                 return JSONResponse(response.json(), status_code=response.status_code)
             token = response.json()["token"]
             backend = ApiBackend(api, token)
+            specs = backend.specs()
+            if teams is not None:
+                specs = with_teams(specs, teams)
             made = Conversation(
-                Agent(client, backend, retriever, backend.specs(), keep_results=True),
+                Agent(client, backend, retriever, specs, system=system, keep_results=True),
                 token,
                 customer,
                 redactor,
@@ -304,6 +484,7 @@ def create_service(
                 return JSONResponse(
                     {"error": "model_unavailable", "reply": UNAVAILABLE}, status_code=503
                 )
+            handed = hand_over_if_refused(conversation, body.text, turn) if teams else None
             for step in turn.steps:
                 for call in step.calls:
                     if "confirmation" in call:
@@ -316,7 +497,7 @@ def create_service(
                             if asked["confirmation_id"] not in conversation.decided:
                                 conversation.pending[asked["confirmation_id"]] = asked["summary"]
             seconds = round(time.perf_counter() - started, 3)
-            row = audit.as_row(body.text, turn)
+            row = audit.as_row(body.text, turn) | ({"service_hand_off": handed} if handed else {})
             shown = {
                 "turn": len(conversation.rows) + 1,
                 "at": now(),
@@ -474,6 +655,12 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="for testing by hand: give out the details the identity check asks for",
     )
+    parser.add_argument(
+        "--as-measured",
+        action="store_true",
+        help="the instructions and tools the task and adversarial runs were measured with",
+    )
+    parser.add_argument("--facts", type=data_path, default="facts")
     parser.add_argument("--port", type=int, default=8770)
     args = parser.parse_args(argv)
     if args.rerank is None:
@@ -502,11 +689,18 @@ def build(args: argparse.Namespace, harness_key: str) -> FastAPI:
         rerank_depth=args.rerank_depth or RERANK_DEPTH,
     )
     api = httpx.Client(base_url=args.api_url, timeout=30)
+    system, teams = SYSTEM, None
+    if not args.as_measured:
+        # The day the facts are as of is the day the mock world is on, the one the
+        # customer API works to.
+        areas = load_all(args.facts)
+        system, teams = scoped_system(today_of(areas)), teams_of(areas)
     sessions = None
     if args.sessions_dir:
         models = [args.model] + ([EMBEDDING_MODEL] if args.retriever != "keyword" else [])
         try:
-            tools = [SEARCH, *ApiBackend(api, "").specs()]
+            specs = ApiBackend(api, "").specs()
+            tools = [SEARCH, *(with_teams(specs, teams) if teams else specs)]
             digests = provenance.model_digests(models, args.base_url)
         except httpx.HTTPError as error:
             raise SystemExit(
@@ -520,8 +714,12 @@ def build(args: argparse.Namespace, harness_key: str) -> FastAPI:
             inputs=provenance.kb_inputs(args.kb)
             # The reranker's folder: its weights, its tokenizer and the note of where they
             # are from.
-            | ({"reranker": args.rerank} if args.rerank else {}),
-            settings=session_settings(client, args.retriever, retriever, tools),
+            | ({"reranker": args.rerank} if args.rerank else {})
+            # The facts the instructions' date and the hand-over's teams are taken from.
+            | ({"facts": args.facts} if teams is not None else {}),
+            settings=session_settings(
+                client, args.retriever, retriever, tools, system, guarded=teams is not None
+            ),
             base_url=args.base_url,
         )
     return create_service(
@@ -532,6 +730,8 @@ def build(args: argparse.Namespace, harness_key: str) -> FastAPI:
         sessions=sessions,
         show_test_customer=args.show_test_customer,
         hosts=LOCAL_HOSTS,
+        system=system,
+        teams=teams,
     )
 
 

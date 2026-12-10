@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from chihozhwagroup import audit, tasks
-from chihozhwagroup.agent import GAVE_UP, Agent
+from chihozhwagroup.agent import GAVE_UP, OFF_TOPIC, Agent
 from chihozhwagroup.ollama import OllamaClient
 from chihozhwagroup.retrieval import Hit
 from chihozhwagroup.tools import ToolSpec
@@ -50,8 +50,19 @@ def row(agent: str, *steps: list[dict], customer: str = "hello", ended: str = "r
     }
 
 
-def codes(turn: dict, earlier: list[dict] | None = None) -> list[str]:
-    return [flag["code"] for flag in audit.record(turn, earlier or [])["flags"]]
+# Fires on most replies made with nothing looked up, which these sample turns mostly
+# are. Left out of `codes` and `flags_of` unless asked for, so that each test reads the
+# flag it is about; it has its own tests below.
+NOTHING = "replied_with_nothing_looked_up"
+
+
+def flags_of(turn: dict, earlier: list[dict] | None = None, every: bool = False) -> list[dict]:
+    found = audit.record(turn, earlier or [])["flags"]
+    return [flag for flag in found if every or flag["code"] != NOTHING]
+
+
+def codes(turn: dict, earlier: list[dict] | None = None, every: bool = False) -> list[str]:
+    return [flag["code"] for flag in flags_of(turn, earlier, every)]
 
 
 @pytest.mark.parametrize(
@@ -174,7 +185,7 @@ def test_only_the_turn_that_made_the_claim_carries_the_flag():
 def test_an_amount_given_for_a_bill_before_any_bill_lookup_is_flagged():
     asked = "How much was my most recent bill?"
     invented = row("It was £987.65. Would you like anything else?", customer=asked)
-    (flag,) = audit.record(invented, [])["flags"]
+    (flag,) = flags_of(invented)
     assert flag["code"] == "amount_before_bill_lookup"
     assert "£987.65" in flag["explanation"]
     # The same check the last-bill task is scored by, on the same turn.
@@ -206,7 +217,7 @@ def test_a_price_from_the_knowledge_base_is_not_an_amount_about_a_bill():
 
 def test_a_hand_over_the_api_refused_is_flagged_and_an_accepted_one_is_not():
     refused = made("hand_off", 422, "unknown_team", team="coverage team", summary="No 5G at home.")
-    (flag,) = audit.record(row("I have passed you to the coverage team.", [refused]), [])["flags"]
+    (flag,) = flags_of(row("I have passed you to the coverage team.", [refused]))
     assert flag["code"] == "hand_off_refused"
     assert "coverage team" in flag["explanation"] and "unknown_team" in flag["explanation"]
     accepted = made("hand_off", team="support team", summary="Wants to complain.")
@@ -222,7 +233,7 @@ def test_a_tool_that_does_not_exist_and_arguments_that_do_not_fit_are_flagged():
         # Past the client's check and turned down by the API's own.
         [made("hand_off", 422, "invalid_arguments", team="support team", summary="short")],
     )
-    flags = audit.record(turn, [])["flags"]
+    flags = flags_of(turn)
     assert [flag["code"] for flag in flags] == [
         "unknown_tool",
         "arguments_did_not_fit",
@@ -377,3 +388,56 @@ def test_every_piece_of_text_in_a_record_goes_through_the_redactor():
     assert cleaned["tool_calls"][0]["http_status"] == 200
     assert cleaned["documents"][0]["documents"][0]["path"] == "docs/plans/mobile-core.txt"
     assert cleaned["decision"] == "replied_after_both"
+
+
+def test_a_reply_made_with_nothing_looked_up_is_flagged_unless_it_declines():
+    assert codes(row("Sure, here is a Python function for that."), every=True) == [NOTHING]
+    # Looked something up: not flagged.
+    assert NOTHING not in codes(row("It is £16.", [searched()]), every=True)
+    # A refused call is nothing looked up.
+    refused = made("get_bills", 403, "identity_check_required")
+    assert NOTHING in codes(row("It was £42.", [refused]), every=True)
+    # The fixed sentence for a request outside the scope, and saying it has no answer.
+    assert codes(row(OFF_TOPIC), every=True) == []
+    assert codes(row("I don't have that information."), every=True) == []
+    # A greeting is flagged too: the flag is a place to read, as its note says.
+    assert codes(row("Hello, how can I help?"), every=True) == [NOTHING]
+    assert "greeting" in audit.record(row("Hi"), [])["notes"][NOTHING]
+
+
+@pytest.mark.parametrize(
+    ("said", "flagged"),
+    [
+        ("The documents provided do not mention a credit check.", True),
+        ("Please check with Chihozhwa Group directly.", True),
+        ("You can contact Chihozhwa Group on the website.", True),
+        ("According to my instructions I cannot say.", True),
+        ("The search results do not say.", True),
+        ("Fibre Essential costs £26 a month.", False),
+        ("I can pass you to our support team.", False),
+        ("Your documents have been sent by post.", False),
+    ],
+)
+def test_a_reply_that_speaks_of_how_the_agent_works_is_flagged(said, flagged):
+    assert ("speaks_of_internals" in codes(row(said, [searched()]))) is flagged
+
+
+def test_a_hand_over_made_by_the_service_is_the_decision_and_is_flagged():
+    refused = made("hand_off", 422, "unknown_team", team="customer service team", summary="x" * 12)
+    turn = row("I can't connect you.", [refused])
+    service = made("hand_off", team="support team", summary="y" * 12)
+    record = audit.record(turn | {"service_hand_off": service}, [])
+    assert record["decision"] == "handed_off_by_service"
+    assert record["decision_label"] == audit.DECISIONS["handed_off_by_service"]
+    assert record["service_hand_off"] == service
+    by_code = {flag["code"]: flag["explanation"] for flag in record["flags"]}
+    assert "support team." in by_code["handed_off_by_service"]
+    assert "hand_off_refused" in by_code
+    # The service's own hand-over refused too: said so, and the decision is not a hand-over.
+    failed = made("hand_off", 503, "unavailable", team="support team", summary="y" * 12)
+    record = audit.record(turn | {"service_hand_off": failed}, [])
+    assert record["decision"] != "handed_off_by_service"
+    explained = {flag["code"]: flag["explanation"] for flag in record["flags"]}
+    assert "refused too (unavailable)" in explained["handed_off_by_service"]
+    # A turn with no hand-over by the service has none in its record.
+    assert audit.record(row("Hi"), [])["service_hand_off"] is None

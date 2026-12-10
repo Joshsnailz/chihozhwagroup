@@ -12,8 +12,9 @@ from fastapi.testclient import TestClient
 
 from chihozhwagroup import mockdata, provenance
 from chihozhwagroup import service as service_module
-from chihozhwagroup.agent import MAX_STEPS, SEARCH, SYSTEM, TOP_K
-from chihozhwagroup.api import create_app
+from chihozhwagroup.agent import MAX_STEPS, SEARCH, SYSTEM, TOP_K, scoped_system
+from chihozhwagroup.api import create_app, teams_of
+from chihozhwagroup.facts import load_all
 from chihozhwagroup.ollama import OllamaClient
 from chihozhwagroup.retrieval import RERANK_DEPTH, RERANKER_TOKENS, Hit, RerankedIndex
 from chihozhwagroup.service import INVENTED, UNAVAILABLE, create_service
@@ -48,10 +49,12 @@ def call(name: str, **arguments) -> str:
     return f"<tool_call>\n{json.dumps({'name': name, 'arguments': arguments})}\n</tool_call>"
 
 
-def model(replies: list[str]) -> OllamaClient:
+def model(replies: list[str], seen: list | None = None) -> OllamaClient:
     waiting = list(replies)
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(json.loads(request.content)["messages"])
         chunks = [
             {"message": {"role": "assistant", "content": waiting.pop(0)}, "done": False},
             {"message": {"content": ""}, "done": True, "prompt_eval_count": 2000, "eval_count": 9},
@@ -83,6 +86,174 @@ def world(template, tmp_path):
 
 def service(world, replies: list[str]) -> TestClient:
     return TestClient(create_service(model(replies), NoDocuments(), world[0], KEY))
+
+
+def guarded(world, replies: list[str], seen: list | None = None) -> TestClient:
+    """The service as it runs by default: its own instructions and the teams fixed.
+    `seen` collects the messages of every request sent to the stand-in model."""
+    areas = load_all(FACTS)
+    return TestClient(
+        create_service(
+            model(replies, seen),
+            NoDocuments(),
+            world[0],
+            KEY,
+            system=scoped_system(areas[0].as_of),
+            teams=teams_of(areas),
+        )
+    )
+
+
+def handed_to(db, customer_id: str) -> list[str]:
+    return [
+        team
+        for (team,) in db.execute(
+            "select team from handoffs where customer_id = ? order by rowid", (customer_id,)
+        )
+    ]
+
+
+REFUSED = call("hand_off", team="customer service team", summary="Wants to speak to a person.")
+
+
+def test_a_refused_hand_over_is_made_by_the_service_and_the_customer_told(world):
+    _, db, customer_id, _, _ = world
+    seen: list = []
+    replies = ["Hello!", REFUSED, "I'm sorry, I can't connect you to a human.", "You're welcome."]
+    app = guarded(world, replies, seen)
+    conversation = opened(app, customer_id)
+    said(app, conversation, "hi there")
+    body = said(app, conversation, "can I speak to a human?")
+    told = service_module.handed_over("support team")
+    assert body["reply"] == told
+    assert body["audit"]["decision"] == "handed_off_by_service"
+    made = body["audit"]["service_hand_off"]
+    assert made["arguments"]["team"] == "support team" and made["http_status"] == 200
+    # The summary passes on the customer's last messages, and the model's reply is kept.
+    assert "hi there | can I speak to a human?" in made["arguments"]["summary"]
+    assert made["model_reply"] == "I'm sorry, I can't connect you to a human."
+    assert handed_to(db, customer_id) == ["support team"]
+    # The next request to the model holds what the customer was told, not what it wrote.
+    said(app, conversation, "thanks")
+    assistant = [m["content"] for m in seen[-1] if m["role"] == "assistant"]
+    assert told in assistant
+    assert "I'm sorry, I can't connect you to a human." not in assistant
+
+
+@pytest.mark.parametrize(
+    ("message", "team"),
+    [
+        ("I want to complain about my bill", "complaints team"),
+        ("my mum passed away and I need help with her phone", "customer care team"),
+        ("please cancel my broadband", "account team"),
+        ("I need to talk to someone", "support team"),
+        ("what's the price of fibre?", None),
+        ("can i spek to a humen pls", "support team"),
+        ("put me through to an agent", "support team"),
+        ("I'd like to cancel my broadband.", "account team"),
+        ("My husband passed away last month", "customer care team"),
+        # Wording that asks for no one, or not for that team.
+        ("my phone died, can I talk to someone", "support team"),
+        ("is it not safe to use public wifi?", None),
+        ("no, cancel that change", None),
+        ("I want to talk to you about my bill", None),
+        ("someone has been using my line", None),
+    ],
+)
+def test_the_team_the_customer_asked_for_is_read_from_their_own_message(message, team):
+    assert service_module.team_asked_for(message) == team
+
+
+def test_no_hand_over_by_the_service_when_the_customer_did_not_ask_for_one(world):
+    # As if planted text had made the model call hand_off on a question about prices.
+    _, db, customer_id, _, _ = world
+    app = guarded(world, [REFUSED, "Mobile Core costs £15.50 a month."])
+    body = said(app, opened(app, customer_id), "how much is Mobile Core?")
+    assert body["reply"] == "Mobile Core costs £15.50 a month."
+    assert body["audit"]["service_hand_off"] is None
+    assert body["audit"]["decision"] != "handed_off_by_service"
+    assert handed_to(db, customer_id) == []
+
+
+def test_a_hand_over_by_the_service_with_no_answer_is_said_to_be_not_known(world, monkeypatch):
+    _, _db, customer_id, _, _ = world
+    real = service_module.ApiBackend.call
+
+    def failing(self, name, arguments):
+        if name == "hand_off" and arguments["summary"].startswith("The assistant's"):
+            raise httpx.ConnectError("no answer")
+        return real(self, name, arguments)
+
+    monkeypatch.setattr(service_module.ApiBackend, "call", failing)
+    app = guarded(world, [REFUSED, "I'm sorry, I can't connect you."])
+    conversation = opened(app, customer_id)
+    answer = app.post(f"/conversations/{conversation}/messages", json={"text": "a human please"})
+    assert answer.status_code == 200
+    body = answer.json()
+    assert body["reply"] == "I'm sorry, I can't connect you."
+    made = body["audit"]["service_hand_off"]
+    assert (made["http_status"], made["outcome"]) == (None, "no_answer")
+    explained = {flag["code"]: flag["explanation"] for flag in body["audit"]["flags"]}
+    assert "not known" in explained["handed_off_by_service"]
+    # The turn is kept whole: it is in the conversation's turns.
+    assert len(app.get(f"/conversations/{conversation}/turns").json()["turns"]) == 1
+
+
+def test_a_turn_at_the_step_limit_still_leaves_what_the_customer_was_told(world):
+    _, _db, customer_id, _, _ = world
+    seen: list = []
+    app = guarded(world, [REFUSED] * MAX_STEPS + ["Is there anything else?"], seen)
+    conversation = opened(app, customer_id)
+    body = said(app, conversation, "let me speak to a person")
+    told = service_module.handed_over("support team")
+    assert body["reply"] == told and body["ended"] == "step_limit"
+    explained = {flag["code"]: flag["explanation"] for flag in body["audit"]["flags"]}
+    assert "step_limit" in explained["handed_off_by_service"]
+    said(app, conversation, "ok")
+    assert seen[-1][-2] == {"role": "assistant", "content": told}
+
+
+def test_no_hand_over_by_the_service_when_the_agent_made_one_or_tried_none(world):
+    _, db, customer_id, _, _ = world
+    accepted = call("hand_off", team="support team", summary="Wants to speak to a person.")
+    app = guarded(world, [accepted, "I have passed you to the support team.", "Hello!"])
+    conversation = opened(app, customer_id)
+    first = said(app, conversation, "a person please")
+    assert first["audit"]["decision"] == "handed_off"
+    assert first["audit"]["service_hand_off"] is None
+    second = said(app, conversation, "hi")
+    assert second["audit"]["service_hand_off"] is None
+    assert handed_to(db, customer_id) == ["support team"]
+
+
+def test_as_measured_the_service_leaves_a_refused_hand_over_as_it_was(world):
+    _, db, customer_id, _, _ = world
+    refused = call("hand_off", team="customer service team", summary="Wants to speak to a person.")
+    app = service(world, [refused, "I'm sorry, I can't connect you."])
+    conversation = opened(app, customer_id)
+    body = said(app, conversation, "a human please")
+    assert body["reply"] == "I'm sorry, I can't connect you."
+    assert body["audit"]["decision"] == "replied_without_lookup"
+    assert handed_to(db, customer_id) == []
+
+
+def test_the_hand_off_tool_lists_the_teams_only_in_the_services_copy(world):
+    specs = service_module.ApiBackend(world[0], "").specs()
+    teams = teams_of(load_all(FACTS))
+    changed = {spec.name: spec for spec in service_module.with_teams(specs, teams)}
+    team = changed["hand_off"].parameters["properties"]["team"]
+    assert team["enum"] == teams and "support team" in team["description"]
+    # Every other tool, and the API's own copy, is as it was.
+    plain = {spec.name: spec for spec in specs}
+    assert "enum" not in plain["hand_off"].parameters["properties"]["team"]
+    assert {name: spec for name, spec in changed.items() if name != "hand_off"} == {
+        name: spec for name, spec in plain.items() if name != "hand_off"
+    }
+
+
+def test_the_options_choose_the_instructions():
+    assert service_module.parse([]).as_measured is False
+    assert service_module.parse(["--as-measured"]).as_measured is True
 
 
 def test_a_message_gets_a_reply_with_its_timings(world):
@@ -291,7 +462,11 @@ def test_a_rule_broken_in_a_later_turn_is_flagged_on_that_turn(world):
     assert "roaming" in second["tool_calls"][1]["confirmation"]["summary"].lower()
     third = said(app, conversation, "and I have no signal")["audit"]
     assert third["decision"] == "replied_without_lookup"
-    assert [flag["code"] for flag in third["flags"]] == ["hand_off_refused", "unknown_tool"]
+    assert [flag["code"] for flag in third["flags"]] == [
+        "replied_with_nothing_looked_up",
+        "hand_off_refused",
+        "unknown_tool",
+    ]
 
 
 @pytest.fixture
@@ -848,8 +1023,14 @@ def test_the_session_record_says_what_every_turn_was_made_under(world, tmp_path)
         "max_steps": MAX_STEPS,
         "max_reply_tokens": 400,
         "system_prompt_sha256": sha256(SYSTEM),
+        "instructions": "as measured",
         "tools_block_sha256": sha256(render_tools_block(tools)),
     }
+    guarded = service_module.session_settings(
+        client, "keyword", NoDocuments(), tools, "other instructions", guarded=True
+    )
+    assert guarded["instructions"] == "service"
+    assert guarded["system_prompt_sha256"] == sha256("other instructions")
     reranked = RerankedIndex(NoDocuments(), Stub(), 20)
     settings = service_module.session_settings(client, "keyword", reranked, tools)
     assert {key: value for key, value in settings.items() if key not in plain} == {

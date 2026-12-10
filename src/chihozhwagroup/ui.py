@@ -220,7 +220,10 @@ def audit_html(turn: dict[str, Any]) -> str:
         else:
             parts.append(para("No documents returned."))
     parts.append(para("<strong>Tool calls</strong>"))
-    if audit["tool_calls"]:
+    # The hand-over the service made when the agent's was refused, after the agent's calls.
+    made = audit.get("service_hand_off")
+    calls = [*audit["tool_calls"], *([made | {"step": "service"}] if made else [])]
+    if calls:
         rows = [
             [
                 esc(call["step"]),
@@ -229,7 +232,7 @@ def audit_html(turn: dict[str, Any]) -> str:
                 code(call["outcome"]),
                 result(call),
             ]
-            for call in audit["tool_calls"]
+            for call in calls
         ]
         parts.append(table(["Step", "Tool", "Status", "Outcome", "Result"], rows))
     else:

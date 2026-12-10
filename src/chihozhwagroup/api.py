@@ -170,6 +170,19 @@ class HandOff(Arguments):
     summary: str = Field(min_length=10, description="The problem and what has been tried.")
 
 
+def teams_of(areas: list[Any]) -> list[str]:
+    """The teams a conversation can be handed to: every team a policy names."""
+    return sorted(
+        {
+            str(value)
+            for facts in areas
+            for policy in facts.policies
+            for name, value in policy.parameters.items()
+            if name in ("handed_to", "set_up_by", "done_by")
+        }
+    )
+
+
 @dataclass(frozen=True)
 class Tool:
     name: str
@@ -256,14 +269,7 @@ class Service:
         self.priorities = {p.id: p for p in self.facts["tickets"].ticket_priorities}
         self.fees = {fee.id: fee for facts in areas for fee in facts.fees}
         self.params = {policy.id: policy.parameters for facts in areas for policy in facts.policies}
-        self.teams = sorted(
-            {
-                str(value)
-                for parameters in self.params.values()
-                for name, value in parameters.items()
-                if name in ("handed_to", "set_up_by", "done_by")
-            }
-        )
+        self.teams = teams_of(areas)
 
     def number(self, policy_id: str, parameter: str) -> int:
         value = self.params[policy_id][parameter]

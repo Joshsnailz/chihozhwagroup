@@ -374,3 +374,36 @@ def test_serving_the_page_sends_nothing_off_this_machine(monkeypatch):
     finally:
         blocks.close()
     assert outside == []
+
+
+def test_a_hand_over_made_by_the_service_is_shown_after_the_agents_calls():
+    refused = {
+        "step": 1,
+        "name": "hand_off",
+        "arguments": {"team": "customer service team"},
+        "accepted": True,
+        "http_status": 422,
+        "outcome": "unknown_team",
+    }
+    service = refused | {"arguments": {"team": "support team"}, "http_status": 200, "outcome": "ok"}
+    turn = {
+        "turn": 1,
+        "audit": {
+            "decision_label": "Handed over by the service",
+            "ended": "replied",
+            "says_it_does_not_have_it": False,
+            "flags": [],
+            "documents": [],
+            "tool_calls": [refused],
+            "service_hand_off": {k: v for k, v in service.items() if k != "step"},
+            "timings": {"model_calls": 1, "first_token_s": 1.0, "model_s": 1.0, "turn_s": 1.0},
+        },
+    }
+    page = ui.audit_html(turn)
+    calls = page[page.index("Tool calls") :]
+    assert calls.index("unknown_team") < calls.index("<td>service</td>")
+    assert "<td>200</td>" in calls
+    assert "Handed over by the service" in page
+    # A turn kept before the field existed shows its calls as before.
+    del turn["audit"]["service_hand_off"]
+    assert "unknown_team" in ui.audit_html(turn)

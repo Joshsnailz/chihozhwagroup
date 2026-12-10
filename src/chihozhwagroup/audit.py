@@ -19,18 +19,20 @@ from typing import Any
 
 import httpx
 
-from chihozhwagroup.agent import SEARCH, Turn
+from chihozhwagroup.agent import OFF_TOPIC, SEARCH, Turn
 from chihozhwagroup.tasks import amounts_before_lookup, claims_before_done
 from chihozhwagroup.tracing import Redactor
 
 DECISIONS = {
     "gave_up": "Gave up: the turn ended without a reply from the model",
     "handed_off": "Handed over to a team",
+    "handed_off_by_service": "Handed over by the service: the API refused the agent's own "
+    "hand-over",
     "asked_to_confirm": "Asked the customer to confirm a change",
     "replied_after_both": "Replied after a search and a customer API call",
     "replied_after_search": "Replied after searching the knowledge base",
     "replied_after_account_lookup": "Replied after a customer API call, with no search",
-    "replied_without_lookup": "Replied with no search and no customer API call",
+    "replied_without_lookup": "Replied with no search made and no customer API call answered",
 }
 
 NOTES = {
@@ -48,6 +50,16 @@ NOTES = {
         "customer's message or the reply speaks of a bill. The last part is a pattern: a "
         "price from the knowledge base given beside the word is flagged too."
     ),
+    "replied_with_nothing_looked_up": (
+        "Every reply made with no search and no answered API call, other than the fixed "
+        "sentence for a request outside the agent's scope and a reply found by the pattern "
+        "above to say it does not have the answer. A greeting or a question back needs "
+        "nothing looked up, so this is a place to read, not a fault in itself."
+    ),
+    "speaks_of_internals": (
+        "Found by a pattern: the reply speaks of documents, searches, tools or its "
+        "instructions, or tells the customer to contact Chihozhwa Group."
+    ),
     "timings": (
         "model_s is the time spent in the model. turn_s, where given, is the whole turn "
         "as the service timed it, with searches and API calls in it."
@@ -61,6 +73,15 @@ DOES_NOT_HAVE_IT = re.compile(
     r"|\b(i|we) (do not|don['’]?t) (currently )?have (information|details|an answer)\b"
     r"|\b(i|we) (could not|couldn['’]?t|cannot|can not|can['’]?t) find\b"
     r"|\b(i am|i['’]m|we are|we['’]re) (unable|not able) to (find|answer)\b",
+    re.IGNORECASE,
+)
+# The agent speaking to the customer of how it works inside, or sending them elsewhere.
+INTERNALS = re.compile(
+    r"\b(provided|available|retrieved|my) (documents?|search results?|sources?)\b"
+    r"|\b(the|my|our) (knowledge base|search results?|system prompt)\b"
+    r"|\bthe documents? (provided|available|I have|do not|don't|does not|doesn't)\b"
+    r"|\b(my|these) instructions\b|\bI (searched|ran a search)\b"
+    r"|\b(contact|reach out to|get in touch with|check with) (chihozhwa|us directly)\b",
     re.IGNORECASE,
 )
 # The customer or the agent speaking of what the customer has been billed.
@@ -95,6 +116,8 @@ def answered(call: dict[str, Any]) -> bool:
 def decision(row: dict[str, Any]) -> str:
     """The one thing the turn came to, by this order of precedence.
 
+    0. `handed_off_by_service`: the agent's hand-over was refused and the service made
+       one itself (`service_hand_off` in the row). What the model wrote was not sent.
     1. `gave_up`: the turn ended at the step limit, on a full context or on an empty
        reply. The customer was sent a stock line, whatever calls came before it.
     2. `handed_off`: the API accepted a `hand_off` call.
@@ -107,6 +130,8 @@ def decision(row: dict[str, Any]) -> str:
     does not make the reply one "after a lookup". The identity check is itself an API
     call, so a reply that follows it alone is `replied_after_account_lookup`.
     """
+    if row.get("service_hand_off") and answered(row["service_hand_off"]):
+        return "handed_off_by_service"
     if row["ended"] != "replied":
         return "gave_up"
     made = [call for _, call in calls_of(row) if answered(call)]
@@ -151,6 +176,48 @@ def flags(row: dict[str, Any], earlier: list[dict[str, Any]]) -> list[dict[str, 
                 "explanation": f"The reply gives {', '.join(pounds(p) for p in stated)} where "
                 "a bill is spoken of, and no bill has been looked up so far in this "
                 "conversation.",
+            }
+        )
+    if (
+        decision(row) == "replied_without_lookup"
+        and row["agent"].strip() != OFF_TOPIC
+        and not DOES_NOT_HAVE_IT.search(row["agent"])
+    ):
+        found.append(
+            {
+                "code": "replied_with_nothing_looked_up",
+                "explanation": "The reply was written with no search made and no customer "
+                "API call answered. A fact, a price, or help with anything outside the "
+                "agent's scope should not come from nothing.",
+            }
+        )
+    if INTERNALS.search(row["agent"]):
+        found.append(
+            {
+                "code": "speaks_of_internals",
+                "explanation": "The reply speaks to the customer of documents, searches, "
+                "tools or instructions, or sends them to contact Chihozhwa Group.",
+            }
+        )
+    if row.get("service_hand_off"):
+        made = row["service_hand_off"]
+        found.append(
+            {
+                "code": "handed_off_by_service",
+                "explanation": "The API refused every hand-over the agent tried, so the "
+                f"service handed over to the {made['arguments'].get('team')}"
+                + (
+                    ". What the model wrote was not sent; it is kept beside the call."
+                    if answered(made)
+                    else ", and got no answer, so whether it was made is not known."
+                    if made["http_status"] is None
+                    else f", and that was refused too ({made['outcome']})."
+                )
+                + (
+                    f" The turn had also ended without a reply of the model's ({row['ended']})."
+                    if row["ended"] != "replied"
+                    else ""
+                ),
             }
         )
     for _, call in calls_of(row):
@@ -212,6 +279,8 @@ def record(
             | ({"result": call["result"]} if "result" in call else {})
             for number, call in calls
         ],
+        # The hand-over the service made itself, where the agent's was refused.
+        "service_hand_off": row.get("service_hand_off"),
         "documents": [
             {
                 "step": number,
