@@ -42,6 +42,7 @@ eval = [
     "duckdb>=2.0",
     "inspect-ai>=0.3.294",
     "ir-measures>=0.4",
+    "matplotlib>=3.11",
     "scikit-learn>=1.9",
     "scipy>=1.18",
     "statsmodels>=0.15",

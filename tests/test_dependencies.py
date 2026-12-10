@@ -190,6 +190,23 @@ def test_ir_measures_recall_and_ndcg():
     assert 0 < scores[nDCG @ 5] < 1
 
 
+def test_matplotlib_draws_a_png_with_no_display():
+    import io
+
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.font_manager import findfont
+
+    # The typeface that comes with the library, so a figure does not depend on the machine.
+    assert "DejaVuSans" in findfont("DejaVu Sans", fallback_to_default=False)
+    fig = Figure(figsize=(2, 1), dpi=100)
+    FigureCanvasAgg(fig)
+    fig.add_subplot().plot([0, 1], [0, 1])
+    held = io.BytesIO()
+    fig.savefig(held, format="png", metadata={"Software": None})
+    assert held.getvalue().startswith(b"\x89PNG") and b"Software" not in held.getvalue()
+
+
 def test_duckdb_reads_jsonl(tmp_path):
     import duckdb
 
