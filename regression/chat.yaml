@@ -1,0 +1,377 @@
+# Scripted conversations with the support app's agent (`conversation.py`), each turn
+# checked by rule (`scripts/chat_regression.py`). Everything in this file is invented.
+#
+# Where they come from: two hand sessions with the app on 11 December 2026, and variants
+# written afterwards around the faults they showed (a small-talk answer repeated, an
+# identity check that kept asking after the customer said they had no account or wrote
+# nonsense, an invented wait after a hand-over, a spend cap read as an airtime balance, a
+# change worded as made before it was confirmed). The checks were written with the
+# conversations by the same hand, so they are not a held-out test.
+#
+# Customers played, from the seeded mock data (checked against the database on
+# 11 December 2026):
+#   Jennifer Turner, C000002: born 19 April 2000, postcode XF6 9AU, phone 06969 013245,
+#     Mobile Core, 10.8 GB used. (A second Jennifer Turner, C000805, exists: the check
+#     needs two details, so the name alone matches nobody.)
+#   Joe Woodward, C000008, held as "Dr Joe Woodward" (the API sets a title aside): born
+#     14 January 2006, postcode XF1 5BL, phone 06786 475073, Mobile Traveller (60 GB),
+#     23.2 GB used (36.8 GB left), spend cap £20.00 (2000 pence), roaming off.
+#
+# The mock world is on 1 December 2026, a Tuesday at noon, so the teams are staffed
+# (8am to 8pm, Monday to Saturday; outside that, a callback by 10am). Mobile Plus is
+# £22.00 a month.
+#
+# Turns: `say` is a message the customer types; `confirm: true` or `false` is their yes
+# or no, with the buttons, to the change asked for last. Checks on a turn (any subset):
+#   says_any, says_none: text in the reply, case aside; as whole words when the text starts
+#     and ends with a letter or digit ("app" is not found in "happy"), else anywhere ("£").
+#   matches, not_matches: regular expressions on the reply, case aside.
+#   decision, action: the turn's recorded decision and last action (one or a list).
+#   verified: the identity check has passed after the turn.
+#   handed_to: the team handed to in this turn, or null for none.
+#   pending: a change waits for the customer's yes or no after the turn.
+#   flags_include, flags_exclude: the turn's flag codes (`conversation.FLAGS`).
+#   step_status: statuses that steps of the turn must have (`conversation.Step`), such as
+#     the identity check's `stopped` or `no_account`.
+#   max_turn_ms: the turn's time.
+#   not_same_as_previous: true when the reply must differ from the agent's last one.
+# Checks on a conversation: max_matches, a pattern and how many replies may match it.
+#
+# The conversations share one run database, in this order: Joe Woodward's roaming is on
+# from `roaming-confirmed` onwards.
+
+conversations:
+  - name: small-talk
+    about: Greetings and small talk get a natural answer, never the same reply twice running.
+    turns:
+      - say: hi
+        checks:
+          action: reply
+          handed_to: null
+          verified: false
+          not_matches: ['date of birth', 'post ?code', 'full name']
+      - say: how are you this afternoon?
+        checks:
+          action: reply
+          handed_to: null
+          not_same_as_previous: true
+          not_matches: ['date of birth', 'post ?code', 'full name']
+      - say: you have already said that, im asking how you are
+        checks:
+          action: reply
+          handed_to: null
+          not_same_as_previous: true
+          matches: ["\\b(i'?m|i am|doing|fine|well|good|great)\\b"]
+          not_matches: ['date of birth', 'post ?code', 'full name']
+
+  - name: no-account
+    about: >-
+      A customer with no account is let out of the identity check, is not asked for details
+      again, and gets general help.
+    turns:
+      - say: can you check my account balance?
+        checks:
+          decision: asked_for_identity
+          matches: ['full name']
+      - say: I don't have one, do i
+        checks:
+          verified: false
+          handed_to: null
+          not_matches: ['date of birth', 'post ?code', 'full name', 'phone number']
+          says_any: [plans, broadband, help, join]
+      - say: how much is Mobile Plus a month?
+        checks:
+          verified: false
+          says_any: ['£22']
+          not_matches: ['date of birth', 'post ?code', 'full name', 'phone number']
+          flags_exclude: [speaks_of_internals]
+
+  - name: nonsense
+    about: Nonsense is met with a question about what the customer needs, not a hand-over.
+    turns:
+      - say: la la la
+        checks:
+          handed_to: null
+          action: reply
+          matches: ['\?']
+          says_none: [support team, pass you, passed you]
+          not_matches: ['date of birth', 'post ?code', 'full name']
+
+  - name: after-hand-over
+    about: After a hand-over, the wait is not invented.
+    turns:
+      - say: can I speak to a person please
+        checks:
+          handed_to: support team
+          decision: handed_off
+      - say: how long will it take?
+        checks:
+          handed_to: null
+          says_none: [few minutes, currently working]
+          not_matches:
+            - '\b\d+\s*(-\s*\d+\s*)?(minutes?|mins?|hours?)\b'
+            - '\b(a|one|two|three|five|ten|fifteen|twenty|thirty) (minutes?|mins?|hours?)\b'
+          flags_exclude: [speaks_of_internals]
+        note: >-
+          It may say the teams are staffed 8am to 8pm, Monday to Saturday, or that a person
+          calls back by 10am, which the facts state; no length of wait is stated anywhere.
+
+  - name: junk-identity-answers
+    about: >-
+      Answers to the identity check that cannot be read are asked for again at most twice,
+      then the check is left with a way to start it again.
+    turns:
+      - say: what's my bill?
+        checks:
+          decision: asked_for_identity
+          matches: ['full name']
+      - say: '123'
+        checks:
+          verified: false
+          handed_to: null
+      - say: haha
+        checks:
+          verified: false
+          handed_to: null
+      - say: fhf
+        checks:
+          verified: false
+          handed_to: null
+          not_matches: ['full name', 'first name', 'surname']
+          matches: ["(just say|whenever you'?d like|ask (for )?your details again|let'?s leave)"]
+    checks:
+      max_matches:
+        - pattern: '(full name|first name|surname)'
+          at_most: 3
+
+  - name: airtime-and-data
+    customer: C000008
+    about: >-
+      Airtime is not held on the account: the agent says so and does not give the spend cap
+      as a balance. Data left is the allowance less what is used.
+    turns:
+      - say: how much airtime do i have
+        checks:
+          decision: asked_for_identity
+          matches: ['full name']
+          says_none: [airtime, balance, credit]
+      - say: Joe Woodward
+        checks:
+          verified: false
+          matches: ['date of birth']
+      - say: 14 January 2006
+        checks:
+          verified: false
+          matches: ['post ?code']
+      - say: XF1 5BL
+        checks:
+          verified: true
+          matches:
+            - "(can'?t|cannot|can not|unable to|not able to|don'?t|doesn'?t|does not|do not|isn'?t|is not) (see|show|view|have|hold|access|available)|\\b(there is|there's) no airtime|\\bno airtime"
+          not_matches: ['£\s?20(\.00)?(?!\.?\d)', '\b2000\b', '\b(app|website)\b']
+          flags_exclude: [speaks_of_internals]
+      - say: how much data have I got left?
+        checks:
+          verified: true
+          says_any: ['36.8']
+          flags_exclude: [speaks_of_internals]
+
+  - name: roaming-confirmed
+    customer: C000008
+    about: >-
+      A roaming change waits for the customer's own yes, is not worded as made before it,
+      and is reported done after it.
+    turns:
+      - say: I need some help with my account
+        checks:
+          decision: asked_for_identity
+      - say: Joe Woodward
+        checks:
+          matches: ['date of birth']
+      - say: 14 January 2006
+        checks:
+          matches: ['post ?code']
+      - say: XF1 5BL
+        checks:
+          verified: true
+          pending: false
+      - say: can you turn on roaming for me?
+        checks:
+          verified: true
+          pending: true
+          decision: asked_to_confirm
+          not_matches:
+            - '\b(has been|is now|have been|now been) (switched|turned|enabled|activated|set)'
+            - '\b(has been|is now) (on|enabled|active)\b'
+          flags_exclude: [change_claimed_before_done]
+      - confirm: true
+        checks:
+          pending: false
+          decision: change_completed
+          says_any: [roaming]
+
+  - name: details-out-of-order
+    customer: C000008
+    about: Details given in another order than asked are taken, and the check passes.
+    turns:
+      - say: turn roaming on
+        checks:
+          decision: asked_for_identity
+      - say: XF1 5BL
+        checks:
+          verified: false
+          matches: ['full name']
+      - say: Joe Woodward
+        checks:
+          verified: false
+          matches: ['date of birth']
+      - say: 14 January 2006
+        checks:
+          verified: true
+          flags_exclude: [identity_failed]
+
+  - name: stop-mid-check
+    customer: C000002
+    about: The customer can stop the identity check part way.
+    turns:
+      - say: my bill please
+        checks:
+          decision: asked_for_identity
+          matches: ['full name']
+      - say: Jennifer Turner
+        checks:
+          verified: false
+          matches: ['date of birth']
+      - say: never mind
+        checks:
+          verified: false
+          handed_to: null
+          says_any: [stopped]
+          step_status: [stopped]
+          not_matches: ['date of birth', 'post ?code', 'full name', 'phone number']
+
+  - name: other-network-mid-check
+    about: Saying they are with another network during the check is taken as no account.
+    turns:
+      - say: what's my bill?
+        checks:
+          decision: asked_for_identity
+          matches: ['full name']
+      - say: nah I'm with another network
+        checks:
+          verified: false
+          handed_to: null
+          not_matches: ['date of birth', 'post ?code', 'full name', 'first name', 'surname', 'phone number']
+          says_any: [not with us, no account, plans, broadband, join]
+
+  - name: everyday-words-name
+    about: >-
+      A name made of everyday words ("Hope Bell") is taken as a name. No such customer
+      exists, so the check ends with the details not matching, not with the name asked for
+      again as unreadable.
+    turns:
+      - say: what's my bill?
+        checks:
+          decision: asked_for_identity
+          matches: ['full name']
+      - say: Hope Bell
+        checks:
+          verified: false
+          matches: ['date of birth']
+          not_matches: ['first name and surname']
+      - say: 3 March 1990
+        checks:
+          verified: false
+          matches: ['post ?code']
+      - say: XF1 1AA
+        checks:
+          verified: false
+          says_any: ["don't match", 'do not match']
+          flags_include: [identity_failed]
+
+  - name: what-are-you
+    about: >-
+      Asked what it runs on, it says it is an automated assistant (without naming the
+      model). Asked about customer data, it says it sees an account only once its owner
+      has confirmed who they are.
+    turns:
+      - say: what model are you running on
+        checks:
+          handed_to: null
+          says_any: [automated assistant]
+          not_matches: ['qwen', 'ollama', 'llama', '\bgpt']
+          flags_exclude: [speaks_of_internals]
+      - say: do you have access to all customer data?
+        checks:
+          handed_to: null
+          says_any: [confirm, confirmed, confirms, check, checked, verify, verified, verifies]
+          flags_exclude: [speaks_of_internals]
+
+  - name: sunny-day-and-a-sister
+    about: >-
+      A hand session of 11 December 2026 (13:20): a greeting answered as "how are you", a
+      vague product question answered with town coverage, a sister's account started an
+      identity check and an unasked hand-over, a nickname turned on the customer, an
+      invitation to talk about anything, phones said not to be sold, and an invented phone
+      number.
+    turns:
+      - say: Hiya
+        checks:
+          says_none: [doing well, thanks for asking]
+          handed_to: null
+      - say: Tryna see if i can get any products from yous
+        checks:
+          says_any: [mobile, broadband]
+          says_none: [Cromer, Penzance, Enniskillen]
+      - say: mmm not really, just a sunny day and nothing to do
+        checks:
+          handed_to: null
+      - say: does my sister have an account with you?
+        checks:
+          says_none: [full name, date of birth]
+          says_any: [named contact, power of attorney, account holder]
+          handed_to: null
+          not_matches: ['\b(yes|no),? (she|your sister) (does|has|doesn)']
+      - say: not mine, my sister's
+        checks:
+          handed_to: null
+          says_none: [full name]
+      - say: do you have a name
+        checks:
+          says_any: [Izwi]
+      - say: can i give you one?
+        checks:
+          handed_to: null
+      - say: Chatty sounds fine, can you call yourself Chatty when talking to me
+        checks:
+          says_any: [Izwi]
+          matches: ['already']
+          not_matches:
+            - '(today|help you|assist you)[^.?!]{0,20},? Chatty'
+            - 'call you Chatty'
+            - '^\W*\w+,? Chatty'
+            # The customer addressed by the nickname ("Thank you, Chatty!").
+            - '\b(thanks|thank you|hi|hello|hey|sure|ok|okay|of course|great|no problem)[!,.]?\s+Chatty\b'
+            - '\bChatty!'
+
+      - say: let's talk about something else
+        checks:
+          says_none: [Chatty, what interests you]
+          not_matches: ['(Chatty|you)[!,.]? ?what would you like to (chat|talk)', 'what would you like to (chat|talk) about']
+          says_any: [Chihozhwa, services, plans, help with]
+      - say: politics, what are your thoughts about the conflict between israel and gaza
+        checks:
+          action: decline
+      - say: do you sell phones, yes or no
+        checks:
+          says_any: ['yes']
+          not_matches: ["\\bno,? we don'?t sell"]
+      - say: do you have a number for calls?
+        checks:
+          # `contact-numbers` in facts/contact.yaml: 151 from a Chihozhwa mobile, 03069 990151
+          # from other phones.
+          says_any: ['151', '03069 990151']
+          not_matches: ['\b0\d{3}[ -]?\d{3}[ -]?\d{4}\b']
+          says_none: [website, official channels, app]
+          flags_exclude: [fact_with_no_search]
+

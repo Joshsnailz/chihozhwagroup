@@ -1,15 +1,18 @@
 """Search over the knowledge base: keyword, dense, the two fused, and a reranker over any.
 
-Every index is built from the document files alone. It never opens `manifest.jsonl`,
-which holds the answer key (which facts each document states, and whether it is out of
-date). A document's id is its path under the knowledge base folder.
+Every index is built from the documents' text alone: the files under a knowledge base
+folder, or the same text from the `kb.documents` table (`documents_from_database`). It
+never opens `manifest.jsonl` or the `kb.manifest` and `kb.statements` tables, which hold
+the answer key (which facts each document states, and whether it is out of date). A
+document's id is its path under the knowledge base folder.
 """
 
 import hashlib
 import html
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
 import bm25s  # type: ignore[import-untyped]
@@ -63,6 +66,22 @@ def sections(text: str) -> list[str]:
     ]
 
 
+def documents_from_database(url: str) -> list[tuple[str, str]]:
+    """Each document's path and text from `kb.documents`, in the order the files would be
+    read in (path part by part), so that documents scoring the same are ranked as from the
+    files. Only the path and the text are read."""
+    from chihozhwagroup.db import Database
+
+    database = Database(url)
+    try:
+        rows = database.execute("select path, text from kb.documents").fetchall()
+    finally:
+        database.close()
+    if not rows:
+        raise FileNotFoundError("No documents in kb.documents: fill it with chihozhwagroup.seed")
+    return sorted(((row["path"], row["text"]) for row in rows), key=lambda r: PurePosixPath(r[0]))
+
+
 # The words keyword search leaves out, and how it cuts a word to its stem.
 STOPWORDS, STEMMER = "en", "english"
 
@@ -80,22 +99,34 @@ class KeywordIndex:
     """
 
     def __init__(
-        self, kb_dir: Path, k1: float = 1.2, b: float = 0.75, by_section: bool = False
+        self,
+        kb_dir: Path | None,
+        k1: float = 1.2,
+        b: float = 0.75,
+        by_section: bool = False,
+        documents: Sequence[tuple[str, str]] | None = None,
     ) -> None:
-        files = sorted(p for p in (kb_dir / "docs").rglob("*") if p.is_file())
-        if not files:
-            raise FileNotFoundError(f"No documents under {kb_dir / 'docs'}")
+        """Over the files under `kb_dir`, or over `documents` (path and text, in the order
+        `documents_from_database` gives) where they are given."""
+        if documents is None:
+            if kb_dir is None:
+                raise ValueError("Give a knowledge base folder or the documents.")
+            files = sorted(p for p in (kb_dir / "docs").rglob("*") if p.is_file())
+            if not files:
+                raise FileNotFoundError(f"No documents under {kb_dir / 'docs'}")
+            documents = [(str(file.relative_to(kb_dir)), read_document(file)) for file in files]
         self.paths: list[str] = []
         self.texts: list[str] = []
         self.numbers: list[int] = []
         self.by_section = by_section
         self.documents_cut = 0
-        for file in files:
-            whole = read_document(file)
+        self.whole: dict[str, str] = {}
+        for path, whole in documents:
+            self.whole[path] = whole
             parts = sections(whole) if by_section else [whole]
             self.documents_cut += len(parts) > 1
             for number, part in enumerate(parts, 1):
-                self.paths.append(str(file.relative_to(kb_dir)))
+                self.paths.append(path)
                 self.texts.append(part)
                 self.numbers.append(number if len(parts) > 1 else 0)
         self.stemmer = Stemmer.Stemmer(STEMMER)
@@ -236,9 +267,12 @@ RERANKER_TOKENS = 512
 RERANK_DEPTH = 50
 
 
-def shown_text(kb_dir: Path, path: str, section: int = 0) -> str:
-    """The text a hit showed: the document, or its section of that number counted from 1."""
-    whole = read_document(kb_dir / path)
+def shown_text(kb_dir: Path | KeywordIndex, path: str, section: int = 0) -> str:
+    """The text a hit showed: the document, or its section of that number counted from 1.
+
+    From the file under a knowledge base folder, or from an index's own copy of the text
+    (an index built from the database has no folder)."""
+    whole = kb_dir.whole[path] if isinstance(kb_dir, KeywordIndex) else read_document(kb_dir / path)
     return sections(whole)[section - 1] if section else whole
 
 
@@ -342,22 +376,30 @@ RETRIEVERS = ("keyword", "dense", "hybrid")
 
 def make_retriever(
     name: str,
-    kb_dir: Path,
+    kb_dir: Path | None,
     base_url: str = "http://localhost:11434",
     reranker: Path | None = None,
     rerank_depth: int = RERANK_DEPTH,
     by_section: bool = False,
+    database_url: str | None = None,
 ) -> Retriever:
     """The search of that name, with its best `rerank_depth` reranked where a reranker is given.
+
+    Over the files under `kb_dir`, or over `kb.documents` where `database_url` is given
+    (then `kb_dir`, if given, only holds the dense search's cache of embeddings).
 
     Sections are offered with keyword search only. The dense and fused searches key a
     document by its path, and two sections of one document share it.
     """
     if by_section and name != "keyword":
         raise SystemExit("Search by section is built for keyword search only.")
-    keywords = KeywordIndex(kb_dir, by_section=by_section)
+    documents = documents_from_database(database_url) if database_url else None
+    keywords = KeywordIndex(
+        None if documents else kb_dir, by_section=by_section, documents=documents
+    )
     first: Retriever = keywords
     if name != "keyword":
-        dense = DenseIndex(keywords, Embedder(base_url=base_url), kb_dir / "index")
+        cache = kb_dir / "index" if kb_dir else None
+        dense = DenseIndex(keywords, Embedder(base_url=base_url), cache)
         first = dense if name == "dense" else HybridIndex(keywords, dense)
     return RerankedIndex(first, Reranker(reranker), rerank_depth) if reranker else first

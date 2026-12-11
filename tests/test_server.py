@@ -1,0 +1,498 @@
+"""The app's routes, over a scratch PostgreSQL database and a stand-in model and API.
+
+Needs `CHIHOZHWA_TEST_DATABASE_URL` (a role that may create databases); skipped without it.
+Each run makes its own database, migrated to the head, and drops it afterwards.
+"""
+
+import datetime as dt
+import json
+from collections.abc import Iterator
+
+import pytest
+import sqlalchemy as sa
+from argon2 import PasswordHasher
+from fastapi.testclient import TestClient
+from test_conversation import TEAMS, TODAY, Search, World, model
+
+from chihozhwagroup import config, db
+from chihozhwagroup.appstore import Store
+from chihozhwagroup.conversation import GREETING, Assistant
+from chihozhwagroup.ollama import OllamaClient
+from chihozhwagroup.server import COOKIE, create_app
+
+PASSWORD = "a long test password"
+
+
+@pytest.fixture(scope="module")
+def engine() -> Iterator[sa.Engine]:
+    if not config.Settings().test_database_url:
+        pytest.skip("CHIHOZHWA_TEST_DATABASE_URL is not set")
+    base = config.database_url(test=True)
+    url = db.create_database(db.with_database(base, "postgres"), db.scratch_name())
+    try:
+        db.migrate(url)
+        made = db.make_engine(url, schema="app")
+        yield made
+        made.dispose()
+    finally:
+        db.drop_database(url)
+
+
+@pytest.fixture
+def store(engine: sa.Engine) -> Store:
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "truncate app.admins, app.admin_sessions, app.chat_sessions, app.turns, app.steps, "
+            "app.pending_confirmations cascade"
+        )
+    made = Store(engine)
+    made.add_admin("Admin@Example.com", PasswordHasher().hash(PASSWORD))
+    return made
+
+
+def app_with(store: Store, decisions: list, seen: list | None = None, world=None) -> TestClient:
+    client = OllamaClient(
+        "qwen3:8b", num_ctx=12288, transport=model(decisions, [] if seen is None else seen)
+    )
+    assistant = Assistant(client, world or World(), Search(), TEAMS, TODAY)
+    return TestClient(create_app(store, assistant, world=store.engine), base_url="http://127.0.0.1")
+
+
+def events(text: str) -> list[tuple[str, dict]]:
+    out = []
+    for block in text.strip().split("\n\n"):
+        lines = dict(line.split(": ", 1) for line in block.splitlines())
+        out.append((lines["event"], json.loads(lines["data"])))
+    return out
+
+
+def sign_in(client: TestClient) -> None:
+    response = client.post(
+        "/api/admin/login", json={"email": "admin@example.com", "password": PASSWORD}
+    )
+    assert response.status_code == 200
+    assert COOKIE in response.cookies
+
+
+def test_a_chat_streams_its_reply_and_is_recorded(store: Store):
+    seen: list[dict] = []
+    client = app_with(
+        store,
+        [
+            {"action": "search", "text": "", "query": "mobile plus"},
+            {"action": "reply", "text": "Mobile Plus is £20.00 a month."},
+        ],
+        seen,
+    )
+    opened = client.post("/api/chat/sessions").json()
+    assert opened["greeting"] == GREETING
+    session = opened["session_id"]
+    response = client.post(f"/api/chat/sessions/{session}/messages", json={"text": "Price?"})
+    assert response.headers["content-type"].startswith("text/event-stream")
+    got = events(response.text)
+    kinds = [event for event, _ in got]
+    assert kinds[0] == "status" and kinds[-1] == "done"
+    assert "".join(data["text"] for event, data in got if event == "token") == (
+        "Mobile Plus is £20.00 a month."
+    )
+    done = got[-1][1]
+    assert done["reply"] == "Mobile Plus is £20.00 a month."
+    assert done["action"] == "reply" and done["verified"] is False and done["pending"] == []
+    read = client.get(f"/api/chat/sessions/{session}").json()
+    assert [message["role"] for message in read["messages"]] == ["agent", "customer", "agent"]
+    assert read["messages"][0]["text"] == GREETING
+
+    # The admin sees the turn, each step, and the request exactly as sent.
+    assert client.get("/api/admin/conversations").status_code == 401
+    sign_in(client)
+    listed = client.get("/api/admin/conversations").json()
+    assert listed["total"] == 1
+    assert listed["items"][0]["first_message"] == "Price?"
+    detail = client.get(f"/api/admin/conversations/{session}").json()
+    (turn,) = detail["turns"]
+    assert turn["decision"] == "replied_after_search"
+    assert [step["kind"] for step in turn["steps"]] == ["model", "search", "model"]
+    model_requests = [body for body in seen if "format" in body]
+    assert turn["steps"][0]["request"] == model_requests[0]
+    (document,) = turn["steps"][1]["response"]["documents"]
+    assert document["rank"] == 1 and document["path"] == "plans/mobile-plus-ab12cd.md"
+    assert document["title"] == "Mobile Plus costs £20.00 a month."
+    assert listed["items"][0]["decision"] == "replied_after_search"
+    assert turn["timings"]["turn_ms"] >= 0
+    stats = client.get("/api/admin/stats").json()
+    assert stats["conversations"] == 1 and stats["turns"] == 1
+    assert stats["decisions"] == {"replied_after_search": 1}
+    assert client.get("/api/admin/conversations", params={"q": "price"}).json()["total"] == 1
+    assert client.get("/api/admin/conversations", params={"q": "nothing"}).json()["total"] == 0
+    assert (
+        client.get("/api/admin/conversations", params={"decision": "declined"}).json()["total"] == 0
+    )
+
+
+def test_a_change_waits_for_the_customer_and_the_decision_is_recorded(store: Store):
+    world = World()
+    client = app_with(
+        store,
+        [
+            {"action": "verify_identity"},
+            {"action": "tool", "text": "", "tool": "set_roaming", "arguments": {"line_id": "L1"}},
+            {"action": "reply", "text": "Please confirm with the button."},
+        ],
+        world=world,
+    )
+    session = client.post("/api/chat/sessions").json()["session_id"]
+
+    def send(text: str) -> dict:
+        url = f"/api/chat/sessions/{session}/messages"
+        return events(client.post(url, json={"text": text}).text)[-1][1]
+
+    # The identity check asks one detail at a time.
+    assert send("roaming on please")["reply"].endswith("What's your full name?")
+    assert send("Ada Moyo")["reply"] == "Thanks. What's your date of birth?"
+    assert send("not sure")["reply"] == "And what's the postcode on your account?"
+    assert send("XA1 1AA")["reply"] == "No problem. What's a phone number on your account?"
+    done = send("07700 900001")
+    assert done["verified"] is True
+    assert done["pending"] == [
+        {"confirmation_id": "CONF-1", "summary": "Switch roaming on for 07700 900001."}
+    ]
+    assert client.get(f"/api/chat/sessions/{session}").json()["pending"] == done["pending"]
+    decided = client.post(
+        f"/api/chat/sessions/{session}/confirmations/CONF-1", json={"approve": True}
+    )
+    assert decided.status_code == 200
+    assert decided.json()["status"] == "completed"
+    again = client.post(
+        f"/api/chat/sessions/{session}/confirmations/CONF-1", json={"approve": True}
+    )
+    assert again.status_code == 409
+    assert again.json()["status"] == "already_decided"
+    assert again.json()["decided"] == "completed"
+    assert client.get(f"/api/chat/sessions/{session}").json()["pending"] == []
+    sign_in(client)
+    detail = client.get(f"/api/admin/conversations/{session}").json()
+    assert detail["customer"] == {"id": "C000001", "name": "Ada Moyo"} and detail["verified"]
+    assert [turn["kind"] for turn in detail["turns"]] == ["customer"] * 5 + ["confirmation"]
+    assert detail["turns"][0]["decision"] == "asked_for_identity"
+    assert detail["turns"][-1]["decision"] == "change_completed"
+    assert detail["confirmations"][0]["decided"] == "completed"
+
+
+def test_a_chat_is_read_back_from_the_database_after_a_restart(store: Store):
+    client = app_with(store, [{"action": "reply", "text": "Hello."}])
+    session = client.post("/api/chat/sessions").json()["session_id"]
+    client.post(f"/api/chat/sessions/{session}/messages", json={"text": "Hi"})
+    seen: list[dict] = []
+    later = app_with(store, [{"action": "reply", "text": "Still here."}], seen)
+    got = events(later.post(f"/api/chat/sessions/{session}/messages", json={"text": "And?"}).text)
+    assert got[-1][1]["reply"] == "Still here."
+    contents = [message["content"] for message in seen[0]["messages"]]
+    assert "Hi" in contents and "And?" in contents
+
+
+def test_unknown_sessions_bad_input_and_other_hosts_are_refused(store: Store):
+    client = app_with(store, [])
+    assert client.post("/api/chat/sessions/nope/messages", json={"text": "x"}).status_code == 404
+    assert client.get("/api/chat/sessions/nope").status_code == 404
+    session = client.post("/api/chat/sessions").json()["session_id"]
+    too_long = client.post(f"/api/chat/sessions/{session}/messages", json={"text": "x" * 2001})
+    assert too_long.status_code == 422
+    other = TestClient(client.app, base_url="http://attacker.example")
+    assert other.get("/api/health").status_code == 400
+
+
+def test_admin_login_logout_and_wrong_passwords(store: Store):
+    client = app_with(store, [])
+    wrong = client.post("/api/admin/login", json={"email": "admin@example.com", "password": "x"})
+    assert wrong.status_code == 401
+    unknown = client.post("/api/admin/login", json={"email": "who@example.com", "password": "x"})
+    assert unknown.status_code == 401
+    sign_in(client)
+    assert client.get("/api/admin/me").json()["email"] == "admin@example.com"
+    cookie = client.cookies.get(COOKIE)
+    # Only the token's hash is kept.
+    with store.engine.connect() as connection:
+        kept = connection.exec_driver_sql("select token_hash from app.admin_sessions").scalars()
+        assert cookie not in list(kept)
+    assert client.post("/api/admin/logout").status_code == 200
+    client.cookies.set(COOKIE, cookie)
+    assert client.get("/api/admin/me").status_code == 401
+
+
+def test_login_is_throttled_after_repeated_failures(store: Store):
+    client = app_with(store, [])
+    for _ in range(10):
+        client.post("/api/admin/login", json={"email": "admin@example.com", "password": "no"})
+    blocked = client.post(
+        "/api/admin/login", json={"email": "admin@example.com", "password": PASSWORD}
+    )
+    assert blocked.status_code == 429
+
+
+def test_admin_sees_the_mock_customers(store: Store):
+    with store.engine.begin() as connection:
+        connection.execute(sa.delete(db.mobile_lines))
+        connection.execute(sa.delete(db.bills))
+        connection.execute(sa.delete(db.broadband_services))
+        connection.execute(sa.delete(db.customers))
+        connection.execute(
+            sa.insert(db.customers).values(
+                customer_id="C000001",
+                full_name="Ada Moyo",
+                date_of_birth=dt.date(1980, 2, 3),
+                email="ada@example.com",
+                town_id="town-1",
+                billing_postcode="XA1 1AA",
+                joined_on=dt.date(2020, 1, 1),
+                bill_day=1,
+                pays_by="card",
+                paper_bill=False,
+                vulnerable=False,
+                marketing_opt_in=False,
+            )
+        )
+    client = app_with(store, [])
+    sign_in(client)
+    listed = client.get("/api/admin/customers", params={"q": "moyo"}).json()
+    assert listed["total"] == 1
+    assert listed["items"] == [
+        {
+            "id": "C000001",
+            "full_name": "Ada Moyo",
+            "date_of_birth": "1980-02-03",
+            "postcode": "XA1 1AA",
+            "phone": None,
+            "plan": None,
+            "email": "ada@example.com",
+        }
+    ]
+    one = client.get("/api/admin/customers/C000001").json()
+    assert one["date_of_birth"] == "1980-02-03" and one["address"] == "1, XA1 1AA"
+    assert one["lines"] == [] and one["broadband"] == [] and one["recent_bills"] == []
+    assert client.get("/api/admin/customers/C999999").status_code == 404
+
+
+def test_a_message_holding_nul_is_refused(store: Store):
+    client = app_with(store, [])
+    session = client.post("/api/chat/sessions").json()["session_id"]
+    refused = client.post(f"/api/chat/sessions/{session}/messages", json={"text": "a\x00b"})
+    assert refused.status_code == 422
+
+
+def test_a_turn_that_cannot_be_saved_is_taken_back_in_memory_and_not_logged(
+    store: Store, capsys: pytest.CaptureFixture[str]
+):
+    class FailsOnce(Store):
+        failed = False
+
+        def record_turn(self, *args, **kwargs):
+            if not self.failed:
+                self.failed = True
+                raise ValueError("the customer wrote: my secret words")
+            return super().record_turn(*args, **kwargs)
+
+    failing = FailsOnce(store.engine)
+    seen: list[dict] = []
+    client = app_with(
+        failing,
+        [
+            {"action": "reply", "text": "First."},
+            {"action": "reply", "text": "Second."},
+        ],
+        seen,
+    )
+    session = client.post("/api/chat/sessions").json()["session_id"]
+    url = f"/api/chat/sessions/{session}/messages"
+    got = events(client.post(url, json={"text": "my secret words"}).text)
+    assert got[-1][0] == "error"
+    printed = capsys.readouterr().out
+    assert "ValueError" in printed and "secret" not in printed
+    # Nothing of the failed turn is kept: the next request to the model does not hold it.
+    got = events(client.post(url, json={"text": "Hello again"}).text)
+    assert got[-1][1]["reply"] == "Second."
+    contents = [message["content"] for message in seen[-1]["messages"]]
+    assert "Hello again" in contents and "my secret words" not in contents
+    assert "First." not in " ".join(contents)
+    assert [m["text"] for m in client.get(f"/api/chat/sessions/{session}").json()["messages"]][
+        1:
+    ] == ["Hello again", "Second."]
+
+
+def test_login_is_throttled_by_email_not_by_address(store: Store):
+    client = app_with(store, [])
+    for _ in range(10):
+        client.post("/api/admin/login", json={"email": "admin@example.com", "password": "no"})
+    # Behind the proxy every client has one address: another email from it is not refused.
+    other_here = client.post("/api/admin/login", json={"email": "who@example.com", "password": "x"})
+    assert other_here.status_code == 401
+    # From another address the same email is still refused, and another email is not.
+    elsewhere = TestClient(client.app, base_url="http://127.0.0.1", client=("10.0.0.2", 1))
+    blocked = elsewhere.post(
+        "/api/admin/login", json={"email": "ADMIN@example.com", "password": PASSWORD}
+    )
+    assert blocked.status_code == 429
+    other = elsewhere.post("/api/admin/login", json={"email": "who@example.com", "password": "x"})
+    assert other.status_code == 401
+
+
+def test_a_chat_whose_turn_is_running_is_never_dropped(store: Store, monkeypatch):
+    from chihozhwagroup import server
+
+    monkeypatch.setattr(server, "MAX_CHATS", 2)
+    client = OllamaClient("qwen3:8b", num_ctx=12288, transport=model([], []))
+    chats = server.Chats(store, Assistant(client, World(), Search(), TEAMS, TODAY))
+    busy = chats.assistant.new_chat()
+    chats.add("busy", busy)
+    busy.lock.acquire()
+    try:
+        for name in ("a", "b", "c"):
+            chats.add(name, chats.assistant.new_chat())
+        assert "busy" in chats.held and len(chats.held) == 2
+        # A copy read back meanwhile would be a second chat: hold says to use the held one.
+        assert chats.hold("busy", busy) is True
+        assert chats.hold("busy", chats.assistant.new_chat()) is False
+    finally:
+        busy.lock.release()
+    # Once its lock is free it is dropped in its turn, least recently used first.
+    for name in ("d", "e"):
+        chats.add(name, chats.assistant.new_chat())
+    assert "busy" not in chats.held
+
+
+def test_a_change_can_be_confirmed_after_a_restart_through_the_real_api():
+    """The chat is read back from the database with no API session; the change it asked
+    for is decided through a new session of the same customer."""
+    import httpx
+    from pg import FACTS, requires_postgres, seeded_world
+
+    from chihozhwagroup import api
+    from chihozhwagroup.conversation import HttpWorld
+    from chihozhwagroup.facts import load_all
+    from chihozhwagroup.service import today_of
+
+    if requires_postgres.args[0]:
+        pytest.skip(requires_postgres.kwargs["reason"])
+    url = seeded_world(customers=200, seed=11)
+    try:
+        world = db.make_engine(url)
+        with world.connect() as connection:
+            row = connection.execute(
+                sa.select(db.customers, db.mobile_lines.c.line_id)
+                .join(db.mobile_lines, db.mobile_lines.c.customer_id == db.customers.c.customer_id)
+                .where(db.mobile_lines.c.status == "active")
+                .where(sa.not_(db.mobile_lines.c.roaming_enabled))
+                .order_by(db.customers.c.customer_id)
+            ).first()
+            assert row is not None
+            shared = connection.execute(
+                sa.select(sa.func.count())
+                .select_from(db.customers)
+                .where(db.customers.c.full_name == row.full_name)
+            ).scalar_one()
+        if shared != 1:
+            pytest.skip("The first such customer's name is shared in this world.")
+        name = " ".join(word for word in row.full_name.split() if not word.endswith("."))
+        areas = load_all(FACTS)
+        decisions = iter(
+            [
+                {"action": "verify_identity"},
+                {
+                    "action": "tool",
+                    "tool": "set_roaming",
+                    "arguments": {"line_id": row.line_id, "enabled": True},
+                },
+            ]
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            properties = body.get("format", {}).get("properties", {})
+            if "full_name" in properties:
+                answer: dict = {"full_name": name}
+                if "kind" in properties:
+                    answer["kind"] = "detail"
+            elif "format" in body:
+                answer = next(decisions)
+            else:
+                answer = {}
+            done = {
+                "message": {"role": "assistant", "content": json.dumps(answer)},
+                "done": True,
+                "done_reason": "stop",
+                "prompt_eval_count": 10,
+                "eval_count": 5,
+            }
+            return httpx.Response(200, content=json.dumps(done).encode())
+
+        def started(key: str) -> TestClient:
+            """The app as a fresh process makes it: its own harness key and API."""
+            world_api = HttpWorld(TestClient(api.create_app(url, FACTS, key)), key)
+            client = OllamaClient("qwen3:8b", num_ctx=12288, transport=httpx.MockTransport(handler))
+            assistant = Assistant(client, world_api, Search(), api.teams_of(areas), today_of(areas))
+            store = Store(db.make_engine(url, schema="app"))
+            return TestClient(create_app(store, assistant), base_url="http://127.0.0.1")
+
+        first = started("key-before")
+        session = first.post("/api/chat/sessions").json()["session_id"]
+
+        def send(app: TestClient, text: str) -> dict:
+            got = events(
+                app.post(f"/api/chat/sessions/{session}/messages", json={"text": text}).text
+            )
+            return got[-1][1]
+
+        send(first, "switch roaming on please")
+        send(first, name)
+        send(first, str(row.date_of_birth))
+        done = send(first, row.billing_postcode)
+        assert done["verified"] is True and len(done["pending"]) == 1
+        confirmation_id = done["pending"][0]["confirmation_id"]
+
+        later = started("key-after")
+        decided = later.post(
+            f"/api/chat/sessions/{session}/confirmations/{confirmation_id}",
+            json={"approve": True},
+        )
+        assert decided.status_code == 200, decided.text
+        assert decided.json()["status"] == "completed"
+        with world.connect() as connection:
+            enabled = connection.execute(
+                sa.select(db.mobile_lines.c.roaming_enabled).where(
+                    db.mobile_lines.c.line_id == row.line_id
+                )
+            ).scalar_one()
+        assert enabled is True
+        world.dispose()
+    finally:
+        db.drop_database(url)
+
+
+def test_a_confirmation_not_saved_keeps_nothing_and_the_change_still_waits(
+    store: Store, monkeypatch
+):
+    client = app_with(
+        store,
+        [
+            {"action": "verify_identity"},
+            {"action": "tool", "text": "", "tool": "set_roaming", "arguments": {"line_id": "L1"}},
+            {"action": "reply", "text": "Please confirm with the button."},
+        ],
+    )
+    session = client.post("/api/chat/sessions").json()["session_id"]
+    for text in ("roaming on please", "Ada Moyo", "not sure", "XA1 1AA", "07700 900001"):
+        client.post(f"/api/chat/sessions/{session}/messages", json={"text": text})
+    turns_before = len(client.get(f"/api/chat/sessions/{session}").json()["messages"])
+
+    def fails(*args, **kwargs):
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(store, "record_turn", fails)
+    failed = client.post(
+        f"/api/chat/sessions/{session}/confirmations/CONF-1", json={"approve": True}
+    )
+    assert failed.status_code == 500 and failed.json()["error"] == "not_saved"
+    monkeypatch.undo()
+    # Neither the decision nor the turn was kept: the change is still waiting in the app.
+    after = client.get(f"/api/chat/sessions/{session}").json()
+    assert len(after["messages"]) == turns_before
+    assert [p["confirmation_id"] for p in after["pending"]] == ["CONF-1"]

@@ -736,14 +736,37 @@ def facts_hash(facts_dir: Path) -> str:
     return digest.hexdigest()
 
 
-def build(
-    facts_dir: Path, out_dir: Path, customers: int = DEFAULT_CUSTOMERS, seed: int = DEFAULT_SEED
-) -> dict:
-    """Write customers.sqlite and manifest.json into out_dir, and return the manifest."""
+def describe(builder: Builder, facts_dir: Path, seed: int) -> dict:
+    """What was built: the seed, the facts and a hash of every row, and the row counts."""
+    return {
+        "seed": seed,
+        "as_of": builder.today.isoformat(),
+        "facts_sha256": facts_hash(facts_dir),
+        "content_sha256": content_hash(builder.rows),
+        "rows": {table: len(rows) for table, rows in builder.rows.items()},
+    }
+
+
+def generate(
+    facts_dir: Path, customers: int = DEFAULT_CUSTOMERS, seed: int = DEFAULT_SEED
+) -> Builder:
+    """Every row of the mock world, in `builder.rows`, in the column order of `SCHEMA`.
+
+    The SQLite file (`build`) and the PostgreSQL seed (`seed`) are both written from this,
+    so the two hold the same customers with the same ids and values.
+    """
     builder = Builder(load_all(facts_dir), seed)
     builder.outages()
     for number in range(1, customers + 1):
         builder.customer(number)
+    return builder
+
+
+def build(
+    facts_dir: Path, out_dir: Path, customers: int = DEFAULT_CUSTOMERS, seed: int = DEFAULT_SEED
+) -> dict:
+    """Write customers.sqlite and manifest.json into out_dir, and return the manifest."""
+    builder = generate(facts_dir, customers, seed)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     database = out_dir / "customers.sqlite"
@@ -757,13 +780,7 @@ def build(
     connection.commit()
     connection.close()
 
-    manifest = {
-        "seed": seed,
-        "as_of": builder.today.isoformat(),
-        "facts_sha256": facts_hash(facts_dir),
-        "content_sha256": content_hash(builder.rows),
-        "rows": {table: len(rows) for table, rows in builder.rows.items()},
-    }
+    manifest = describe(builder, facts_dir, seed)
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 

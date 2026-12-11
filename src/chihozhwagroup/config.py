@@ -25,6 +25,19 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CHIHOZHWA_", env_file=ENV_FILE, extra="ignore")
 
     data_dir: Path = Path("data")
+    # PostgreSQL, as `postgresql+psycopg://user:password@host:port/name`. Never printed.
+    database_url: str | None = None
+    test_database_url: str | None = None
+
+
+def database_url(test: bool = False) -> str:
+    """The database the app uses, or the one the tests use. It stops when it is not set."""
+    settings = Settings()
+    url = settings.test_database_url if test else settings.database_url
+    if not url:
+        name = "CHIHOZHWA_TEST_DATABASE_URL" if test else "CHIHOZHWA_DATABASE_URL"
+        raise SystemExit(f"Set {name} in the environment or in {ENV_FILE}.")
+    return url
 
 
 def data_dir() -> Path:

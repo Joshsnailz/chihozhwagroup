@@ -97,16 +97,6 @@ def test_uvicorn_imports():
     assert uvicorn.Config(app="x:y").port == 8000
 
 
-def test_gradio_builds_a_chat_page_with_reporting_off():
-    import gradio as gr
-
-    with gr.Blocks(analytics_enabled=False) as page:
-        gr.Chatbot(value=[{"role": "user", "content": "hi"}])
-    assert page.analytics_enabled is False
-    (chat,) = [c for c in page.get_config_file()["components"] if c["type"] == "chatbot"]
-    assert chat["props"]["value"][0]["role"] == "user"
-
-
 def test_yaml_and_jinja2():
     import jinja2
     import yaml

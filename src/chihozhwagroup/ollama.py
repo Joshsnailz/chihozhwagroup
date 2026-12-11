@@ -14,6 +14,7 @@ It does three things the bare API does not:
 
 import json
 import time
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -90,6 +91,8 @@ class OllamaClient:
         self.seed = seed
         self.keep_alive = keep_alive
         self._http = httpx.Client(base_url=base_url, timeout=timeout_s, transport=transport)
+        # The body of the last request sent, exactly as sent, for a caller that records it.
+        self.last_request: dict[str, Any] | None = None
 
     def close(self) -> None:
         self._http.close()
@@ -103,11 +106,15 @@ class OllamaClient:
         max_tokens: int | None = None,
         response_schema: dict[str, Any] | None = None,
         seed: int | None = None,
+        on_piece: Callable[[str], None] | None = None,
+        temperature: float | None = None,
     ) -> ChatResult:
+        """One reply. `on_piece`, where given, is called with each piece of the reply's
+        text as it arrives, for a caller that streams it on."""
         tools = tools or []
         options: dict[str, Any] = {
             "num_ctx": self.num_ctx,
-            "temperature": self.temperature,
+            "temperature": self.temperature if temperature is None else temperature,
             "seed": self.seed if seed is None else seed,
         }
         if max_tokens is not None:
@@ -127,6 +134,7 @@ class OllamaClient:
         }
         if response_schema is not None:
             body["format"] = response_schema
+        self.last_request = body
 
         content: list[str] = []
         thinking: list[str] = []
@@ -154,6 +162,8 @@ class OllamaClient:
                 if first_reply_token_s is None and piece:
                     first_reply_token_s = time.perf_counter() - started
                 content.append(piece)
+                if on_piece is not None and piece:
+                    on_piece(piece)
                 thinking.append(thought or "")
                 if chunk.get("done"):
                     final = chunk
