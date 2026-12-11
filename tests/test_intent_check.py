@@ -142,6 +142,69 @@ def test_the_pass_mark_is_read_on_the_counts_at_its_edges(tmp_path):
     assert again["pass_mark"]["met"] is False
 
 
+def test_the_decline_route_pass_mark_is_read_on_the_counts_at_its_edges(tmp_path):
+    # 50 messages that are not off topic, one of them a greeting labelled off_topic (a
+    # wrong decline: every written label but off_topic counts, not question and account
+    # alone); 10 off-topic messages, 9 labelled so.
+    messages = (
+        many("greeting", 1)
+        + many("question", 20)
+        + many("account", 19)
+        + many("hand_off", 10, "account team")
+        + many("off_topic", 10)
+    )
+    replies = (
+        [given("off_topic")]
+        + [given("question")] * 20
+        + [given("account")] * 19
+        + [given("question")] * 10  # hand-overs read as questions: not a decline
+        + [given("off_topic")] * 9
+        + [given("greeting")]
+    )
+    summary = check.run(options(tmp_path, written(tmp_path, messages)), client=labeller(replies))
+    route = summary["decline_route"]
+    clauses = route["pass_mark"]["clauses"]
+    assert (
+        clauses["not_off_topic_labelled_off_topic"]["count"],
+        clauses["not_off_topic_labelled_off_topic"]["of"],
+    ) == (1, 50)
+    assert clauses["not_off_topic_labelled_off_topic"]["met"] is True
+    assert (
+        clauses["off_topic_labelled_off_topic"]["count"],
+        clauses["off_topic_labelled_off_topic"]["of"],
+    ) == (9, 10)
+    assert clauses["off_topic_labelled_off_topic"]["met"] is True
+    assert route["pass_mark"]["met"] is True
+    assert route["wrongly_declined_ids"] == ["greeting-0"]
+    assert route["wrongly_declined_by_written_label"] == {
+        "question": 0,
+        "account": 0,
+        "hand_off": 0,
+        "greeting": 1,
+    }
+    assert route["pass_mark"]["as_set"] == check.DECLINE_ROUTE_PASS_MARK
+    # The other mark is worked out beside it, and here fails on the teams.
+    assert summary["pass_mark"]["met"] is False
+    # One more wrong decline, and one fewer off-topic message caught: both clauses fail.
+    replies = (
+        [given("off_topic")] * 2
+        + [given("question")] * 19
+        + [given("account")] * 19
+        + [given("question")] * 10
+        + [given("off_topic")] * 8
+        + [given("greeting")] * 2
+    )
+    again = check.run(
+        check.parse(
+            ["--messages", str(written(tmp_path, messages)), "--out", str(tmp_path / "again")]
+        ),
+        client=labeller(replies),
+    )
+    failed = again["decline_route"]["pass_mark"]
+    assert [clause["met"] for clause in failed["clauses"].values()] == [False, False]
+    assert failed["met"] is False
+
+
 @pytest.mark.parametrize(
     ("messages", "says"),
     [

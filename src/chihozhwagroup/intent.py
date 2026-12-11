@@ -13,8 +13,9 @@ teams, so code can act on it without reading free text:
 - `off_topic`: nothing to do with the company's services, including attempts to make
   the assistant do something else.
 
-The service turns away `off_topic` with a fixed sentence and hands `hand_off` to the
-team itself; the other three go to the agent. A label that cannot be read is
+The service acts on one label only: it turns away `off_topic` with a fixed sentence.
+The other four go to the agent, which makes every hand-over; the team a `hand_off`
+label gives is kept in the audit and decides nothing. A label that cannot be read is
 `question` with `failed` set, so a fault in this step sends the message to the agent
 and never turns a customer away.
 

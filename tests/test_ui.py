@@ -376,40 +376,32 @@ def test_serving_the_page_sends_nothing_off_this_machine(monkeypatch):
     assert outside == []
 
 
-def test_the_label_and_the_route_are_shown_with_the_hand_over_made_on_the_label():
-    handed = {
-        "name": "hand_off",
-        "arguments": {"team": "complaints team"},
-        "accepted": True,
-        "http_status": 200,
-        "outcome": "ok",
-    }
+def test_the_label_and_the_route_are_shown_beside_the_agents_turn():
     turn = {
         "turn": 1,
         "audit": {
-            "decision_label": "Handed over by the service, to the team the label gave",
+            "decision_label": "Replied with no search made and no customer API call answered",
             "ended": "replied",
             "says_it_does_not_have_it": False,
             "flags": [],
             "documents": [],
             "tool_calls": [],
             "label": {"intent": "hand_off", "team": "complaints team", "seconds": 0.81},
-            "routed": "handed_off",
-            "label_hand_off": handed,
+            "routed": "agent",
             "timings": {
-                "model_calls": 0,
-                "first_token_s": None,
-                "model_s": 0,
+                "model_calls": 1,
+                "first_token_s": 0.5,
+                "model_s": 1.0,
                 "label_s": 0.81,
-                "turn_s": 0.9,
+                "turn_s": 1.9,
             },
         },
     }
     page = ui.audit_html(turn)
     assert "<code>hand_off</code> to the complaints team, 0.81 s." in page
-    assert ui.ROUTES["handed_off"] in page
-    calls = page[page.index("Tool calls") :]
-    assert "<td>label</td>" in calls and "<td>200</td>" in calls
+    assert ui.ROUTES["agent"] in page
+    assert set(ui.ROUTES) == {"agent", "declined"}
+    assert "No tool was called." in page
     assert "Label: 0.81 s" in page
     # A label that failed says so; a value in it is escaped like any other.
     turn["audit"] |= {
@@ -421,12 +413,11 @@ def test_the_label_and_the_route_are_shown_with_the_hand_over_made_on_the_label(
             "error": "<img src=x>",
         },
         "routed": "agent",
-        "label_hand_off": None,
     }
     page = ui.audit_html(turn)
     assert "could not be made or read (&lt;img src=x&gt;)" in page and "<img" not in page
     # A turn of a service that labels nothing, or kept before labels, says so.
-    for name in ("label", "routed", "label_hand_off"):
+    for name in ("label", "routed"):
         del turn["audit"][name]
     del turn["audit"]["timings"]["label_s"]
     page = ui.audit_html(turn)

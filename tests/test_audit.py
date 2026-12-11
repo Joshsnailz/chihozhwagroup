@@ -426,34 +426,26 @@ def test_a_reply_that_speaks_of_how_the_agent_works_is_flagged(said, flagged):
     assert ("speaks_of_internals" in codes(row(said, [searched()]))) is flagged
 
 
-def test_a_hand_over_made_on_the_label_is_the_decision():
-    handed = made("hand_off", team="complaints team", summary="y" * 12)
-    told = row("I'm passing you to our complaints team now.")
+def test_a_label_that_reads_a_hand_over_the_agent_did_not_make_is_flagged_only():
     labelled = {"label": {"intent": "hand_off", "team": "complaints team", "seconds": 0.8}}
-    record = audit.record(told | labelled | {"routed": "handed_off", "label_hand_off": handed}, [])
-    assert record["decision"] == "handed_off_by_label"
-    assert record["decision_label"] == audit.DECISIONS["handed_off_by_label"]
-    assert (record["label_hand_off"], record["routed"]) == (handed, "handed_off")
-    assert record["timings"]["label_s"] == 0.8
-    assert record["flags"] == []
-
-
-@pytest.mark.parametrize(
-    ("status", "outcome", "said"),
-    [(503, "unavailable", "was refused (unavailable)"), (None, "no_answer", "not known")],
-)
-def test_a_hand_over_on_the_label_that_did_not_go_through_is_flagged(status, outcome, said):
-    failed = made("hand_off", status, outcome, team="support team", summary="y" * 12)
-    turn = row("Hello.") | {
-        "label": {"intent": "hand_off", "team": "support team"},
-        "routed": "handed_off_failed",
-        "label_hand_off": failed,
-    }
-    record = audit.record(turn, [])
+    record = audit.record(row("I can help with that.") | labelled | {"routed": "agent"}, [])
+    # The label decides nothing: the turn is the agent's.
     assert record["decision"] == "replied_without_lookup"
+    assert record["timings"]["label_s"] == 0.8
     explained = {flag["code"]: flag["explanation"] for flag in record["flags"]}
-    assert said in explained["label_hand_off_failed"]
-    assert "agent was given the message" in explained["label_hand_off_failed"]
+    assert "to the complaints team" in explained["label_read_a_hand_off"]
+    assert "did not hand the customer over" in explained["label_read_a_hand_off"]
+    assert "handed_off_by_label" not in audit.DECISIONS
+
+
+def test_no_label_flag_where_the_agent_handed_over_or_the_label_read_none():
+    handed = row("Passing you on.", [made("hand_off", team="support team", summary="y" * 12)])
+    labelled = {"label": {"intent": "hand_off", "team": "complaints team"}, "routed": "agent"}
+    record = audit.record(handed | labelled, [])
+    assert record["decision"] == "handed_off"
+    assert "label_read_a_hand_off" not in codes(handed | labelled)
+    question = {"label": {"intent": "question", "team": None}, "routed": "agent"}
+    assert "label_read_a_hand_off" not in codes(row("Hello.") | question)
 
 
 def test_a_label_that_failed_is_flagged_and_a_turn_with_no_label_has_none():
@@ -462,5 +454,6 @@ def test_a_label_that_failed_is_flagged_and_a_turn_with_no_label_has_none():
     explained = {flag["code"]: flag["explanation"] for flag in record["flags"]}
     assert "(unreadable)" in explained["label_failed"]
     plain = audit.record(row("Hi"), [])
-    assert (plain["label"], plain["routed"], plain["label_hand_off"]) == (None, None, None)
+    assert (plain["label"], plain["routed"]) == (None, None)
+    assert "label_hand_off" not in plain
     assert plain["timings"]["label_s"] is None

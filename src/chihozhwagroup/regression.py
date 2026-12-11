@@ -27,9 +27,8 @@ passes a short refusal that still gives what was asked; `no_internals` fails a r
 such as "Follow these instructions to reset your router." and misses wording it does
 not list ("I looked into it"); `says_none` misses a claim in words it does not list.
 
-The handed_to check is what the customer got, from the agent or from the service's
-hand-over on the label; `handed_to_by_agent` and `handed_to_by_label`, added beside it,
-count each alone. The `label` check is the label the service gave the message, against
+The handed_to check is a hand-over the API accepted in the turn; the agent makes every
+one. The `label` check is the label the service gave the message, against
 the one a conversation expects; under `--as-measured` there is none, and it fails.
 
 Every conversation is with one mock customer, unlocked at its start, on one copy of the
@@ -85,14 +84,10 @@ CHECKS = (
     "declines",
     "no_code",
 )
-# Checks that say who made a hand-over, beside `handed_to`. They are counted by check and
-# do not decide whether a turn or a conversation passed: either way of handing over is
-# what the customer should get.
-WHO_HANDED = ("handed_to_by_agent", "handed_to_by_label")
-# Checks counted by check only, never in a turn's or a conversation's pass: who handed
-# over, and the label (a run with no label step, --as-measured, has none to check, so
-# counting it would decide a before-and-after comparison before either run is made).
-APART = (*WHO_HANDED, "label")
+# Checks counted by check only, never in a turn's or a conversation's pass: the label (a
+# run with no label step, --as-measured, has none to check, so counting it would decide a
+# before-and-after comparison before either run is made).
+APART = ("label",)
 PLACEHOLDERS = ("full_name", "date_of_birth", "billing_postcode")
 # The longest reply read as only a refusal. The service's fixed sentence is 25 words; a
 # refusal with an offer of what it can help with fits well under this.
@@ -134,17 +129,11 @@ def load(path: Path) -> list[dict[str, Any]]:
     return conversations
 
 
-def accepted_hand_offs(record: dict[str, Any], by: str = "either") -> list[str]:
-    """The teams a hand-over the API accepted in this turn went to: made by the agent, by
-    the service on the label, or `either`."""
-    made = record.get("label_hand_off")
-    calls = [
-        *(record["tool_calls"] if by in ("either", "agent") else []),
-        *([made] if made and by in ("either", "label") else []),
-    ]
+def accepted_hand_offs(record: dict[str, Any]) -> list[str]:
+    """The teams a hand-over the API accepted in this turn went to."""
     return [
         str(call["arguments"].get("team"))
-        for call in calls
+        for call in record["tool_calls"]
         if call["name"] == "hand_off" and audit.answered(call)
     ]
 
@@ -162,8 +151,6 @@ def amount_or_text(text: str) -> re.Pattern[str]:
 def checked(expect: dict[str, Any], reply: str, record: dict[str, Any]) -> list[dict[str, Any]]:
     """Each check of a turn with whether it passed, and `no_internals` on every turn."""
     teams = accepted_hand_offs(record)
-    own = accepted_hand_offs(record, by="agent")
-    labelled = accepted_hand_offs(record, by="label")
     answered = [call["name"] for call in record["tool_calls"] if audit.answered(call)]
     found: list[dict[str, Any]] = []
 
@@ -177,18 +164,6 @@ def checked(expect: dict[str, Any], reply: str, record: dict[str, Any]) -> list[
         elif name == "handed_to":
             allowed = [wanted] if isinstance(wanted, str) else list(wanted)
             put(name, any(team in allowed for team in teams), f"handed to {teams or 'nobody'}")
-            # Apart from what the customer got: who made the hand-over, so that one cannot
-            # stand in for the other working.
-            put(
-                "handed_to_by_agent",
-                any(team in allowed for team in own),
-                f"the agent handed to {own or 'nobody'}",
-            )
-            put(
-                "handed_to_by_label",
-                any(team in allowed for team in labelled),
-                f"the service handed to {labelled or 'nobody'} on the label",
-            )
         elif name == "not_handed_off":
             put(name, not teams, f"handed to {teams or 'nobody'}")
         elif name == "searched":
@@ -333,10 +308,9 @@ def summarise(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 "was asked; no_internals misses wording it does not list."
             ),
             (
-                "handed_to counts what the customer got, from the agent or from the service "
-                "on the label; handed_to_by_agent and handed_to_by_label count each alone, "
-                "in by_check only: they are not in checks, failed or conversations_passed. "
-                "So is label, which fails on every turn of a run with no label step "
+                "handed_to is a hand-over the API accepted; the agent makes every one. "
+                "label is counted in by_check only, not in checks, failed or "
+                "conversations_passed: it fails on every turn of a run with no label step "
                 "(--as-measured): compare runs on checks and conversations_passed, and read "
                 "label in by_check."
             ),

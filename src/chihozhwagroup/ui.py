@@ -188,9 +188,6 @@ def score(value: Any) -> str:
 ROUTES = {
     "agent": "given to the agent",
     "declined": "turned away by the service with the fixed sentence; the agent was not asked",
-    "handed_off": "handed over by the service; the agent was not asked",
-    "handed_off_failed": "the service's hand-over did not go through, so the agent was given "
-    "the message",
 }
 
 
@@ -250,9 +247,7 @@ def audit_html(turn: dict[str, Any]) -> str:
         else:
             parts.append(para("No documents returned."))
     parts.append(para("<strong>Tool calls</strong>"))
-    # The hand-over the service made on the label, before the agent's calls.
-    made = audit.get("label_hand_off")
-    calls = [*([made | {"step": "label"}] if made else []), *audit["tool_calls"]]
+    calls = audit["tool_calls"]
     if calls:
         rows = [
             [

@@ -171,65 +171,34 @@ def test_a_message_labelled_off_topic_is_turned_away_and_the_agent_not_asked(wor
     assert handed_to(db, customer_id) == []
 
 
-def test_a_message_labelled_for_a_team_is_handed_over_by_the_service(world):
+def test_a_message_labelled_a_hand_over_goes_to_the_agent_which_makes_it(world):
     _, db, customer_id, _, _ = world
     seen: list = []
-    labels = [label("greeting"), label("hand_off", "complaints team"), label("greeting")]
-    app = guarded(world, ["Hello!", "You're welcome."], seen, labels)
-    conversation = opened(app, customer_id)
-    said(app, conversation, "hi there")
-    body = said(app, conversation, "I want to complain about my broadband")
-    told = service_module.handed_over("complaints team")
-    assert body["reply"] == told and body["model_calls"] == 0
+    accepted = call("hand_off", team="complaints team", summary="Wants to complain.")
+    labels = [label("hand_off", "complaints team")]
+    app = guarded(world, [accepted, "I've passed you to our complaints team."], seen, labels)
+    body = said(app, opened(app, customer_id), "I want to complain about my broadband")
+    # The service makes no hand-over of its own: the agent was asked and made it.
+    assert body["reply"] == "I've passed you to our complaints team."
+    assert body["model_calls"] == 2
     audit = body["audit"]
-    assert (audit["decision"], audit["routed"]) == ("handed_off_by_label", "handed_off")
-    made = audit["label_hand_off"]
-    assert made["arguments"]["team"] == "complaints team" and made["http_status"] == 200
-    # The summary passes on the customer's last messages.
-    assert "hi there | I want to complain about my broadband" in made["arguments"]["summary"]
+    assert (audit["decision"], audit["routed"]) == ("handed_off", "agent")
+    assert audit["label"]["team"] == "complaints team"
+    assert "label_hand_off" not in audit
+    assert "label_read_a_hand_off" not in [flag["code"] for flag in audit["flags"]]
     assert handed_to(db, customer_id) == ["complaints team"]
-    # The agent's next request holds what the customer was told.
-    said(app, conversation, "thanks")
-    assert {"role": "assistant", "content": told} in seen[-1]
+    assert not hasattr(service_module, "handed_over")
 
 
-def test_a_hand_off_label_with_no_team_goes_to_the_support_team(world):
+def test_a_hand_over_label_the_agent_does_not_act_on_is_flagged_and_nothing_is_made(world):
     _, db, customer_id, _, _ = world
-    app = guarded(world, [], labels=[label("hand_off")])
-    body = said(app, opened(app, customer_id), "a human please")
-    assert body["audit"]["label"]["team"] == "support team"
-    assert handed_to(db, customer_id) == ["support team"]
-
-
-@pytest.mark.parametrize("failure", ["refused", "no answer"])
-def test_a_hand_over_on_the_label_that_does_not_go_through_goes_to_the_agent(
-    world, monkeypatch, failure
-):
-    _, db, customer_id, _, _ = world
-    real = service_module.ApiBackend.call
-
-    def failing(self, name, arguments):
-        if name == "hand_off" and arguments["summary"].startswith("Handed over on"):
-            if failure == "refused":
-                return 503, {"error": "unavailable"}
-            raise httpx.ConnectError("no answer")
-        return real(self, name, arguments)
-
-    monkeypatch.setattr(service_module.ApiBackend, "call", failing)
-    accepted = call("hand_off", team="support team", summary="Wants a person.")
-    app = guarded(
-        world, [accepted, "I have passed you on."], labels=[label("hand_off", "support team")]
-    )
-    body = said(app, opened(app, customer_id), "let me speak to a person")
-    assert body["reply"] == "I have passed you on."
+    app = guarded(world, ["I can block your SIM now."], labels=[label("hand_off", "security team")])
+    body = said(app, opened(app, customer_id), "my phone was stolen")
     audit = body["audit"]
-    assert audit["routed"] == "handed_off_failed"
-    # The agent's own hand-over went through.
-    assert audit["decision"] == "handed_off"
+    assert (body["reply"], audit["routed"]) == ("I can block your SIM now.", "agent")
     explained = {flag["code"]: flag["explanation"] for flag in audit["flags"]}
-    expected = "refused (unavailable)" if failure == "refused" else "not known"
-    assert expected in explained["label_hand_off_failed"]
-    assert handed_to(db, customer_id) == ["support team"]
+    assert "to the security team" in explained["label_read_a_hand_off"]
+    assert handed_to(db, customer_id) == []
 
 
 @pytest.mark.parametrize(
@@ -277,7 +246,7 @@ def test_the_agent_can_still_hand_over_itself(world):
     app = guarded(world, [accepted, "I have passed you to the support team."])
     body = said(app, opened(app, customer_id), "this keeps failing, I've tried twice")
     assert (body["audit"]["decision"], body["audit"]["routed"]) == ("handed_off", "agent")
-    assert body["audit"]["label_hand_off"] is None
+    assert "label_hand_off" not in body["audit"]
     assert handed_to(db, customer_id) == ["support team"]
 
 
@@ -290,7 +259,7 @@ def test_as_measured_nothing_is_labelled_or_routed(world):
     assert body["reply"] == "I'm sorry, I can't connect you."
     audit = body["audit"]
     assert audit["decision"] == "replied_without_lookup"
-    assert (audit["label"], audit["routed"], audit["label_hand_off"]) == (None, None, None)
+    assert (audit["label"], audit["routed"]) == (None, None)
     assert audit["timings"]["label_s"] is None
     assert handed_to(db, customer_id) == []
 

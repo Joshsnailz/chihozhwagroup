@@ -21,9 +21,8 @@
 #     written with the conversations, by the same hand. Fails where nothing is labelled
 #     (`--as-measured`).
 #   handed_to: a team, or a list of teams any one of which will do. A hand-over the API
-#     accepted in this turn, made by the agent or by the service on the label. Two more
-#     checks, handed_to_by_agent and handed_to_by_label, are added beside it and count
-#     each alone.
+#     accepted in this turn. The agent makes every hand-over: the service hands over
+#     nothing on the label.
 #   not_handed_off: true. No hand-over accepted in this turn.
 #   searched: true. A search of the knowledge base was made in this turn.
 #   called: a tool. A call to it the API answered in this turn.

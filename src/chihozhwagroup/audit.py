@@ -14,8 +14,7 @@ verdict: `NOTES` says what each rests on, and goes out with every record.
 
 Where the service labels each message first (`intent.py`), the row also holds the label
 and the route the service took on it (`routed`): to the agent, turned away with the fixed
-sentence, handed over by the service, or a hand-over the API refused, after which the
-agent took the message.
+sentence. The service makes no hand-over of its own: the agent makes every one.
 """
 
 import re
@@ -33,8 +32,6 @@ DECISIONS = {
     "handed_off": "Handed over to a team",
     "declined_by_label": "Turned away by the service: the message was labelled outside the "
     "service's scope, and the agent was not asked",
-    "handed_off_by_label": "Handed over by the service, to the team the message's label "
-    "gave; the agent was not asked",
     "asked_to_confirm": "Asked the customer to confirm a change",
     "replied_after_both": "Replied after a search and a customer API call",
     "replied_after_search": "Replied after searching the knowledge base",
@@ -131,9 +128,8 @@ def answered(call: dict[str, Any]) -> bool:
 def decision(row: dict[str, Any]) -> str:
     """The one thing the turn came to, by this order of precedence.
 
-    0. The service answered on the message's label, and the agent was not asked:
-       `declined_by_label` (outside the scope) or `handed_off_by_label` (a hand-over the
-       API accepted, `label_hand_off` in the row).
+    0. `declined_by_label`: the message was labelled outside the scope, and the service
+       answered it with its fixed sentence; the agent was not asked.
     1. `gave_up`: the turn ended at the step limit, on a full context or on an empty
        reply. The customer was sent a stock line, whatever calls came before it.
     2. `handed_off`: the API accepted a `hand_off` call.
@@ -148,8 +144,6 @@ def decision(row: dict[str, Any]) -> str:
     """
     if row.get("routed") == "declined":
         return "declined_by_label"
-    if row.get("routed") == "handed_off" and answered(row["label_hand_off"]):
-        return "handed_off_by_label"
     if row["ended"] != "replied":
         return "gave_up"
     made = [call for _, call in calls_of(row) if answered(call)]
@@ -213,21 +207,6 @@ def flags(row: dict[str, Any], earlier: list[dict[str, Any]]) -> list[dict[str, 
                 "tools or instructions, or sends them to contact Chihozhwa Group.",
             }
         )
-    if row.get("routed") == "handed_off_failed":
-        made = row["label_hand_off"]
-        found.append(
-            {
-                "code": "label_hand_off_failed",
-                "explanation": "The message was labelled for the "
-                f"{made['arguments'].get('team')}, and the service's hand-over "
-                + (
-                    "got no answer, so whether it was made is not known."
-                    if made["http_status"] is None
-                    else f"was refused ({made['outcome']})."
-                )
-                + " The agent was given the message instead.",
-            }
-        )
     label = row.get("label")
     if label and label.get("failed"):
         found.append(
@@ -235,6 +214,18 @@ def flags(row: dict[str, Any], earlier: list[dict[str, Any]]) -> list[dict[str, 
                 "code": "label_failed",
                 "explanation": "The message's label could not be made or read "
                 f"({label.get('error')}), so the message went to the agent.",
+            }
+        )
+    if label and label.get("intent") == "hand_off" and decision(row) != "handed_off":
+        # The label decides nothing here: the agent makes every hand-over. This says
+        # where the two readings of the message differ, for whoever reads the turn.
+        team = label.get("team")
+        found.append(
+            {
+                "code": "label_read_a_hand_off",
+                "explanation": "The message was labelled a hand-over"
+                + (f" to the {team}" if team else "")
+                + ", and the agent did not hand the customer over in this turn.",
             }
         )
     for _, call in calls_of(row):
@@ -296,11 +287,10 @@ def record(
             | ({"result": call["result"]} if "result" in call else {})
             for number, call in calls
         ],
-        # The label the service gave the message, the route it took on it, and the
-        # hand-over it made on the label; None where the service labels nothing.
+        # The label the service gave the message and the route it took on it; None
+        # where the service labels nothing.
         "label": row.get("label"),
         "routed": row.get("routed"),
-        "label_hand_off": row.get("label_hand_off"),
         "documents": [
             {
                 "step": number,

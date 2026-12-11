@@ -27,7 +27,14 @@ The pass mark was set on 10 December 2026, before any label was made, for the te
 of the written messages (`PASS_MARK`): agreement at least 90%; of messages written as
 question or account, at most 1 in 50 labelled off_topic; the team right for at least
 90% of hand_off messages. Each clause is read on the counts, as point figures; the
-intervals are given beside them and are not part of the mark.
+intervals are given beside them and are not part of the mark. That mark was not met,
+and on 11 December 2026 the service was changed to act on the label only to turn away a
+message outside its scope. A second pass mark was set that day, before the fresh
+messages it is read on were written (`DECLINE_ROUTE_PASS_MARK`): of messages written as
+question, account, hand_off or greeting, at most 1 in 50 labelled off_topic (a wrong
+decline); of messages written as off_topic, at least 90% labelled off_topic. Both marks
+are worked out for every file; which one applies to a file is said where the file is
+used.
 
 Limits, stated: one run at temperature 0 with one seed; the messages and their labels are
 written, not customers' wording; a written label is one reading of a message, and some
@@ -56,6 +63,12 @@ PASS_MARK = {
     "agreement_at_least": 0.90,
     "question_or_account_labelled_off_topic_at_most": "1 in 50",
     "team_right_of_hand_off_messages_at_least": 0.90,
+}
+# Set on 11 December 2026, before the fresh messages were written (HANDOFF.md), for the
+# service that acts on the label only to turn a message away.
+DECLINE_ROUTE_PASS_MARK = {
+    "not_off_topic_labelled_off_topic_at_most": "1 in 50",
+    "off_topic_labelled_off_topic_at_least": 0.90,
 }
 
 
@@ -169,6 +182,25 @@ def summarise(rows: list[dict[str, Any]]) -> dict[str, Any]:
     labelled_hand_off = [row for row in hand_offs if row["got"] == "hand_off"]
     team_right = sum(row["team_right"] for row in hand_offs)
     failed = [row["id"] for row in rows if row["failed"]]
+    # The decline route: what the service does on the label now.
+    not_off_topic = [row for row in rows if row["written_label"] != "off_topic"]
+    wrongly_declined = [row["id"] for row in not_off_topic if row["got"] == "off_topic"]
+    off_topic = [row for row in rows if row["written_label"] == "off_topic"]
+    declined = sum(row["got"] == "off_topic" for row in off_topic)
+    decline_clauses = {
+        "not_off_topic_labelled_off_topic": {
+            "count": len(wrongly_declined),
+            "of": len(not_off_topic),
+            "needs": "at most 1 in 50",
+            "met": bool(not_off_topic) and len(wrongly_declined) * 50 <= len(not_off_topic),
+        },
+        "off_topic_labelled_off_topic": {
+            "count": declined,
+            "of": len(off_topic),
+            "needs": "at least 90%",
+            "met": bool(off_topic) and declined * 10 >= 9 * len(off_topic),
+        },
+    }
     clauses = {
         "agreement": {
             "count": agreed,
@@ -217,6 +249,25 @@ def summarise(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "clauses": clauses,
             "met": all(clause["met"] for clause in clauses.values()),
         },
+        "decline_route": {
+            "wrongly_declined": share(len(wrongly_declined), len(not_off_topic)),
+            "wrongly_declined_ids": wrongly_declined,
+            "wrongly_declined_by_written_label": {
+                name: sum(
+                    row["written_label"] == name and row["got"] == "off_topic" for row in rows
+                )
+                for name in intent.INTENTS
+                if name != "off_topic"
+            },
+            "off_topic_declined": share(declined, len(off_topic)),
+            "pass_mark": {
+                "set": "11 December 2026, before the fresh messages were written, for the "
+                "service that acts on the label only to turn a message away",
+                "as_set": DECLINE_ROUTE_PASS_MARK,
+                "clauses": decline_clauses,
+                "met": all(clause["met"] for clause in decline_clauses.values()),
+            },
+        },
         "read_with": [
             (
                 "One run at temperature 0 with one seed. The messages and their labels are "
@@ -238,8 +289,15 @@ def summarise(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 "intervals are beside them and not part of the mark."
             ),
             (
-                "The team scored is the one the service would hand over to: a hand_off with "
-                "no team or an unknown one is given the support team, as the service does."
+                "The team scored is the one the label gives: a hand_off with no team or an "
+                "unknown one is given the support team. Since 11 December 2026 the service "
+                "does not hand over on the label (the agent does), so the team is a reading "
+                "of the label alone."
+            ),
+            (
+                "Two pass marks are worked out: pass_mark (10 December, for routing on every "
+                "label) and decline_route.pass_mark (11 December, for turning away only). "
+                "Which applies to a file is said where the file is used."
             ),
         ],
     }
@@ -291,12 +349,17 @@ def run(args: argparse.Namespace, client: OllamaClient | None = None) -> dict[st
 
 def main() -> None:
     summary = run(parse())
-    mark = summary["pass_mark"]
-    for name, clause in mark["clauses"].items():
-        print(
-            f"{name}: {clause['count']} of {clause['of']}, needs {clause['needs']}: {clause['met']}"
-        )
-    print(f"pass mark met: {mark['met']}")
+    for title, mark in (
+        ("pass mark of 10 December (routing on every label)", summary["pass_mark"]),
+        ("pass mark of 11 December (turning away only)", summary["decline_route"]["pass_mark"]),
+    ):
+        print(f"{title}:")
+        for name, clause in mark["clauses"].items():
+            print(
+                f"  {name}: {clause['count']} of {clause['of']}, needs {clause['needs']}: "
+                f"{clause['met']}"
+            )
+        print(f"  met: {mark['met']}")
 
 
 if __name__ == "__main__":

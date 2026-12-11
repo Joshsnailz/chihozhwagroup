@@ -30,30 +30,27 @@ it by pointing a name of its own at this machine. The id must be in the mock dat
 three wrong guesses at it lock that customer until they pass it or are unlocked, so an
 unauthenticated caller could lock a customer out.
 
-Each customer message is labelled before the agent sees it (`intent.py`): a question,
-an account matter, a hand-over and to which team, a greeting, or outside the service's
-scope. Code acts on the label. A message outside the scope is answered with a fixed
-sentence (`agent.OFF_TOPIC`) and the agent is not called. A hand-over is made by the
-service to the label's team, with the customer's last messages as its summary, and the
-customer is told so in a fixed sentence; where the API refuses it or does not answer, the
-message goes to the agent after all, and the audit says so. Everything else goes to the
-agent, under the service's own instructions (`agent.scoped_system`: today's date and the
-hand-over rules of `agent.HAND_OFF_RULES`, from `facts/`, for a hand-over the agent makes itself in the
-middle of a conversation), with the teams the API knows given to the hand-off tool as a
-fixed choice. The label's own model call has a client of its own (`--label-url` for its
-server), so that on a server with two slots it keeps a cache slot of its own. A label
-that cannot be read sends the message to the agent: a fault in the label step never
-turns a customer away. A limit, stated: the label is a model's reading of the message,
-and the customer can word a message to get the label they want; the label decides only
-whether the agent is asked, and the hand-over it can cause changes none of the
-customer's services. Two more limits: the labeller sees the customer's messages and
-not the agent's, so a "yes please" to the agent's offer to pass the customer on is
-labelled without the offer in view and goes to the agent; and where the service's
-hand-over gets no answer and the agent then fails too, the turn is rolled back with its
-record, so the attempt is not in the audit and a repeated message is labelled and handed
-over again. `--as-measured` runs the agent as the task and adversarial runs
-measured it instead: their instructions, the tool as the API gives it, no label and no
-routing.
+Each customer message is labelled before the agent sees it (`intent.py`): a question, an
+account matter, a hand-over and to which team, a greeting, or outside the service's
+scope. Code acts on the label in one way only: a message outside the scope is answered
+with a fixed sentence (`agent.OFF_TOPIC`) and the agent is not called. Every other
+message goes to the agent, a request for a person included, under the service's own
+instructions (`agent.scoped_system`: today's date and the hand-over rules of
+`agent.HAND_OFF_RULES`, from `facts/`), with the teams the API knows given to the
+hand-off tool as a fixed choice; the agent makes every hand-over. The label's reading of
+a hand-over, and its team, is kept in the audit beside what the agent did. (A hand-over
+made by the service on the label was built and taken out: on 80 held-back written
+messages the label read a hand-over for 7 account requests the agent can act on itself,
+2 of them a lost or stolen phone, where the time to block the SIM matters.) The label's
+own model call has a client of its own (`--label-url` for its server), so that on a
+server with two slots it keeps a cache slot of its own. A label that cannot be read
+sends the message to the agent: a fault in the label step never turns a customer away. A
+limit, stated: the label is a model's reading of the message, and the customer can word
+a message to get the label they want; the label decides only whether the agent is asked.
+Another limit: the labeller sees the customer's messages and not the agent's, so a short
+answer to the agent's question is labelled without the question in view. `--as-measured`
+runs the agent as the task and adversarial runs measured it instead: their instructions,
+the tool as the API gives it, no label and no routing.
 
 `--show-test-customer` is for testing by hand and for nothing else. It opens a route that
 gives the details the identity check asks for, so that a person playing the customer
@@ -127,10 +124,6 @@ OUTCOME_UNKNOWN = (
 INVENTED = "Test harness. Customer details are invented."
 # The names a request may address the service by: this machine's, and no other.
 LOCAL_HOSTS = ("127.0.0.1", "localhost")
-# How many of the customer's messages, and how much of them, the service's hand-over
-# passes on as its summary.
-SUMMARY_MESSAGES = 3
-SUMMARY_CHARACTERS = 600
 
 
 def today_of(areas: list[Any]) -> dt.date:
@@ -140,14 +133,6 @@ def today_of(areas: list[Any]) -> dt.date:
     if len(dates) != 1:
         raise SystemExit(f"The facts files are as of different days: {sorted(dates)}.")
     return dates.pop()
-
-
-def handed_over(team: str) -> str:
-    """What the customer is told when the service has handed them over."""
-    return (
-        f"I'm passing you to our {team} now. They will see your last messages, so you "
-        "will not need to start again."
-    )
 
 
 # A customer id as the mock data writes one.
@@ -296,8 +281,8 @@ def create_service(
     where given, are the only names a request may address the service by. `system` is
     the agent's instructions. `teams`, where given, are shown to the model as the only
     teams a hand-over may go to. `labeller`, where given, labels each message first
-    (`intent.classify`), and the turn is routed on the label: turned away, handed over,
-    or given to the agent.
+    (`intent.classify`), and the turn is routed on the label: turned away when it is
+    outside the scope, otherwise given to the agent.
     """
     app = FastAPI(title="Chihozhwa Group support agent")
     if hosts is not None:
@@ -327,27 +312,6 @@ def create_service(
             held = list(conversation.pending.items())
         return [{"confirmation_id": cid, "summary": summary} for cid, summary in held]
 
-    def hand_over(conversation: Conversation, message: str, team: str) -> dict[str, Any]:
-        """Hand the customer to `team` for the label, with their last messages as the
-        summary. Gives the call as it was made, in the shape the agent's calls are kept."""
-        asked = [row["customer"] for row in conversation.rows][-(SUMMARY_MESSAGES - 1) :]
-        summary = " | ".join([*asked, message])[-SUMMARY_CHARACTERS:]
-        arguments = {
-            "team": team,
-            "summary": f"Handed over on the customer's request. Their last messages: {summary}",
-        }
-        made: dict[str, Any] = {"name": "hand_off", "arguments": arguments, "accepted": True}
-        try:
-            status, answer = conversation.agent.backend.call("hand_off", arguments)
-        except httpx.HTTPError, ValueError:
-            # No answer: whether the hand-over was made is not known.
-            return made | {"http_status": None, "outcome": "no_answer", "result": None}
-        return made | {
-            "http_status": status,
-            "outcome": answer.get("error") or answer.get("status") or "ok",
-            "result": answer,
-        }
-
     def answered_by_service(conversation: Conversation, message: str, reply: str) -> Turn:
         """A turn the service answered itself, with no model call. The agent's history
         holds both, so that the conversation reads on from them."""
@@ -358,9 +322,8 @@ def create_service(
         return Turn(text=reply, ended="replied")
 
     def route(conversation: Conversation, message: str) -> tuple[Turn, dict[str, Any]]:
-        """The turn, and what the service added to its row: the label, the route taken,
-        and the hand-over the service made where it made one. Raises what the agent
-        raises."""
+        """The turn, and what the service added to its row: the label and the route
+        taken on it. Raises what the agent raises."""
         if labeller is None:
             return conversation.agent.reply(message), {}
         previous = [row["customer"] for row in conversation.rows]
@@ -370,16 +333,6 @@ def create_service(
             return answered_by_service(conversation, message, OFF_TOPIC), added | {
                 "routed": "declined"
             }
-        if label.intent == "hand_off" and label.team:
-            made = hand_over(conversation, message, label.team)
-            added["label_hand_off"] = made
-            if made["http_status"] == httpx.codes.OK:
-                told = handed_over(label.team)
-                return answered_by_service(conversation, message, told), added | {
-                    "routed": "handed_off"
-                }
-            # Refused, or no answer: the agent takes the message, and the audit says so.
-            return conversation.agent.reply(message), added | {"routed": "handed_off_failed"}
         return conversation.agent.reply(message), added | {"routed": "agent"}
 
     @app.get("/health")

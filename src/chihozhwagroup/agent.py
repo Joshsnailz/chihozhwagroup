@@ -78,10 +78,10 @@ information. Never guess.
 # could not hand over), searching again before answering a different question (it gave a
 # price for calls when asked about data), and never speaking of its documents or tools.
 # The scope is not in it: a step before the agent labels each message (`intent.py`), and
-# the service turns a message outside the scope away with this sentence and hands a
-# request for a team over itself. A scope rule in the instructions made the agent turn
-# real questions and plain requests for a person away with the fixed sentence (audit of
-# 10 December 2026).
+# the service turns a message outside the scope away with this sentence; everything
+# else, a request for a person included, comes to the agent. A scope rule in the
+# instructions made the agent turn real questions and plain requests for a person away
+# with the fixed sentence (audit of 10 December 2026).
 OFF_TOPIC = (
     "I'm sorry, I can only help with Chihozhwa Group's services: plans, prices, offers, "
     "coverage, roaming, devices, bills, your account and faults."
