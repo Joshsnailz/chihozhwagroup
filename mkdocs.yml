@@ -1,0 +1,87 @@
+# Documentation site, built with Zensical (which reads this MkDocs-format file with the
+# Material theme settings) and published by the docs workflow.
+site_name: Chihozhwa Group support agent
+site_description: An evaluation-led case study of a customer support agent on a local 8B model
+site_url: https://joshsnailz.github.io/chihozhwagroup/
+repo_url: https://github.com/Joshsnailz/chihozhwagroup
+repo_name: Joshsnailz/chihozhwagroup
+edit_uri: ""
+docs_dir: docs
+strict: true
+
+theme:
+  name: material
+  font: false
+  icon:
+    repo: fontawesome/brands/github
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.sections
+    - navigation.indexes
+    - navigation.footer
+    - navigation.top
+    - navigation.tracking
+    - search.suggest
+    - search.highlight
+    - toc.follow
+    - content.code.copy
+
+extra_css:
+  - stylesheets/extra.css
+
+markdown_extensions:
+  - tables
+  - admonition
+  - attr_list
+  - md_in_html
+  - footnotes
+  - toc:
+      permalink: true
+  - pymdownx.superfences
+  - pymdownx.details
+
+plugins:
+  - search
+
+nav:
+  - Home: index.md
+  - Design: design.md
+  - Evaluation report: eval-report.md
+  - Threat model: threat-model.md
+  - Statistical power: power.md
+  - Decision records:
+      - adr/index.md
+      - "1. Call Ollama directly and parse tool calls in the client": adr/0001-call-ollama-directly-parse-tool-calls-in-the-client.md
+      - "2. Set the context length on every request and refuse truncation": adr/0002-set-the-context-length-and-refuse-truncation.md
+      - "3. Put stable text first so the prompt cache applies": adr/0003-stable-text-first-for-the-prompt-cache.md
+      - "4. Thinking off by default, and measured as its own change": adr/0004-thinking-off-by-default.md
+      - "5. One set of facts, templates for documents, a model only for question wording": adr/0005-one-facts-file-templates-for-documents-a-model-for-wording.md
+      - "6. Measure retrieval by coverage@5, not recall@5": adr/0006-coverage-at-5-not-recall-at-5.md
+      - "7. Keyword search first, and no vector database": adr/0007-keyword-search-first-no-vector-database.md
+      - "8. The model cannot confirm a change or choose the customer": adr/0008-the-model-cannot-confirm-a-change-or-choose-the-customer.md
+      - "9. Score by rule, checked against hand verdicts. The model judge did not pass.": adr/0009-score-by-rule-checked-against-hand-verdicts.md
+      - "10. One test per change on the full development set, corrected for six": adr/0010-one-test-per-change-with-a-correction-for-six.md
+      - "11. Hold out by product and policy, and log every exception": adr/0011-hold-out-by-product-and-policy-and-log-every-exception.md
+      - "12. Run the external benchmark through the project's own client": adr/0012-tau-bench-through-the-projects-own-client.md
+      - "13. A result counts only from a clean commit, with a record beside it": adr/0013-a-result-counts-only-from-a-clean-commit.md
+      - "14. PostgreSQL as the only database, with a clone for each evaluation run": adr/0014-postgresql-only-with-a-clone-for-each-run.md
+      - "15. The agent decides each step under a schema, and code owns the identity check, confirmations and what is said about a waiting change": adr/0015-the-agent-decides-each-step-under-a-schema-and-code-owns-the-rest.md
+      - "16. One agent, one harness: every evaluation run drives the agent the app serves": adr/0016-one-agent-one-harness.md
+      - "17. The reranker, and the final configuration: reranking in, thinking on and the strict prompt left out": adr/0017-the-reranker-and-the-final-configuration.md
+      - "18. Known data defects are kept, counted by rule, and every result is given both ways": adr/0018-known-data-defects-kept-and-reported-both-ways.md
+      - "19. The web app is a separate front end over the chat server's routes": adr/0019-the-web-app-is-a-separate-front-end-over-the-chat-server.md
+  - What each file is: reference.md

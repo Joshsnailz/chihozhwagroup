@@ -8,3 +8,7 @@ __pycache__/
 logs/
 data/
 .DS_Store
+
+# Documentation site and its cache, written by zensical
+site/
+.cache/
