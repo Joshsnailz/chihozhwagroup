@@ -1,10 +1,10 @@
 """Fill the database with the mock world and the knowledge base, from the facts.
 
 It brings the schemas to the latest migration, empties `world` and `kb`, and fills them
-from the same generators the files come from: `mockdata` for the world (the same
-customers, ids and values as `customers.sqlite` built with the same seed and count) and
-`kb` for the documents (the same files, read the way search reads them). Run again, it
-gives the same rows. The `app` schema (admins, conversations) is left as it is.
+from the generators: `mockdata` for the world (the same seed and count give the same
+customers, ids and values) and `kb` for the documents (the files `kb.build` writes, read
+the way search reads them). Run again, it gives the same rows. The `app` schema (admins,
+conversations) is left as it is.
 
 Emptying the world also empties what the mock API wrote (sessions, pending changes,
 hand-offs, the log of calls). Where another table points at the world, it stops unless

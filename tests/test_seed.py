@@ -1,8 +1,7 @@
-"""Seeding PostgreSQL gives the same world as the SQLite build, and the same knowledge base
-as the files, and doing it again gives the same again."""
+"""Seeding a database gives the rows the generator gives, and the knowledge base the files
+hold, and doing it again gives the same again."""
 
 import json
-import sqlite3
 
 import pytest
 from pg import FACTS, empty_database, requires_postgres
@@ -27,56 +26,60 @@ def seeded():
 
 
 @pytest.fixture(scope="module")
+def generated():
+    return mockdata.generate(FACTS, CUSTOMERS, SEED)
+
+
+@pytest.fixture(scope="module")
 def built(tmp_path_factory):
     out = tmp_path_factory.mktemp("seed")
-    mockdata.build(FACTS, out / "mock", customers=CUSTOMERS, seed=SEED)
     kb.build(FACTS, out / "kb")
     return out
 
 
-def plain(value):
-    """A value as the SQLite file holds it."""
-    if isinstance(value, bool):
-        return int(value)
-    return value
+def as_generated(value):
+    """A value read from the database, as the generator's rows hold it: a flag as 0 or 1.
+    The wrapper already gives a date or a time as the ISO text the generator writes."""
+    return int(value) if isinstance(value, bool) else value
 
 
-def table_rows(world, table, sqlite_columns):
-    order = ", ".join(column.name for column in table.primary_key.columns)
-    names = ", ".join(sqlite_columns)
-    return [
-        tuple(plain(value) for value in row.values())
-        for row in world.execute(f"select {names} from {table.name} order by {order}")
-    ]
-
-
-def test_the_world_is_row_for_row_the_sqlite_build(seeded, built):
+def test_the_world_is_row_for_row_what_the_generator_gives(seeded, generated):
     url, _ = seeded
-    file = sqlite3.connect(built / "mock" / "customers.sqlite")
     world = db.Database(url)
     try:
         for table in db.GENERATED:
-            columns = [row[1] for row in file.execute(f"pragma table_info({table.name})")]
-            order = ", ".join(column.name for column in table.primary_key.columns)
-            expected = file.execute(
-                f"select {', '.join(columns)} from {table.name} order by {order}"
-            ).fetchall()
-            assert table_rows(world, table, columns) == expected, table.name
+            names = [column.name for column in table.columns]
+            key = [names.index(column.name) for column in table.primary_key.columns]
+
+            def by_key(row, key=key):
+                return [row[i] for i in key]
+
+            # Both are put in order here, so the database's collation has no say.
+            found = sorted(
+                (
+                    tuple(as_generated(value) for value in row.values())
+                    for row in world.execute(f"select {', '.join(names)} from {table.name}")
+                ),
+                key=by_key,
+            )
+            expected = sorted(generated.rows[table.name], key=by_key)
+            assert found == expected, table.name
             assert expected, f"{table.name} is empty"
     finally:
         world.close()
-        file.close()
 
 
-def test_the_build_record_says_what_was_built(seeded, built):
+def test_the_build_record_says_what_was_built(seeded, generated):
     url, first = seeded
-    record = json.loads((built / "mock" / "manifest.json").read_text())
+    described = mockdata.describe(generated, FACTS, SEED)
     world = db.Database(url)
     row = world.execute("select * from world.build").fetchone()
     world.close()
-    assert row["seed"] == SEED and row["rows"] == first["world"]["rows"]
-    assert row["facts_sha256"] == record["facts_sha256"]
-    assert row["content_sha256"] == record["content_sha256"]
+    assert first["world"] == described
+    assert row["seed"] == SEED and row["rows"] == described["rows"]
+    assert row["facts_sha256"] == described["facts_sha256"]
+    assert row["content_sha256"] == described["content_sha256"]
+    assert row["as_of"] == described["as_of"]
 
 
 def test_the_knowledge_base_is_the_files(seeded, built):

@@ -828,3 +828,54 @@ def test_the_assistant_keeps_its_name():
     assert second.reply == KEEPS_NAME
     assert ("reset", {}) in events
     assert json.loads(chat.messages[-1]["content"])["text"] == KEEPS_NAME
+
+
+def test_the_hand_over_rules_name_real_teams_and_are_in_the_instructions():
+    from pathlib import Path
+
+    from chihozhwagroup.api import teams_of
+    from chihozhwagroup.conversation import HAND_OFF_RULES
+    from chihozhwagroup.facts import load_all
+
+    areas = load_all(Path("facts"))
+    teams = set(teams_of(areas))
+    named = {team for _, team in HAND_OFF_RULES}
+    assert named <= teams, named - teams
+    client = OllamaClient("qwen3:8b", num_ctx=12288, transport=model([], []))
+    text = Assistant(client, World(), Search(), sorted(teams), TODAY).system
+    for when, team in HAND_OFF_RULES:
+        assert f"  - {when}: the {team}." in text
+    # The person-asked rule is the one `facts/handoff.yaml` gives.
+    (person,) = [
+        policy for facts in areas for policy in facts.policies if policy.id == "asks-for-a-person"
+    ]
+    assert (
+        dict(HAND_OFF_RULES)[
+            "the customer asks for a person, a human or an agent, including to look at or "
+            "check something for them"
+        ]
+        == (person.parameters["handed_to"])
+    )
+
+
+def test_the_rules_past_handoff_yaml_give_the_team_their_facts_give():
+    from pathlib import Path
+
+    from chihozhwagroup.conversation import HAND_OFF_RULES
+    from chihozhwagroup.facts import load_all
+
+    areas = load_all(Path("facts"))
+    policies = {policy.id: policy for facts in areas for policy in facts.policies}
+    rules = dict(HAND_OFF_RULES)
+    assert (
+        rules["the customer wants the account passed to another person"]
+        == policies["change-of-account-holder"].parameters["done_by"]
+    )
+    assert (
+        rules["the customer cannot pay an overdue balance and wants to spread it over months"]
+        == policies["payment-plan"].parameters["set_up_by"]
+    )
+    # A support agent approves a refund up to this limit; a larger one is the billing team's.
+    assert policies["refunds"].parameters["agent_approval_limit_pence"] == 5000
+    assert "billing team" in policies["refunds"].statement
+    assert rules["the customer asks for a refund of more than 50 pounds"] == "billing team"

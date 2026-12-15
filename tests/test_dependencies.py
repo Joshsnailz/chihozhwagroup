@@ -5,23 +5,36 @@ relies on. Run with: uv run pytest tests/test_dependencies.py
 """
 
 import json
-import sqlite3
 import subprocess
 import sys
 
 import pytest
+from pg import empty_database, requires_postgres
 
 
 def test_python_version():
     assert sys.version_info[:2] == (3, 14)
 
 
-def test_sqlite_json_and_fts5():
-    con = sqlite3.connect(":memory:")
-    con.execute("create virtual table docs using fts5(body)")
-    con.execute("insert into docs values ('fibre broadband outage')")
-    assert con.execute("select count(*) from docs where docs match 'outage'").fetchone() == (1,)
-    assert con.execute("""select json_extract('{"a": 2}', '$.a')""").fetchone() == (2,)
+@requires_postgres
+def test_psycopg_copies_rows_in_and_reads_jsonb():
+    import sqlalchemy as sa
+
+    from chihozhwagroup.db import drop_database
+
+    url = empty_database()
+    engine = sa.create_engine(url, poolclass=sa.NullPool)
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("create table docs (id integer primary key, body jsonb)")
+            raw = connection.connection.driver_connection
+            with raw.cursor() as cursor, cursor.copy("copy docs from stdin") as copy:
+                copy.write_row((1, '{"a": 2}'))
+            found = connection.exec_driver_sql("select body -> 'a', body from docs").one()
+        assert tuple(found) == (2, {"a": 2})
+    finally:
+        engine.dispose()
+        drop_database(url)
 
 
 def test_numpy_exact_search():

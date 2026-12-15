@@ -5,7 +5,7 @@
     uv run python scripts/chat_regression.py --rescore data/runs/chat-regression-NAME \
         --out data/runs/chat-regression-NAME-rescored
 
-The agent is built as the app's back end builds it (`server.build`): the model through
+The agent is built as the app's back end builds it (`assembly.assemble`): the model through
 Ollama, the mock customer API in process, keyword search with the reranker over the
 documents in the database. The difference is the database: the run gets one of its own,
 cloned from the app's (or `--database-url`'s) with `db.run_database`, so a change a
@@ -37,20 +37,18 @@ conversations, and they can be wrong either way.
 import argparse
 import dataclasses
 import datetime as dt
-import hashlib
 import json
 import re
-import secrets
 import sys
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
-import sqlalchemy as sa
 import yaml
 
 from chihozhwagroup import db, provenance
+from chihozhwagroup.assembly import assemble, produced_by
 from chihozhwagroup.config import data_path
 from chihozhwagroup.conversation import ChatState, Step, TurnResult
 
@@ -560,86 +558,6 @@ def play_all(assistant: Assistant, conversations: list[Conversation]) -> list[di
     return rows
 
 
-# Building the agent as the server does, on a database of the run's own
-
-
-def build_assistant(args: argparse.Namespace, url: str) -> Any:
-    """The agent as `server.build` makes it, over the database at `url`."""
-    from fastapi.testclient import TestClient
-
-    from chihozhwagroup import api
-    from chihozhwagroup.conversation import NUM_CTX, Assistant, HttpWorld, brief
-    from chihozhwagroup.facts import load_all
-    from chihozhwagroup.mockdata import NOON
-    from chihozhwagroup.ollama import OllamaClient
-    from chihozhwagroup.retrieval import RERANK_DEPTH, make_retriever
-    from chihozhwagroup.server import staffed_clock
-    from chihozhwagroup.service import today_of
-
-    db.migrate(url)
-    areas = load_all(args.facts)
-    today = today_of(areas)
-    harness_key = secrets.token_urlsafe(24)
-    world = HttpWorld(TestClient(api.create_app(url, args.facts, harness_key)), harness_key)
-    retriever = make_retriever(
-        "keyword",
-        None,
-        args.base_url,
-        reranker=args.rerank,
-        rerank_depth=RERANK_DEPTH,
-        database_url=url,
-    )
-    client = OllamaClient(args.model, num_ctx=NUM_CTX, base_url=args.base_url, keep_alive="30m")
-    return Assistant(
-        client,
-        world,
-        retriever,
-        api.teams_of(areas),
-        today,
-        staffed=staffed_clock(areas, dt.datetime.combine(today, NOON)),
-        facts_brief=brief(areas),
-    )
-
-
-# What produced a run
-
-
-def sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def documents_hash(url: str) -> dict[str, Any]:
-    """The knowledge base's documents as the run database holds them (`kb.documents`, which
-    is all search reads): a hash over each path with the hash of its text, in path order."""
-    engine = db.make_engine(url, schema="kb")
-    try:
-        with engine.connect() as connection:
-            rows = connection.execute(
-                sa.select(db.documents.c.path, db.documents.c.sha256).order_by(db.documents.c.path)
-            ).all()
-    finally:
-        engine.dispose()
-    digest = hashlib.sha256()
-    for path, document_hash in rows:
-        digest.update(f"{path}\0{document_hash}\n".encode())
-    return {"documents": len(rows), "sha256": digest.hexdigest()}
-
-
-def what_produced(assistant: Any, args: argparse.Namespace, url: str) -> dict[str, Any]:
-    """Hashes of what decides the agent's replies, beside the commit the record holds."""
-    from chihozhwagroup.conversation import describe_tools
-
-    return {
-        "system_prompt_sha256": sha256(assistant.system),
-        "tool_descriptions_sha256": sha256(describe_tools(assistant.tools)),
-        "decision_schema_sha256": sha256(json.dumps(assistant.schema, sort_keys=True)),
-        "facts_sha256": provenance.file_hash(args.facts),
-        "kb_documents": documents_hash(url),
-        "reranker_sha256": provenance.file_hash(args.rerank),
-        "commit": provenance.commit(),
-    }
-
-
 # Reading a saved run again
 
 
@@ -779,7 +697,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "is connected to it: stop the app's server first."
         ) from None
     try:
-        assistant = build_assistant(args, url)
+        assistant = assemble(url, args.facts, args.model, args.base_url, args.rerank).assistant
         args.out.mkdir(parents=True)
         made = provenance.record(
             args.out,
@@ -797,7 +715,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     "here say what the run read from it."
                 ),
                 "only": args.only,
-                "produced_by": what_produced(assistant, args, url),
+                "produced_by": produced_by(assistant, args.facts, url, args.rerank)
+                | {"commit": provenance.commit()},
             },
             base_url=args.base_url,
         )

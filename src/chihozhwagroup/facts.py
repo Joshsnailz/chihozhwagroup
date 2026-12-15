@@ -422,3 +422,12 @@ def load_all(directory: Path) -> list[Facts]:
                 if ("plan", plan_id) not in owner and ("broadband-plan", plan_id) not in owner:
                     raise ValueError(f"{entity.id}: unknown plan {plan_id!r}")
     return areas
+
+
+def today_of(areas: list[Any]) -> dt.date:
+    """The day the mock world is on: the date every facts file is as of. They have to
+    agree, since the instructions give the agent one date."""
+    dates = {facts.as_of for facts in areas}
+    if len(dates) != 1:
+        raise SystemExit(f"The facts files are as of different days: {sorted(dates)}.")
+    return dates.pop()

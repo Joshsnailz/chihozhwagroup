@@ -41,13 +41,15 @@ import uvicorn
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 from fastapi import Depends, FastAPI, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from chihozhwagroup import db
+from chihozhwagroup.api import invalid_request
 from chihozhwagroup.appstore import Store
-from chihozhwagroup.conversation import GREETING, Assistant, ChatState, TurnResult, brief
+from chihozhwagroup.conversation import GREETING, Assistant, ChatState, TurnResult
 
 LOCAL_HOSTS = ("127.0.0.1", "localhost")
 PORT = 8770
@@ -62,6 +64,9 @@ MIN_PASSWORD = 12
 LOGIN_FAILURES, LOGIN_WINDOW_S = 10, 900
 
 
+UNREADABLE = "Text may not hold a NUL character."
+
+
 class NewMessage(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
 
@@ -69,9 +74,10 @@ class NewMessage(BaseModel):
     @classmethod
     def no_nul(cls, text: str) -> str:
         # PostgreSQL cannot store a NUL in text or JSONB: a message holding one would make
-        # the turn impossible to save.
+        # the turn impossible to save. Half of a surrogate pair, which it cannot store
+        # either, never gets this far: it is not a string to Pydantic.
         if "\x00" in text:
-            raise ValueError("The message may not hold a NUL character.")
+            raise ValueError(UNREADABLE)
         return text
 
 
@@ -82,6 +88,14 @@ class Decision(BaseModel):
 class Login(BaseModel):
     email: str = Field(min_length=3, max_length=320)
     password: str = Field(min_length=1, max_length=1024)
+
+    @field_validator("email", "password")
+    @classmethod
+    def no_nul(cls, text: str) -> str:
+        # An email holding one cannot be looked up: PostgreSQL text holds no NUL.
+        if "\x00" in text:
+            raise ValueError(UNREADABLE)
+        return text
 
 
 class NotSignedIn(Exception):
@@ -168,6 +182,7 @@ def create_app(
     """The app over one store, one agent and, for the admin's customer pages, the engine
     of the mock world."""
     app = FastAPI(title="Chihozhwa Group support app", docs_url=None, redoc_url=None)
+    app.add_exception_handler(RequestValidationError, invalid_request)
     if hosts is not None:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(hosts))
     chats = Chats(store, assistant)
@@ -676,44 +691,13 @@ def staffed_clock(areas: list[Any], now: dt.datetime) -> Callable[[], tuple[bool
 
 def build(args: argparse.Namespace) -> FastAPI:
     """The app as `serve` runs it: the database migrated, the world API in process."""
-    from fastapi.testclient import TestClient
-
-    from chihozhwagroup import api, config
-    from chihozhwagroup.conversation import NUM_CTX, HttpWorld
-    from chihozhwagroup.facts import load_all
-    from chihozhwagroup.mockdata import NOON
-    from chihozhwagroup.ollama import OllamaClient
-    from chihozhwagroup.retrieval import RERANK_DEPTH, make_retriever
-    from chihozhwagroup.service import today_of
+    from chihozhwagroup import config
+    from chihozhwagroup.assembly import assemble
 
     url = config.database_url()
-    db.migrate(url)
+    built = assemble(url, args.facts, args.model, args.base_url, args.rerank)
     engine = db.make_engine(url, schema="app")
-    areas = load_all(args.facts)
-    today = today_of(areas)
-    harness_key = secrets.token_urlsafe(24)
-    world_app = api.create_app(url, args.facts, harness_key)
-    world = HttpWorld(TestClient(world_app), harness_key)
-    # Over the documents in `kb.documents`, as seeded from the facts.
-    retriever = make_retriever(
-        "keyword",
-        None,
-        args.base_url,
-        reranker=args.rerank,
-        rerank_depth=RERANK_DEPTH,
-        database_url=url,
-    )
-    client = OllamaClient(args.model, num_ctx=NUM_CTX, base_url=args.base_url, keep_alive="30m")
-    assistant = Assistant(
-        client,
-        world,
-        retriever,
-        api.teams_of(areas),
-        today,
-        staffed=staffed_clock(areas, dt.datetime.combine(today, NOON)),
-        facts_brief=brief(areas),
-    )
-    return create_app(Store(engine), assistant, world=engine, names=plan_names(areas))
+    return create_app(Store(engine), built.assistant, world=engine, names=plan_names(built.areas))
 
 
 def create_admin(email: str, reset: bool) -> None:

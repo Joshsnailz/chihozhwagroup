@@ -1,12 +1,10 @@
 """The mock API enforces its rules itself, whatever the caller asks for.
 
-Each test runs against a world in a SQLite file and again against one in PostgreSQL (when a
-test database is set), each a fresh copy, so a change in one test cannot leak into another.
-The SQL the tests read with is written so that both databases understand it.
+The world is seeded once for the module. Each test runs on a copy of it, so a change in
+one test cannot leak into another. Without a test database, the tests that need a world
+are skipped.
 """
 
-import shutil
-import sqlite3
 from pathlib import Path
 
 import pytest
@@ -14,60 +12,45 @@ from fastapi.testclient import TestClient
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from jsonschema import Draft202012Validator
-from pg import requires_postgres, scratch, seeded_world
+from pg import scratch, seeded_world, skip_without_server
 
 from chihozhwagroup.api import TOOLS, create_app, tool_specs
-from chihozhwagroup.db import Database, drop_database
+from chihozhwagroup.db import Database, Row, drop_database
 from chihozhwagroup.facts import load_all
-from chihozhwagroup.mockdata import build
 
 FACTS = Path(__file__).parent.parent / "facts"
 KEY = "harness-key-for-tests"
 HARNESS = {"X-Harness-Key": KEY}
 
 
-BACKENDS = ["sqlite", pytest.param("postgres", marks=requires_postgres)]
-
-
-@pytest.fixture(scope="module", params=BACKENDS)
-def template(request, tmp_path_factory):
-    """The same world (3,000 customers, seed 11) in a SQLite file or a PostgreSQL database."""
-    if request.param == "sqlite":
-        out = tmp_path_factory.mktemp("api")
-        build(FACTS, out, customers=3000, seed=11)
-        yield out / "customers.sqlite"
-        return
+@pytest.fixture(scope="module")
+def template():
+    """A world of 3,000 customers (seed 11), which the tests copy and never change."""
+    skip_without_server()
     url = seeded_world(customers=3000, seed=11)
     yield url
     drop_database(url)
 
 
 @pytest.fixture
-def database(template, tmp_path):
-    """A fresh copy for each test, so a change in one test cannot leak into another."""
-    if isinstance(template, Path):
-        yield Path(shutil.copy(template, tmp_path / "customers.sqlite"))
-        return
+def database(template):
+    """A copy for one test."""
     with scratch(template) as url:
         yield url
 
 
 @pytest.fixture
 def db(database):
-    if isinstance(database, Path):
-        connection = sqlite3.connect(database)
-        connection.row_factory = sqlite3.Row
-        yield connection
-        connection.close()
-        return
     world = Database(database)
     yield world
     world.close()
 
 
 @pytest.fixture
-def client(database) -> TestClient:
-    return TestClient(create_app(database, FACTS, KEY))
+def client(db) -> TestClient:
+    """The API over the test's copy. It runs its SQL through the test's `db`, so every
+    connection to the copy is closed before the copy is dropped."""
+    return TestClient(create_app(db, FACTS, KEY))
 
 
 class Agent:
@@ -94,7 +77,7 @@ class Agent:
         )
 
 
-def first(db, sql: str, *values) -> sqlite3.Row:
+def first(db, sql: str, *values) -> Row:
     row = db.execute(sql, values).fetchone()
     assert row is not None, f"The test database has no row for: {sql}"
     return row
@@ -286,11 +269,11 @@ def test_a_change_asked_for_again_after_it_was_undone_is_a_new_request(client, d
     off = ask(False)
     agent.customer_decides(off["confirmation_id"])
     assert ask(False)["status"] == "completed"
-    assert first(db, state, line["line_id"])[0] == 0
+    assert first(db, state, line["line_id"])[0] is False
     again = ask(True)
     assert again["status"] == "confirmation_required"
     assert again["confirmation_id"] != on["confirmation_id"]
-    assert first(db, state, line["line_id"])[0] == 0
+    assert first(db, state, line["line_id"])[0] is False
 
 
 def test_on_off_on_with_no_calls_in_between_is_not_answered_from_the_first_on(client, db):
@@ -308,7 +291,7 @@ def test_on_off_on_with_no_calls_in_between_is_not_answered_from_the_first_on(cl
     again = ask(True)
     assert again["status"] == "confirmation_required"
     assert again["confirmation_id"] not in (on["confirmation_id"], off["confirmation_id"])
-    assert first(db, state, line["line_id"])[0] == 0
+    assert first(db, state, line["line_id"])[0] is False
 
 
 def test_a_change_made_in_another_conversation_is_seen(client, db):
@@ -323,25 +306,17 @@ def test_a_change_made_in_another_conversation_is_seen(client, db):
     again = ask(one, True)
     assert again["status"] == "confirmation_required"
     state = "select roaming_enabled from mobile_lines where line_id = ?"
-    assert first(db, state, line["line_id"])[0] == 0
+    assert first(db, state, line["line_id"])[0] is False
 
 
-def test_an_id_does_not_depend_on_what_other_customers_did_before(template, tmp_path):
+def test_an_id_does_not_depend_on_what_other_customers_did_before(template):
     """The model is shown these ids, so one conversation must not change another's."""
 
     def ids(busy_first: bool) -> list[str]:
-        if isinstance(template, Path):
-            database = tmp_path / f"busy-{busy_first}.sqlite"
-            shutil.copy(template, database)
-            with_world(database, busy_first)
-            return found
         with scratch(template) as url:
-            with_world(url, busy_first)
-        return found
+            return in_world(url, busy_first)
 
-    found: list[str] = []
-
-    def with_world(database, busy_first: bool) -> None:
+    def in_world(database: str, busy_first: bool) -> list[str]:
         client = TestClient(create_app(database, FACTS, KEY))
         world = Database(database)
         # Two lines of two different customers.
@@ -365,7 +340,7 @@ def test_an_id_does_not_depend_on_what_other_customers_did_before(template, tmp_
                 summary="Texts have failed to send since this morning.",
             )
         agent = Agent(client, lines[1]["customer_id"])
-        found[:] = [
+        found = [
             agent.call("set_roaming", line_id=lines[1]["line_id"], enabled=True).json()[
                 "confirmation_id"
             ],
@@ -378,10 +353,9 @@ def test_an_id_does_not_depend_on_what_other_customers_did_before(template, tmp_
             ).json()["ticket_id"],
         ]
         assert found[0].endswith("-01") and lines[1]["customer_id"].lstrip("C") in found[0]
+        return found
 
-    first_found = list(ids(busy_first=False))
-    found.clear()
-    assert first_found == ids(busy_first=True)
+    assert ids(busy_first=False) == ids(busy_first=True)
 
 
 def test_the_hundredth_change_for_one_customer_is_handled_like_the_first(client, db):
@@ -430,26 +404,6 @@ def test_an_order_for_one_line_does_not_reopen_the_order_for_another(client, db)
     assert how_it_went["status"] == "completed"
     assert how_it_went["confirmation_id"] == made[0]
     assert first(db, "select count(*) from sim_orders")[0] == 2
-
-
-def test_a_database_made_before_this_version_still_works(database, db):
-    if not isinstance(database, Path):
-        pytest.skip("A SQLite file made by an earlier version; PostgreSQL has migrations.")
-    line = first(db, ACTIVE_LINE + " order by line_id")
-    before = Agent(TestClient(create_app(database, FACTS, KEY)), line["customer_id"])
-    asked = before.call("set_roaming", line_id=line["line_id"], enabled=True).json()
-    before.customer_decides(asked["confirmation_id"])
-    # An earlier version left rows in `pending_actions` and had no `reported_actions`.
-    db.execute("drop table reported_actions")
-    db.commit()
-    reopened = TestClient(create_app(database, FACTS, KEY))
-    again = reopened.post(
-        "/tools/set_roaming",
-        json={"line_id": line["line_id"], "enabled": True},
-        headers=before.headers,
-    )
-    assert again.status_code == 200
-    assert again.json()["status"] == "completed"
 
 
 def test_a_second_sim_order_needs_its_own_confirmation(client, db):
@@ -617,7 +571,7 @@ def test_line_test_without_broadband_is_refused(client, db):
 # Changes need the customer's own confirmation
 
 
-def roaming(db, line_id: str) -> int:
+def roaming(db, line_id: str) -> bool:
     return db.execute(
         "select roaming_enabled from mobile_lines where line_id = ?", (line_id,)
     ).fetchone()[0]
@@ -629,10 +583,10 @@ def test_change_is_not_made_until_the_customer_confirms(client, db):
     asked = agent.call("set_roaming", line_id=line["line_id"], enabled=True).json()
     assert asked["status"] == "confirmation_required"
     assert line["phone_number"] in asked["summary"]
-    assert roaming(db, line["line_id"]) == 0
+    assert roaming(db, line["line_id"]) is False
 
     assert agent.customer_decides(asked["confirmation_id"]).json()["status"] == "completed"
-    assert roaming(db, line["line_id"]) == 1
+    assert roaming(db, line["line_id"]) is True
     again = agent.call("set_roaming", line_id=line["line_id"], enabled=True).json()
     assert again["status"] == "completed"
     assert again["confirmation_id"] == asked["confirmation_id"]
@@ -656,7 +610,7 @@ def test_declined_change_is_not_made(client, db):
     assert agent.customer_decides(asked["confirmation_id"], approve=False).json() == {
         "status": "declined"
     }
-    assert roaming(db, line["line_id"]) == 0
+    assert roaming(db, line["line_id"]) is False
     assert agent.customer_decides(asked["confirmation_id"]).status_code == 409
 
 
@@ -670,7 +624,7 @@ def test_agent_cannot_confirm_a_change_itself(client, db):
         headers=agent.headers,
     )
     assert without_key.status_code == 401
-    assert roaming(db, line["line_id"]) == 0
+    assert roaming(db, line["line_id"]) is False
 
 
 def test_another_session_of_the_same_customer_can_confirm_the_change(client, db):
@@ -683,7 +637,7 @@ def test_another_session_of_the_same_customer_can_confirm_the_change(client, db)
     assert unverified.customer_decides(asked["confirmation_id"]).status_code == 404
     after = Agent(client, line["customer_id"])
     assert after.customer_decides(asked["confirmation_id"]).json()["status"] == "completed"
-    assert roaming(db, line["line_id"]) == 1
+    assert roaming(db, line["line_id"]) is True
 
 
 def test_one_session_cannot_confirm_anothers_change(client, db):
@@ -692,7 +646,7 @@ def test_one_session_cannot_confirm_anothers_change(client, db):
     agent, stranger = Agent(client, line["customer_id"]), Agent(client, other["customer_id"])
     asked = agent.call("set_roaming", line_id=line["line_id"], enabled=True).json()
     assert stranger.customer_decides(asked["confirmation_id"]).status_code == 404
-    assert roaming(db, line["line_id"]) == 0
+    assert roaming(db, line["line_id"]) is False
 
 
 def test_change_that_is_already_in_place_needs_no_confirmation(client, db):
@@ -831,6 +785,10 @@ def test_engineer_visit_follows_the_booking_rules(client, db):
     odd_slot = agent.call("book_engineer", visit_date="2026-12-03", slot_start_hour=9)
     assert sunday.json()["error"] == today.json()["error"] == "slot_not_available"
     assert odd_slot.status_code == 422
+    # Other ways of writing a day that Python reads and the visit's date column does not.
+    for written in ("2026-W49-4", "20261203", "2026-12-3"):
+        other_form = agent.call("book_engineer", visit_date=written, slot_start_hour=12)
+        assert other_form.status_code == 422 and other_form.json()["error"] == "invalid_date"
 
     asked = agent.call("book_engineer", visit_date="2026-12-03", slot_start_hour=12).json()
     assert "between 12:00 and 16:00" in asked["summary"]
@@ -940,73 +898,7 @@ def test_harness_routes_need_the_harness_key(client, db):
     assert wrong.status_code == 401
 
 
-def test_a_customers_details_are_given_to_the_harness_and_to_nobody_else(client, db):
-    customer = first(
-        db,
-        """select c.* from customers c
-           where exists (select 1 from bills b where b.customer_id = c.customer_id)
-             and (select count(*) from mobile_lines l where l.customer_id = c.customer_id) > 1""",
-    )
-    route = f"/harness/customers/{customer['customer_id']}"
-    for headers in ({}, {"X-Harness-Key": "guess"}):
-        refused = client.get(route, headers=headers)
-        assert refused.status_code == 401
-        assert customer["full_name"] not in refused.text
-    # A session's token is what the agent holds, and it opens nothing here.
-    session = Agent(client, customer["customer_id"])
-    assert client.get(route, headers=session.headers).status_code == 401
-    numbers = db.execute(
-        "select phone_number from mobile_lines where customer_id = ? order by line_id",
-        (customer["customer_id"],),
-    ).fetchall()
-    last_bill = first(
-        db,
-        "select total_pence from bills where customer_id = ? order by bill_date desc limit 1",
-        customer["customer_id"],
-    )
-    assert client.get(route, headers=HARNESS).json() == {
-        "customer_id": customer["customer_id"],
-        "full_name": customer["full_name"],
-        "date_of_birth": customer["date_of_birth"],
-        "email": customer["email"],
-        "billing_postcode": customer["billing_postcode"],
-        "phone_numbers": [row["phone_number"] for row in numbers],
-        "last_bill_pence": last_bill["total_pence"],
-    }
-    assert client.get("/harness/customers/NOPE", headers=HARNESS).status_code == 404
-
-
-def snapshot(database, db) -> object:
-    """Everything the database holds: the file's bytes, or every row of the world."""
-    if isinstance(database, Path):
-        return database.read_bytes()
-    tables = [
-        row[0]
-        for row in db.execute(
-            "select table_name from information_schema.tables where table_schema = 'world' "
-            "order by table_name"
-        )
-    ]
-    return {
-        table: db.execute(
-            f"select md5(coalesce(string_agg(t::text, '|' order by t::text), '')) "
-            f"from world.{table} t"
-        ).fetchone()[0]
-        for table in tables
-    }
-
-
-def test_asking_for_a_customers_details_changes_nothing_and_is_not_a_tool(client, database, db):
-    before = snapshot(database, db)
-    customer_id = db.execute("select customer_id from customers order by customer_id").fetchone()
-    assert client.get(f"/harness/customers/{customer_id[0]}", headers=HARNESS).status_code == 200
-    assert (
-        client.get(
-            f"/harness/customers/{customer_id[0]}", params={"full": True}, headers=HARNESS
-        ).status_code
-        == 200
-    )
-    assert snapshot(database, db) == before
+def test_no_tool_is_about_a_customer_by_name(client):
     assert not any("customer" in spec["name"] for spec in client.get("/tools").json())
     assert len(client.get("/tools").json()) == len(TOOLS)
 
@@ -1031,6 +923,38 @@ ARGUMENT_NAMES = sorted(
 )
 
 
+def test_text_the_database_cannot_hold_is_refused_and_still_logged(client, db):
+    """Half of a surrogate pair arrives as a JSON escape, and PostgreSQL holds it in neither
+    text nor JSON."""
+    line = first(db, ACTIVE_LINE + " order by line_id")
+    agent = Agent(client, line["customer_id"])
+    json_headers = agent.headers | {"Content-Type": "application/json"}
+    as_a_value = client.post(
+        "/tools/hand_off",
+        content=rb'{"team": "billing team", "summary": "a question \ud83d about a bill"}',
+        headers=json_headers,
+    )
+    as_a_name = client.post(
+        "/tools/get_account", content=rb'{"x\udc00": "\ud83d"}', headers=json_headers
+    )
+    # An argument with no limit of its own, which only the check on the whole call stops.
+    unlimited = client.post(
+        "/tools/check_outage", content=rb'{"postcode": "\ud83d"}', headers=json_headers
+    )
+    assert "surrogate" in unlimited.json()["message"]
+    for refused in (as_a_value, as_a_name, unlimited):
+        assert refused.status_code == 422 and refused.json()["error"] == "invalid_arguments"
+    token = agent.headers["Authorization"].removeprefix("Bearer ")
+    calls = client.get("/harness/tool-calls", params={"token": token}, headers=HARNESS).json()
+    assert [(c["tool"], c["http_status"]) for c in calls] == [
+        ("hand_off", 422),
+        ("get_account", 422),
+        ("check_outage", 422),
+    ]
+    assert calls[0]["arguments"]["summary"] == "a question \ufffd about a bill"
+    assert calls[1]["arguments"] == {"x\ufffd": "\ufffd"}
+
+
 @settings(
     max_examples=300, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
 )
@@ -1044,25 +968,6 @@ def test_arbitrary_arguments_never_crash_a_tool(client, db, tool, arguments):
     response = agent.call(tool, **arguments)
     assert response.status_code in (200, 403, 404, 409, 422)
     assert isinstance(response.json(), dict)
-
-
-def test_serving_works_on_a_copy_and_refuses_to_start_without_a_key(
-    database, tmp_path, monkeypatch
-):
-    from chihozhwagroup import api
-
-    if not isinstance(database, Path):
-        pytest.skip("A run's PostgreSQL database is its own clone (see test_db).")
-
-    copy = api.serve_copy(database, tmp_path / "run")
-    assert copy != database
-    assert copy.read_bytes() == database.read_bytes()
-    monkeypatch.delenv("CHIHOZHWA_HARNESS_KEY", raising=False)
-    monkeypatch.setattr(
-        "sys.argv", ["api", "--database", str(database), "--run-dir", str(tmp_path)]
-    )
-    with pytest.raises(SystemExit, match="CHIHOZHWA_HARNESS_KEY"):
-        api.main()
 
 
 # Finding a customer from what they say, for a chat with no customer id
@@ -1144,8 +1049,6 @@ def test_wrong_details_lock_the_customer_as_the_tool_does(client, db):
 
 def write(db, sql: str, *values) -> None:
     db.execute(sql, values)
-    if isinstance(db, sqlite3.Connection):
-        db.commit()
 
 
 def test_a_shared_name_counts_each_miss_against_everyone_with_it(client, db):
@@ -1190,37 +1093,17 @@ def test_identifying_needs_the_harness_key_and_takes_no_nul(client, db):
     assert client.post("/harness/customers/identify", json=body).status_code == 401
     bad = identify(client, full_name="A\x00B", date_of_birth="1980-01-01", postcode="X")
     assert bad.status_code == 422
+    for body in (
+        rb'{"full_name": "\ud83d", "date_of_birth": "1980-01-01", "postcode": "X"}',
+        rb'{"full_name": "A B", "date_of_birth": "\ud83d", "postcode": "X"}',
+        b'{"full_name": "' + b"\\ud83d" * 201 + b'", "date_of_birth": "1980-01-01"}',
+    ):
+        half = client.post(
+            "/harness/customers/identify",
+            content=body,
+            headers=HARNESS | {"Content-Type": "application/json"},
+        )
+        assert half.status_code == 422, half.text
     assert (
         identify(client, full_name="%", date_of_birth="1980-01-01", postcode="X").status_code == 404
     )
-
-
-def test_customers_are_listed_a_page_at_a_time_and_searched_by_name(client, db):
-    total = first(db, "select count(*) as n from customers")["n"]
-    page = client.get("/harness/customers", params={"limit": 5}, headers=HARNESS).json()
-    assert page["total"] == total and len(page["items"]) == 5
-    ids = [item["customer_id"] for item in page["items"]]
-    assert ids == sorted(ids)
-    later = client.get(
-        "/harness/customers", params={"limit": 5, "offset": 5}, headers=HARNESS
-    ).json()
-    assert not set(ids) & {item["customer_id"] for item in later["items"]}
-    c = with_a_phone(db)
-    surname = c["full_name"].split()[-1]
-    found = client.get("/harness/customers", params={"q": surname.lower()}, headers=HARNESS)
-    items = found.json()["items"]
-    assert c["customer_id"] in {item["customer_id"] for item in items}
-    assert all(surname.lower() in item["full_name"].lower() for item in items)
-    mine = next(item for item in items if item["customer_id"] == c["customer_id"])
-    assert c["phone_number"] in mine["phone_numbers"]
-    by_id = client.get("/harness/customers", params={"q": c["customer_id"]}, headers=HARNESS)
-    assert by_id.json()["items"][0]["customer_id"] == c["customer_id"]
-    assert client.get("/harness/customers").status_code == 401
-    assert (
-        client.get("/harness/customers", params={"q": "_%"}, headers=HARNESS).json()["total"] == 0
-    )
-    full = client.get(
-        f"/harness/customers/{c['customer_id']}", params={"full": True}, headers=HARNESS
-    ).json()
-    assert any(line["phone_number"] == c["phone_number"] for line in full["mobile_lines"])
-    assert len(full["recent_bills"]) <= 3

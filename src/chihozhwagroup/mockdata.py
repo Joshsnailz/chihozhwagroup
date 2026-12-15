@@ -1,10 +1,9 @@
-"""Build the mock customer database from the facts.
+"""Generate the mock customers from the facts.
 
 Every customer, line, bill, outage and ticket is invented and generated from one seed,
-so the same command gives the same database. Nothing here is a second source of truth:
-plan prices, fees, allowances and targets are read from the facts, and each bill item
-names the fact that fixes its amount, so an explanation of a bill can be checked by
-code.
+so the same seed gives the same rows. Nothing here is a second source of truth: plan
+prices, fees, allowances and targets are read from the facts, and each bill item names
+the fact that fixes its amount, so an explanation of a bill can be checked by code.
 
 Identifiers that could belong to a real person are made impossible on purpose:
 
@@ -14,7 +13,11 @@ Identifiers that could belong to a real person are made impossible on purpose:
 
 Names come from Faker, and may match real names by chance.
 
-Run with: uv run python -m chihozhwagroup.mockdata --out data/mock
+The rows reach a database through `chihozhwagroup.seed`. Run by itself, this module writes
+nothing: it prints what the seed would build (the seed, the day, a hash of the facts and
+of every row, and the row counts), to compare with the `world.build` row of a database.
+
+Run with: uv run python -m chihozhwagroup.mockdata
 """
 
 import argparse
@@ -22,7 +25,6 @@ import datetime as dt
 import hashlib
 import json
 import random
-import sqlite3
 import string
 from pathlib import Path
 from typing import Any
@@ -36,103 +38,6 @@ DEFAULT_SEED = 20261201
 DEFAULT_CUSTOMERS = 10_000
 BILLS_PER_CUSTOMER = 3
 NOON = dt.time(12, 0)
-
-SCHEMA = """
-create table customers (
-    customer_id text primary key,
-    full_name text not null,
-    date_of_birth text not null,
-    email text not null,
-    town_id text not null,
-    billing_postcode text not null,
-    joined_on text not null,
-    bill_day integer not null,
-    pays_by text not null check (pays_by in ('direct_debit', 'card')),
-    paper_bill integer not null,
-    vulnerable integer not null,
-    marketing_opt_in integer not null
-);
-create table mobile_lines (
-    line_id text primary key,
-    customer_id text not null references customers,
-    phone_number text not null unique,
-    plan_id text not null,
-    status text not null check (status in ('active', 'restricted', 'blocked')),
-    sim_type text not null check (sim_type in ('plastic', 'esim')),
-    roaming_enabled integer not null,
-    international_calls_barred integer not null,
-    spend_cap_pence integer not null,
-    data_used_gb real not null,
-    device_id text,
-    promotion_id text,
-    contract_start text not null,
-    contract_end text not null
-);
-create table broadband_services (
-    service_id text primary key,
-    customer_id text not null references customers,
-    plan_id text not null,
-    status text not null check (status in ('active', 'restricted')),
-    postcode text not null,
-    router_serial text not null unique,
-    last_line_test_mbps integer not null,
-    promotion_id text,
-    contract_start text not null,
-    contract_end text not null
-);
-create table subscriptions (
-    service_ref text not null,
-    product_kind text not null check (product_kind in ('add-on', 'extra')),
-    product_id text not null,
-    started_on text not null,
-    primary key (service_ref, product_id)
-);
-create table bills (
-    bill_id text primary key,
-    customer_id text not null references customers,
-    bill_date text not null,
-    due_date text not null,
-    total_pence integer not null,
-    vat_included_pence integer not null,
-    status text not null check (status in ('paid', 'due', 'overdue', 'disputed')),
-    paid_on text
-);
-create table bill_items (
-    bill_id text not null references bills,
-    position integer not null,
-    section text not null,
-    service_ref text,
-    description text not null,
-    quantity integer not null,
-    amount_pence integer not null,
-    fact_id text,
-    primary key (bill_id, position)
-);
-create table outages (
-    outage_id text primary key,
-    service text not null check (service in ('mobile', 'broadband')),
-    town_id text not null,
-    postcode_district text not null,
-    planned integer not null,
-    started_at text not null,
-    expected_fix_at text,
-    resolved_at text,
-    cause text
-);
-create table tickets (
-    ticket_id text primary key,
-    customer_id text not null references customers,
-    service_ref text,
-    category text not null,
-    priority text not null,
-    status text not null check (status in ('open', 'in_progress', 'resolved', 'closed')),
-    opened_at text not null,
-    first_response_due_at text not null,
-    resolution_due_at text not null,
-    resolved_at text,
-    summary text not null
-);
-"""
 
 # The order of sections on a bill, from the bill-sections fact.
 SECTIONS = ("plan charges", "add-ons", "charges outside the plan", "fees", "credits and refunds")
@@ -750,10 +655,9 @@ def describe(builder: Builder, facts_dir: Path, seed: int) -> dict:
 def generate(
     facts_dir: Path, customers: int = DEFAULT_CUSTOMERS, seed: int = DEFAULT_SEED
 ) -> Builder:
-    """Every row of the mock world, in `builder.rows`, in the column order of `SCHEMA`.
-
-    The SQLite file (`build`) and the PostgreSQL seed (`seed`) are both written from this,
-    so the two hold the same customers with the same ids and values.
+    """Every row of the mock world, in `builder.rows`: one list for each table `db.GENERATED`
+    names, each row in that table's column order, with a date or time as ISO text and a
+    flag as 0 or 1.
     """
     builder = Builder(load_all(facts_dir), seed)
     builder.outages()
@@ -762,37 +666,14 @@ def generate(
     return builder
 
 
-def build(
-    facts_dir: Path, out_dir: Path, customers: int = DEFAULT_CUSTOMERS, seed: int = DEFAULT_SEED
-) -> dict:
-    """Write customers.sqlite and manifest.json into out_dir, and return the manifest."""
-    builder = generate(facts_dir, customers, seed)
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    database = out_dir / "customers.sqlite"
-    database.unlink(missing_ok=True)
-    connection = sqlite3.connect(database)
-    connection.executescript(SCHEMA)
-    for table, rows in builder.rows.items():
-        if rows:
-            marks = ", ".join("?" * len(rows[0]))
-            connection.executemany(f"insert into {table} values ({marks})", rows)
-    connection.commit()
-    connection.close()
-
-    manifest = describe(builder, facts_dir, seed)
-    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    return manifest
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--facts", type=data_path, default="facts")
-    parser.add_argument("--out", type=data_path, default="data/mock")
     parser.add_argument("--customers", type=int, default=DEFAULT_CUSTOMERS)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     args = parser.parse_args()
-    print(json.dumps(build(args.facts, args.out, args.customers, args.seed), indent=2))
+    builder = generate(args.facts, args.customers, args.seed)
+    print(json.dumps(describe(builder, args.facts, args.seed), indent=2))
 
 
 if __name__ == "__main__":

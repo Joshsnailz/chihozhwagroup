@@ -19,6 +19,14 @@ from chihozhwagroup.config import Settings
 FACTS = Path(__file__).parent.parent / "facts"
 
 
+class Url(str):
+    """A database URL that shows itself without its password, so that a failing test, which
+    prints the values its fixtures gave it, does not print one."""
+
+    def __repr__(self) -> str:
+        return repr(sa.make_url(str(self)).render_as_string(hide_password=True))
+
+
 @cache
 def server_url() -> str | None:
     """The test database's URL when it is set and answers, else None."""
@@ -43,11 +51,18 @@ def why_skipped() -> str:
 requires_postgres = pytest.mark.skipif(server_url() is None, reason=why_skipped())
 
 
+def skip_without_server() -> None:
+    """Skip the test asking, or every test of the fixture asking, when no test database
+    answers. For a module where only some tests need one."""
+    if server_url() is None:
+        pytest.skip(why_skipped())
+
+
 def empty_database() -> str:
     """A new, empty scratch database, and its URL."""
     url = server_url()
     assert url is not None, why_skipped()
-    return db.create_database(url, db.scratch_name())
+    return Url(db.create_database(url, db.scratch_name()))
 
 
 def seeded_world(customers: int, seed: int, with_kb: bool = False) -> str:
@@ -66,7 +81,7 @@ def seeded_world(customers: int, seed: int, with_kb: bool = False) -> str:
 @contextmanager
 def scratch(url: str) -> Iterator[str]:
     """A copy of a seeded scratch database for one test, dropped after it."""
-    copy = db.clone_database(url, db.scratch_name())
+    copy = Url(db.clone_database(url, db.scratch_name()))
     try:
         yield copy
     finally:

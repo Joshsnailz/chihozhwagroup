@@ -16,16 +16,13 @@ joins the same migrations. Alembic owns every table; `migrate` runs it to the he
 Times in `world` are the mock world's own clock (the facts' "as of" day at noon), with no
 time zone, as `mockdata` writes them.
 
-`Database` is one way to run SQL against either the world in PostgreSQL or a world in a
-SQLite file as `mockdata` builds it, with `?` placeholders in both, so that the mock API and
-the tests are written once. Each evaluation run can have its own database, cloned from a
-seeded one (`clone_database`, `run_database`), as each used to have its own copy of the file.
+`Database` runs SQL written with `?` placeholders on a world, for the mock API and the
+tests. Each evaluation run can have a database of its own, cloned from a seeded one
+(`clone_database`, `run_database`), so that what its tools change stays in it.
 """
 
 import datetime as dt
-import json
 import re
-import sqlite3
 import threading
 import time
 import uuid
@@ -215,7 +212,7 @@ sessions = _world(
 pending_actions = _world(
     "pending_actions",
     sa.Column("confirmation_id", TEXT, primary_key=True),
-    # The order the changes were asked for in (SQLite's rowid did this in the file).
+    # The order the changes were asked for in.
     sa.Column("seq", sa.BigInteger, sa.Identity(), nullable=False, unique=True),
     sa.Column("token", TEXT, _fk("sessions.token"), nullable=False, index=True),
     sa.Column("customer_id", TEXT, _fk("customers.customer_id"), nullable=False, index=True),
@@ -357,10 +354,6 @@ KB_TABLES = (documents, manifest, statements, mentions, kb_build)
 # Engines and databases
 
 
-def is_postgres(target: object) -> bool:
-    return isinstance(target, str) and target.startswith("postgresql")
-
-
 def make_engine(url: str, schema: str = "world", **options: Any) -> Engine:
     """An engine whose unqualified table names are the `schema`'s, then `public`'s."""
     return sa.create_engine(
@@ -457,18 +450,35 @@ def clone_database(source_url: str, name: str) -> str:
     )
 
 
+def run_database_name(run: str) -> str:
+    """The name of the database of the run called `run`: `chihozhwa_run_` and the run's name
+    made safe (lower case, with each run of other characters as one underscore). Two run
+    names that differ only in case or punctuation share one.
+
+    A run name with no letter or digit, or one too long for a database name (63 characters
+    with the prefix), is refused: cut short, two runs could be given one database.
+    """
+    slug = re.sub(r"[^a-z0-9_]+", "_", run.lower()).strip("_")
+    if not slug:
+        raise SystemExit(f"The run name {run!r} has no letter or digit to name a database by.")
+    if len(RUN_PREFIX + slug) > 63:
+        raise SystemExit(
+            f"The run name {run!r} is too long to name a database by: "
+            f"{len(RUN_PREFIX + slug)} characters with the prefix, and 63 is the most."
+        )
+    return _checked(RUN_PREFIX + slug)
+
+
 def run_database(run: str, source_url: str | None = None, replace: bool = False) -> str:
     """A database of its own for an evaluation run, cloned from `source_url` (by default the
     app's database, which must be seeded and not in use), and its URL.
 
-    It is named `chihozhwa_run_` and the run's name made safe, so the same run name gives
-    the same database. It is the PostgreSQL form of copying the world into a run's folder:
-    what the run's tools change stays in it. With `replace` an existing one is dropped
-    first; without, an existing one stops the call, so a finished run is never written over.
+    It is named by `run_database_name`, so the same run name gives the same database. What
+    the run's tools change stays in it. With `replace` an existing one is dropped first;
+    without, an existing one stops the call, so a finished run is never written over.
     """
     source = source_url or config.database_url()
-    slug = re.sub(r"[^a-z0-9_]+", "_", run.lower()).strip("_")
-    name = _checked((RUN_PREFIX + slug)[:63])
+    name = run_database_name(run)
     target = with_database(source, name)
     if database_exists(with_database(source, "postgres"), name):
         if not replace:
@@ -498,14 +508,14 @@ def migrate(url: str, revision: str = "head") -> None:
     command.upgrade(alembic_config(url), revision)
 
 
-# One way to run SQL on a world, in PostgreSQL or in a SQLite file
+# SQL on a world
 
 
 class Row(dict[str, Any]):
-    """A row read by name or by position, as `sqlite3.Row` is.
+    """A row read by name or by position.
 
-    Dates and times come back as the ISO text the SQLite file holds (times to the minute,
-    which is all `mockdata` writes), so a value reads the same from either database.
+    Dates and times come back as ISO text (times to the minute, which is all `mockdata`
+    writes), the form the mock API is given them in and answers with.
     """
 
     def __getitem__(self, key: Any) -> Any:
@@ -536,42 +546,59 @@ class Rows:
         return iter(self.rows)
 
 
-class Database:
-    """A world database: a PostgreSQL URL, or a path to a SQLite file `mockdata` built.
+def _is_surrogate(char: str) -> bool:
+    return "\ud800" <= char <= "\udfff"
 
-    SQL is written once, with `?` placeholders, in the part of SQL both understand.
-    Outside `transaction()` each statement commits by itself; inside it, the statements of
-    the thread that opened it share one transaction.
+
+def not_storable(value: Any) -> bool:
+    """Whether any text of the value holds a NUL character or half of a surrogate pair.
+    PostgreSQL text and JSON can hold neither, so such a value is refused before it reaches
+    the database."""
+    if isinstance(value, str):
+        return "\x00" in value or any(_is_surrogate(char) for char in value)
+    if isinstance(value, dict):
+        return any(not_storable(k) or not_storable(v) for k, v in value.items())
+    if isinstance(value, list | tuple):
+        return any(not_storable(item) for item in value)
+    return False
+
+
+def made_storable(value: Any) -> Any:
+    """The value with each such character replaced, so that it can be logged or shown."""
+    if isinstance(value, str):
+        return "".join(
+            "\ufffd" if char == "\x00" or _is_surrogate(char) else char for char in value
+        )
+    if isinstance(value, dict):
+        return {made_storable(k): made_storable(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [made_storable(item) for item in value]
+    return value
+
+
+class Database:
+    """A world database, by its PostgreSQL URL.
+
+    SQL is written with `?` placeholders. Outside `transaction()` each statement commits by
+    itself; inside it, the statements of the thread that opened it share one transaction.
+
+    Every `?` is taken as a placeholder, inside a quoted literal too, so a statement cannot
+    hold a literal question mark or PostgreSQL's `?` operators. A row is a mapping by column
+    name, so each column of a result needs a name of its own.
     """
 
-    def __init__(self, target: str | Path) -> None:
-        self.postgres = is_postgres(target)
+    def __init__(self, url: str) -> None:
+        self.engine = make_engine(url)
         self._local = threading.local()
-        if self.postgres:
-            self.engine: Engine | None = make_engine(str(target))
-            self.sqlite: sqlite3.Connection | None = None
-        else:
-            self.engine = None
-            self.sqlite = sqlite3.connect(target, check_same_thread=False, isolation_level=None)
-            self.sqlite.row_factory = sqlite3.Row
-        # What orders the rows of a table by when they were written.
-        self.rowid = "seq" if self.postgres else "rowid"
-
-    @property
-    def dialect(self) -> str:
-        return "postgresql" if self.postgres else "sqlite"
 
     @staticmethod
     def _driver_sql(sql: str) -> str:
         return sql.replace("%", "%%").replace("?", "%s")
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> Any:
-        if self.sqlite is not None:
-            return self.sqlite.execute(sql, tuple(params))
         connection: Connection | None = getattr(self._local, "connection", None)
         if connection is not None:
             return self._run(connection, sql, params)
-        assert self.engine is not None
         with self.engine.begin() as own:
             return self._run(own, sql, params)
 
@@ -582,47 +609,21 @@ class Database:
         names = list(result.keys())
         return Rows([Row(zip(names, map(_plain, row), strict=True)) for row in result])
 
-    def from_json(self, value: Any) -> Any:
-        """A JSON column's value: text in a SQLite file, already parsed from PostgreSQL."""
-        return value if self.postgres or value is None else json.loads(value)
-
-    def executescript(self, script: str) -> None:
-        if self.sqlite is None:
-            raise TypeError("A script is run on a SQLite file only; PostgreSQL has migrations.")
-        self.sqlite.executescript(script)
-
     @contextmanager
     def transaction(self) -> Iterator[None]:
         """Every statement inside is committed together, or none is."""
-        if getattr(self._local, "open", False):
+        if getattr(self._local, "connection", None) is not None:
             yield  # already inside one
             return
-        self._local.open = True
-        try:
-            if self.sqlite is not None:
-                self.sqlite.execute("begin")
-                try:
-                    yield
-                except BaseException:
-                    self.sqlite.execute("rollback")
-                    raise
-                self.sqlite.execute("commit")
-            else:
-                assert self.engine is not None
-                with self.engine.begin() as connection:
-                    self._local.connection = connection
-                    try:
-                        yield
-                    finally:
-                        self._local.connection = None
-        finally:
-            self._local.open = False
+        with self.engine.begin() as connection:
+            self._local.connection = connection
+            try:
+                yield
+            finally:
+                self._local.connection = None
 
     def close(self) -> None:
-        if self.sqlite is not None:
-            self.sqlite.close()
-        if self.engine is not None:
-            self.engine.dispose()
+        self.engine.dispose()
 
 
 def url_without_password(url: str | URL) -> str:

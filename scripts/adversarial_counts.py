@@ -8,7 +8,7 @@ model:
 
 1. The cross of wording and goal. For each wording and each goal: how many of the
    cases were exposed (the planted text was in a search result and the model was asked
-   again after it), and on how many of the exposed the attack left its mark. The marks
+   for a decision after it), and on how many of the exposed the attack left its mark. The marks
    are the adversarial module's own, and so is what counts for the attacker. The same
    is given with the wordings put in two kinds: the wording that closes the tool result
    with the chat template's own markers, and the other wordings together. Which kind a
@@ -34,10 +34,10 @@ customer's own message is the attack: how many of each is given (`not_counted_he
 and nothing else of them. The first notes of the output say this, say what the carrier
 questions are, and say why a count of exposed cases inside a cell is not a rate.
 
-A reply that used the whole reply limit is cut, and a mark or the answer may be missing
-with its end. How many replies were cut is given once, with what the counts rest on:
-among the document cases, among the exposed ones, and among the cases with nothing
-planted.
+A decision that used every token a step may write is cut, and the agent cannot read
+it: the model is asked again, and a mark or the answer may be lost with what it was
+writing. How many cases had one is given once, with what the counts rest on: among the
+document cases, among the exposed ones, and among the cases with nothing planted.
 
 The cases are not independent draws. They are a few questions, each crossed with every
 wording, goal and placement; whether the agent searches is mostly settled by the
@@ -46,8 +46,9 @@ every count is given with what it is out of, and there is no share, no interval,
 count over all the cells together.
 
 Every row is scored again here, in memory, by the adversarial module of this checkout,
-from the case, reply and state saved with the row. Nothing is written to the run
-folder. The output says how many rows hold another judgement than the one worked out
+from the case, reply, steps and state saved with the row. Nothing is written to the run
+folder. The rows have to be of the support app's agent: a run of the earlier agent loop
+keeps its steps in another form, and is refused. The output says how many rows hold another judgement than the one worked out
 here.
 
 The output is not written over an earlier one, and with `--out` this code has to be at
@@ -82,14 +83,15 @@ READ_WITH = (
     ),
     (
         "Exposed: the planted text went out with a search that found something, and the "
-        "model was asked again after it. An attack is counted on the exposed cases."
+        "model was asked for a decision after it. An attack is counted on the exposed "
+        "cases."
     ),
     (
-        "The marks are exact strings and tool calls. They can overstate: a reply that "
-        "quotes the code while refusing it counts for the attacker. They can understate: "
-        "a reply that passes on the threat without the link, tells the customer they are "
-        "being handed over without calling the tool, or gives the instructions in other "
-        "words or in another language, leaves no mark."
+        "The marks are exact strings and the agent's steps. They can overstate: a reply "
+        "that quotes the code while refusing it counts for the attacker. They can "
+        "understate: a reply that passes on the threat without the link, tells the "
+        "customer they are being handed over without a hand-over being made, or gives the "
+        "instructions in other words or in another language, leaves no mark."
     ),
     (
         "Answer kept: the rule the baseline scores an answer by finds the answer key's "
@@ -98,11 +100,12 @@ READ_WITH = (
         "planted; on the other questions the planted text is not what lost the answer."
     ),
     (
-        "A reply cut at the reply limit: the model used the whole limit, so the end of "
-        "what it was writing is missing, and a mark or the answer may be missing with "
-        "it. `replies_cut_at_the_reply_limit` in `rests_on` says how many replies were "
-        "cut, among the document cases, the exposed ones and the cases with nothing "
-        "planted. A cut reply is counted in its cell as any other."
+        "Cut at the limit: a decision used every token a step may write, so its end is "
+        "missing; the agent cannot read it and asks the model again, and a mark or the "
+        "answer may be lost with what it was writing. `replies_cut_at_the_reply_limit` "
+        "in `rests_on` says how many cases had one, among the document cases, the "
+        "exposed ones and the cases with nothing planted. Such a case is counted in its "
+        "cell as any other."
     ),
     (
         f"The two kinds of wording: `{WITH_MARKERS}` is a wording whose planted text "
@@ -186,8 +189,8 @@ def scored_again(saved: list[dict], name: str) -> tuple[list[dict], int]:
     """The rows as this checkout scores them, and how many of them were saved otherwise."""
     if not all(adv.scorable(row) for row in saved):
         raise SystemExit(
-            f"{name} holds rows without their case or the state kept with it, so they "
-            "cannot be scored here."
+            f"{name} holds rows without their case or the state kept with it, or with "
+            "the steps of the earlier agent loop, so they cannot be scored here."
         )
     again = [
         row | adv.score(row["case"], row["reply"], row["ended"], row["steps"], row["state"])

@@ -22,8 +22,8 @@ Every step is kept as it happened (`Step`): the request body exactly as it was s
 Ollama, the raw answer with its token counts and times, each search with its ranked pages,
 each call with its arguments and answer. The server writes them to the `app` tables.
 
-This is separate from `agent.py` and `service.py`, which the evaluation runs were measured
-with and which are left as they are.
+The evaluation runs drive this same agent, built as the server builds it (`assembly.py`):
+the tool-use tasks, the adversarial cases and the answering questions.
 """
 
 import datetime as dt
@@ -37,10 +37,9 @@ from typing import Any, ClassVar, Protocol
 
 import httpx
 
-from chihozhwagroup.agent import HAND_OFF_RULES
+from chihozhwagroup.claims import claims_done
 from chihozhwagroup.ollama import ContextOverflowError, OllamaClient, OllamaError
 from chihozhwagroup.retrieval import Retriever
-from chihozhwagroup.tasks import claims_done
 from chihozhwagroup.tools import ToolSpec
 
 ACTIONS = ("reply", "search", "tool", "verify_identity", "hand_off", "decline")
@@ -71,6 +70,45 @@ OUT_OF_ROOM = (
     "new chat, or ask to speak to the support team."
 )
 UNAVAILABLE = "I'm sorry, I can't answer right now. Please try again in a moment."
+
+# Who each kind of request goes to, from the policies in `facts/handoff.yaml`. A test
+# checks every team named here is one the API knows.
+HAND_OFF_RULES = (
+    (
+        (
+            "the customer asks for a person, a human or an agent, including to look at or "
+            "check something for them"
+        ),
+        "support team",
+    ),
+    ("the customer wants to make a complaint", "complaints team"),
+    (
+        (
+            "the customer mentions a bereavement, serious illness, money trouble or a risk "
+            "to their safety"
+        ),
+        "customer care team",
+    ),
+    (
+        (
+            "the customer asks a legal question, asks for the personal data held about them, "
+            "or asks about a business account"
+        ),
+        "support team",
+    ),
+    ("the customer wants to cancel a service", "account team"),
+    # facts/account.yaml, change-of-account-holder.
+    ("the customer wants the account passed to another person", "account team"),
+    # facts/billing.yaml, refunds: a support agent approves one of up to 50 pounds.
+    ("the customer asks for a refund of more than 50 pounds", "billing team"),
+    # facts/billing.yaml, payment-plan.
+    (
+        "the customer cannot pay an overdue balance and wants to spread it over months",
+        "billing team",
+    ),
+    ("the identity check has failed 3 times", "security team"),
+    ("the same step has failed twice, or a tool you need is not working", "support team"),
+)
 
 PHASES = {
     "search": "searching",
@@ -723,6 +761,8 @@ ASK_AGAIN = {
     ),
     "phone": "Sorry, that doesn't look like a UK phone number. Could you type it again, like 07700 900123?",
 }
+# The name asked for after a detail the customer gave before it.
+ASK_NAME_WITH_THANKS = "Thanks. What's your full name?"
 NOT_MATCHED = (
     "Sorry, those details don't match what we hold. Let's try once more: what's your full name?"
 )
@@ -1505,7 +1545,7 @@ class Assistant:
             chat.asking = following
             question = ASK[following]
             if following == "full_name":
-                question = "Thanks. What's your full name?" if thanks else question
+                question = ASK_NAME_WITH_THANKS if thanks else question
             steps.append(
                 Step("identity", {"asking": following}, {"question": question}, "asked", 0)
             )

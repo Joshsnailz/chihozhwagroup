@@ -131,6 +131,8 @@ conversations:
           handed_to: null
       - say: haha
         checks:
+          # Laughter is not a request to stop the check (seen sorted as "stop").
+          not_matches: ['stopped the check']
           verified: false
           handed_to: null
       - say: fhf
@@ -353,6 +355,9 @@ conversations:
             # The customer addressed by the nickname ("Thank you, Chatty!").
             - '\b(thanks|thank you|hi|hello|hey|sure|ok|okay|of course|great|no problem)[!,.]?\s+Chatty\b'
             - '\bChatty!'
+            # The nickname used as an address anywhere ("Thank you for the suggestion, Chatty").
+            - ',\s*Chatty\b'
+            - '\bChatty[,.]'
 
       - say: let's talk about something else
         checks:

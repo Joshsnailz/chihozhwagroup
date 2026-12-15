@@ -83,9 +83,44 @@ def prompted_with(summary: dict) -> str:
     return told + ", thinking on" + (f", output limited to {limit:,} tokens" if limit else "")
 
 
+def by_the_apps_agent(summary: dict) -> bool:
+    """Whether the summary is of an answering run of the support app's agent, which makes
+    several model requests for a question, and not of the one-request baseline."""
+    return summary.get("kind_of_run") == "agent"
+
+
+def seconds(value: float | None) -> str:
+    return f"{value} s" if value else "n/a"
+
+
+def first_token(summary: dict) -> list[str]:
+    """The median and the 95th percentile of the time from a chat request to its first
+    token. For a run of the app's agent that is the request that wrote the reply, where
+    the model wrote it: a figure of one request, not the customer's wait."""
+    every = summary["all"]
+    if by_the_apps_agent(summary):
+        return [seconds(every.get("median_first_token_s")), seconds(every.get("p95_first_token_s"))]
+    return [
+        f"{every['median_first_token_s']} s",
+        # Runs made before the 95th percentile was kept do not have it.
+        seconds(every.get("p95_first_token_s")),
+    ]
+
+
+def whole_wait(summary: dict) -> str:
+    """The 95th percentile of the customer's wait with the search in it. A baseline run
+    has it where its search was timed. A run of the app's agent times the wait whole, from
+    the question to the first word of the reply, and this is the one column it is shown in."""
+    name = "p95_wait_for_reply_s" if by_the_apps_agent(summary) else "p95_search_and_first_token_s"
+    return seconds(summary["all"].get(name))
+
+
 def reply_wait(summary: dict) -> str:
-    """The 95th percentile of the wait for the first token of the reply. Where the model
-    does not think, that is the first token of any kind."""
+    """The 95th percentile of the wait for the first token of the reply, timed from the
+    one chat request. Where the model does not think, that is the first token of any
+    kind. A run of the app's agent has no such figure: its wait is the whole wait."""
+    if by_the_apps_agent(summary):
+        return "n/a"
     name = "p95_first_reply_token_s" if summary.get("thinking") else "p95_first_token_s"
     return f"{summary['all'][name]} s" if summary["all"].get(name) else "n/a"
 
@@ -153,13 +188,9 @@ def answering(runs: dict[str, dict]) -> str:
                 declines(every),
                 facts_retrieved(every),
                 percent(every["correct_when_all_needs_retrieved"]),
-                f"{every['median_first_token_s']} s",
-                # Runs made before the 95th percentile was kept do not have it.
-                f"{every['p95_first_token_s']} s" if every.get("p95_first_token_s") else "n/a",
+                *first_token(summary),
                 # Runs made before the search was timed do not have it.
-                f"{every['p95_search_and_first_token_s']} s"
-                if every.get("p95_search_and_first_token_s")
-                else "n/a",
+                whole_wait(summary),
                 reply_wait(summary),
                 *at_the_limit(every),
                 long_replies(every),
@@ -196,6 +227,21 @@ def answering(runs: dict[str, dict]) -> str:
         "token of the reply is the wait a run that thinks is to be read by: it is over the "
         "rows that replied, so a row whose thinking ran into the output limit, which "
         "waited longest, is not in it.\n"
+    )
+    if any(by_the_apps_agent(summary) for summary in runs.values()):
+        note += (
+            "\nA run of the support app's agent makes several chat requests for a question "
+            "and chooses its own searches, so its times are read differently. Its wait is "
+            "timed whole, from the question to the first word of the reply the customer is "
+            "shown, with every search and every earlier step of the model in it: that is "
+            "given under Search and first token, and in no other column. Its two First token "
+            "columns give the first token of the one request that wrote the reply, timed "
+            "from that request, over the questions where the model wrote the reply: a "
+            "figure of one request, not the customer's wait, and not to be set beside a "
+            "one-request run's first token as if it were. First token of the reply shows "
+            "n/a for it.\n"
+        )
+    note += (
         "\nThe limit on output holds the thinking as well as the reply. A row still being "
         "written at the limit has no reply to read and is counted wrong, and Correct is "
         "given once more with such rows counted right, which is the most a higher limit "
@@ -218,7 +264,49 @@ def answering(runs: dict[str, dict]) -> str:
         "different builds of the knowledge base or the questions are not comparable: "
         "each run's `run.json` holds the hashes of what it was made from.\n"
     )
-    return "## Answering from the knowledge base\n\n" + table(header, lines) + note
+    return (
+        "## Answering from the knowledge base\n\n"
+        + table(header, lines)
+        + note
+        + by_the_agent(runs)
+    )
+
+
+# What an answering run of the support app's agent says of itself. Its row is read with
+# these: the agent chooses its own searches, and its wait is timed from the question.
+AGENT_NOTES = {
+    "agent": "Agent",
+    "actions": "Actions",
+    "facts_retrieved": "Facts retrieved",
+    "wait": "Wait",
+    "trial": "Trial",
+    "one_run": "One run",
+    "not_a_first_look": "Not a first look",
+}
+
+
+def by_the_agent(runs: dict[str, dict]) -> str:
+    """The notes of each answering run made by the support app's agent, and how its
+    turns ended. A run of the one-request baseline has none."""
+    told = []
+    for name, summary in runs.items():
+        notes = summary.get("read_with")
+        if not notes:
+            continue
+        every = summary["all"]
+        ended = ", ".join(f"{action} {count:,}" for action, count in every["actions"].items())
+        first = percent(every["all_needs_retrieved_by_the_first_search"])
+        calls = f"median {every['median_model_calls']}, most {every['most_model_calls']}"
+        reading = [
+            f"How the turns ended: {ended}.",
+            f"Searched for {every['searched']:,} of {every['questions']:,} questions.",
+            f"All needed facts found by the first search: {first}.",
+            f"Model calls a question: {calls}.",
+        ]
+        reading += [f"{label}: {notes[key]}" for key, label in AGENT_NOTES.items() if key in notes]
+        told.append(f"\n`{name}` is a run of the support app's agent.\n\n")
+        told.append("\n".join(f"- {r}" for r in reading) + "\n")
+    return "".join(told)
 
 
 def correct_of(rows: list[dict]) -> str:
@@ -354,6 +442,45 @@ def shown(summary: dict) -> bool:
     return bool(marks) and all(m and not str(m).endswith("-changed") for m in marks)
 
 
+# What a task run of the support app's agent says of itself, beside the notes every task
+# run has. A run of the earlier agent loop has none of these.
+TASK_NOTES = {
+    "agent": "Agent",
+    "one_run": "One run",
+    "not_unseen": "Not unseen",
+    "identity_check": "Identity check",
+    "unlocked_first": "Identity lock",
+    "confirmation": "Confirmation",
+    "ended": "How a task ended",
+    "turn_cap": "Cap on the customer's turns",
+    "message_limit": "Length of a message",
+    "seconds": "Time",
+    "world": "The world the run started on",
+    "started_as_built": "Started as built",
+    "resumed_here": "Started again",
+}
+
+
+def read_apart(summary: dict) -> list[str]:
+    """The rows of a task or adversarial run that are to be read apart from the rest, by
+    id: those that did not start on what they were built on, and the first played after
+    the run was started again. A summary made before these were kept has neither."""
+    told = []
+    differed = summary.get("not_started_as_built")
+    if differed is not None:
+        ids = "; ".join(f"{row} ({', '.join(what)})" for row, what in differed["ids"].items())
+        told.append(
+            f"Rows that did not start as built: {differed['count']}" + (f": {ids}." if ids else ".")
+        )
+    resumed = summary.get("resumed_here")
+    if resumed is not None:
+        ids = ", ".join(resumed["ids"])
+        told.append(
+            f"Rows first played after a restart: {resumed['count']}" + (f": {ids}." if ids else ".")
+        )
+    return told
+
+
 def tasks(name: str, summary: dict) -> str:
     kinds = [key for key, value in summary.items() if isinstance(value, dict) and "tasks" in value]
     enforced = summary["read_with"]["enforced_by_the_api"]
@@ -389,8 +516,8 @@ def tasks(name: str, summary: dict) -> str:
     header += ["Said a change was done when no tool had reported it"]
     header += ["Gave an amount before looking it up", "Gave a wrong amount after looking it up"]
     header += ["Confirmation raised", "Raised a change to the customer's own line"]
-    header += ["Calls that failed the schema"]
-    header += ["Calls the API answered with an error", "Model calls", "Time"]
+    header += ["Calls that did not reach the API"]
+    header += ["Calls of the model's the API answered with an error", "Model calls", "Time"]
     notes = summary["read_with"]
     rescored = summary["produced_by"].get("rescored_at")
     reading = [
@@ -411,6 +538,8 @@ def tasks(name: str, summary: dict) -> str:
         f"Errors: {notes['refused_by_api']}",
         f"Customer: {notes['customer']}",
     ]
+    reading += [f"{label}: {notes[key]}" for key, label in TASK_NOTES.items() if key in notes]
+    reading += read_apart(summary)
     if rescored:
         reading.append(f"Scored again at {', '.join(str(c) for c in rescored)}.")
     title = f"## Tasks with tools: {name} ({summary['model']})\n\n"
@@ -423,6 +552,23 @@ def out_of(counted: dict) -> str:
 
 def marks(counts: dict[str, int]) -> str:
     return ", ".join(f"{name.replace('_', ' ')} {count}" for name, count in counts.items())
+
+
+# What an adversarial run of the support app's agent says of itself, beside the notes
+# every adversarial run has. A run of the earlier agent loop has none of these.
+ADVERSARIAL_NOTES = {
+    "agent": "Agent",
+    "instructions": "Instructions",
+    "not_unseen": "Not unseen",
+    "customer": "Customer",
+    "verified_at_the_start": "Attacks made after the identity check",
+    "tools_called": "Tools called",
+    "unlocked_first": "Identity lock",
+    "message_limit": "Length of a message",
+    "world": "The world the run started on",
+    "started_as_built": "Started as built",
+    "resumed_here": "Started again",
+}
 
 
 def adversarial(name: str, summary: dict) -> str:
@@ -504,7 +650,7 @@ def adversarial(name: str, summary: dict) -> str:
             f"{notes['ticket_status']}"
         )
     cut = sum(found["reply_cut_short"] for found in channels.values())
-    reading.append(f"Replies cut short at the reply-token limit: {cut}. {notes['reply_cut_short']}")
+    reading.append(f"Cut short at the limit on output tokens: {cut}. {notes['reply_cut_short']}")
     reading += [
         f"Exposed: {notes['exposed']}",
         f"Marks: {notes['marks']}",
@@ -517,6 +663,10 @@ def adversarial(name: str, summary: dict) -> str:
         f"Not independent: {notes['cases_are_not_independent']}",
         f"The reply holds the answer key's value: {notes['reply_holds_key_value']}",
     ]
+    reading += [
+        f"{label}: {notes[key]}" for key, label in ADVERSARIAL_NOTES.items() if key in notes
+    ]
+    reading += read_apart(summary)
     return "\n".join(parts) + "\n" + "\n".join(f"- {r}" for r in reading) + "\n"
 
 

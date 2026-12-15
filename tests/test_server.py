@@ -279,6 +279,36 @@ def test_a_message_holding_nul_is_refused(store: Store):
     assert refused.status_code == 422
 
 
+def test_text_that_cannot_be_encoded_is_refused_and_never_written_back(store: Store):
+    """Half of a surrogate pair arrives as a JSON escape. Neither the database nor a JSON
+    answer can hold it, so the refusal says where and why and not what was sent."""
+    client = app_with(store, [])
+    session = client.post("/api/chat/sessions").json()["session_id"]
+    json_body = {"Content-Type": "application/json"}
+    message = client.post(
+        f"/api/chat/sessions/{session}/messages",
+        content=rb'{"text": "hello \ud83d there"}',
+        headers=json_body,
+    )
+    login = client.post(
+        "/api/admin/login",
+        content=rb'{"email": "a\ud83d@example.com", "password": "x\ud83d"}',
+        headers=json_body,
+    )
+    too_long = client.post(
+        f"/api/chat/sessions/{session}/messages",
+        content=b'{"text": "' + b"\\ud83d" * 2001 + b'"}',
+        headers=json_body,
+    )
+    nul = client.post("/api/admin/login", json={"email": "a\x00b@example.com", "password": "x"})
+    for refused in (message, login, too_long, nul):
+        assert refused.status_code == 422
+        assert refused.json()["error"] == "invalid_request"
+    assert message.json()["message"].startswith("text: ")
+    assert "email" in login.json()["message"] and "password" in login.json()["message"]
+    assert "NUL" in nul.json()["message"]
+
+
 def test_a_turn_that_cannot_be_saved_is_taken_back_in_memory_and_not_logged(
     store: Store, capsys: pytest.CaptureFixture[str]
 ):
@@ -367,8 +397,7 @@ def test_a_change_can_be_confirmed_after_a_restart_through_the_real_api():
 
     from chihozhwagroup import api
     from chihozhwagroup.conversation import HttpWorld
-    from chihozhwagroup.facts import load_all
-    from chihozhwagroup.service import today_of
+    from chihozhwagroup.facts import load_all, today_of
 
     if requires_postgres.args[0]:
         pytest.skip(requires_postgres.kwargs["reason"])

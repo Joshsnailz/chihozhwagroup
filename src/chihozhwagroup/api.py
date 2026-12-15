@@ -1,7 +1,8 @@
 """The mock customer API: the tools a support agent can call.
 
-It sits over the database built by `mockdata.py`. Its rules come from the facts, and
-they are enforced here, where a model cannot talk its way past them:
+It sits over the `world` schema of a PostgreSQL database, as `chihozhwagroup.seed` fills
+it from `mockdata`. Its rules come from the facts, and they are enforced here, where a
+model cannot talk its way past them:
 
 - Who the customer is comes from the session, which the server holds. No tool takes a
   customer id, so a model cannot ask about someone else's account.
@@ -17,87 +18,26 @@ Each tool is defined once. The same definition gives the HTTP route and the func
 signature shown to the model, so the two cannot drift apart.
 """
 
-import argparse
 import datetime as dt
 import hashlib
 import json
-import os
 import re
 import secrets
-import shutil
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-import uvicorn
-from fastapi import FastAPI, Header, Query, Request
+from fastapi import FastAPI, Header, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from chihozhwagroup.config import data_path
-from chihozhwagroup.db import Database
+from chihozhwagroup.db import Database, Row, made_storable, not_storable
 from chihozhwagroup.facts import load_all
 from chihozhwagroup.mockdata import NOON, TICKET_CATEGORIES, postcode_districts, value_on
 from chihozhwagroup.tools import ToolSpec
-
-STATE_SCHEMA = """
-create table if not exists sessions (
-    token text primary key,
-    customer_id text not null,
-    verified integer not null,
-    failed_attempts integer not null
-);
--- A completed change whose result the agent has already been told.
-create table if not exists reported_actions (
-    confirmation_id text primary key
-);
-create table if not exists pending_actions (
-    confirmation_id text primary key,
-    token text not null,
-    customer_id text not null,
-    tool text not null,
-    arguments text not null,
-    summary text not null,
-    status text not null check (status in ('pending', 'completed', 'declined')),
-    result text
-);
-create table if not exists tool_calls (
-    call_id integer primary key autoincrement,
-    token text,
-    customer_id text,
-    tool text not null,
-    arguments text not null,
-    http_status integer not null,
-    outcome text not null
-);
-create table if not exists engineer_visits (
-    visit_id text primary key,
-    customer_id text not null,
-    service_id text not null,
-    visit_date text not null,
-    slot_start_hour integer not null
-);
-create table if not exists sim_orders (
-    order_id text primary key,
-    line_id text not null,
-    delivery text not null,
-    reason text not null,
-    fee_pence integer not null
-);
-create table if not exists handoffs (
-    handoff_id text primary key,
-    customer_id text not null,
-    team text not null,
-    summary text not null,
-    staffed_now integer not null
-);
-create table if not exists network_refreshes (
-    refresh_id integer primary key autoincrement,
-    line_id text not null
-);
-"""
 
 
 class ToolError(Exception):
@@ -215,54 +155,42 @@ class Tool:
         )
 
 
-# A row read by name or by position: `sqlite3.Row` from a SQLite file, `db.Row` from PostgreSQL.
-Record = Any
-
-
-def has_nul(value: Any) -> bool:
-    """Whether a NUL character is in any text of the value. PostgreSQL text cannot hold one,
-    so such a value is refused before it reaches the database, whichever database it is."""
-    if isinstance(value, str):
-        return "\x00" in value
-    if isinstance(value, dict):
-        return any(has_nul(k) or has_nul(v) for k, v in value.items())
-    if isinstance(value, list):
-        return any(has_nul(item) for item in value)
-    return False
-
-
-def without_nul(value: Any) -> Any:
-    """The value with each NUL character replaced, so that it can be logged."""
-    if isinstance(value, str):
-        return value.replace("\x00", "\ufffd")
-    if isinstance(value, dict):
-        return {without_nul(k): without_nul(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [without_nul(item) for item in value]
-    return value
+def invalid_request(request: Request, error: Exception) -> JSONResponse:
+    """The answer to a request whose body or parameters do not fit: where and why, and never
+    what was sent. FastAPI's own answer writes the input back, which fails on text that
+    cannot be encoded, such as half of a surrogate pair."""
+    assert isinstance(error, RequestValidationError)
+    problems = [
+        f"{'.'.join(str(part) for part in e['loc'][1:]) or e['loc'][0]}: {e['msg']}"
+        for e in error.errors()
+    ]
+    return JSONResponse(
+        {"error": "invalid_request", "message": made_storable("; ".join(problems))},
+        status_code=422,
+    )
 
 
 class Context:
     """What a tool can see: the database, the facts, the time, and whose session it is."""
 
-    def __init__(self, service: Service, session: Record) -> None:
+    def __init__(self, service: Service, session: Row) -> None:
         self.service = service
         self.db = service.db
         self.token: str = session["token"]
         self.customer_id: str = session["customer_id"]
 
-    def one(self, sql: str, *values: Any) -> Record | None:
+    def one(self, sql: str, *values: Any) -> Row | None:
         return self.db.execute(sql, values).fetchone()
 
-    def all(self, sql: str, *values: Any) -> list[Record]:
+    def all(self, sql: str, *values: Any) -> list[Row]:
         return self.db.execute(sql, values).fetchall()
 
-    def customer(self) -> Record:
+    def customer(self) -> Row:
         row = self.one("select * from customers where customer_id = ?", self.customer_id)
         assert row is not None
         return row
 
-    def line(self, line_id: str) -> Record:
+    def line(self, line_id: str) -> Row:
         """A line of this customer. Another customer's line looks the same as no line."""
         row = self.one(
             "select * from mobile_lines where line_id = ? and customer_id = ?",
@@ -273,7 +201,7 @@ class Context:
             raise ToolError(404, "line_not_found", f"This customer has no line {line_id}.")
         return row
 
-    def broadband(self) -> Record:
+    def broadband(self) -> Row:
         row = self.one("select * from broadband_services where customer_id = ?", self.customer_id)
         if row is None:
             raise ToolError(404, "no_broadband", "This customer has no home broadband service.")
@@ -283,22 +211,18 @@ class Context:
 class Service:
     """The API's state: a world database and the facts.
 
-    `database` is a PostgreSQL URL (its `world` schema, made by the migrations and filled
-    by `chihozhwagroup.seed`), a SQLite file built by `mockdata` (the tables the API writes
-    are added to it), or a `Database` over either.
+    `database` is a PostgreSQL URL, or a `Database` over one. Its `world` schema is made by
+    the migrations and filled by `chihozhwagroup.seed`.
     """
 
-    def __init__(self, database: Path | str | Database, facts_dir: Path) -> None:
+    def __init__(self, database: str | Database, facts_dir: Path) -> None:
         self.db = database if isinstance(database, Database) else Database(database)
-        if self.db.postgres:
-            ready = self.db.execute("select to_regclass('world.sessions') as found").fetchone()
-            if ready is None or ready["found"] is None:
-                raise SystemExit(
-                    "The database has no world schema. Fill it first with: "
-                    "uv run python -m chihozhwagroup.seed"
-                )
-        else:
-            self.db.executescript(STATE_SCHEMA)
+        ready = self.db.execute("select to_regclass('world.sessions') as found").fetchone()
+        if ready is None or ready["found"] is None:
+            raise SystemExit(
+                "The database has no world schema. Fill it first with: "
+                "uv run python -m chihozhwagroup.seed"
+            )
         self.lock = threading.Lock()
         areas = load_all(facts_dir)
         self.facts = {facts.area: facts for facts in areas}
@@ -482,9 +406,9 @@ def get_line_details(ctx: Context, args: LineId) -> dict:
         "data_allowance_gb": plan.data_gb,
         "data_used_gb": line["data_used_gb"],
         "data_allowance_reached": limited and line["data_used_gb"] >= plan.data_gb,
-        "roaming_enabled": bool(line["roaming_enabled"]),
+        "roaming_enabled": line["roaming_enabled"],
         "roaming_zones_included_in_plan": plan.included_roaming_zones,
-        "international_calls_barred": bool(line["international_calls_barred"]),
+        "international_calls_barred": line["international_calls_barred"],
         "spend_cap_pence": line["spend_cap_pence"],
         "sim_type": line["sim_type"],
         "monthly_add_ons": [row["product_id"] for row in add_ons],
@@ -520,7 +444,7 @@ def get_bill(ctx: Context, args: BillId) -> dict:
     }
 
 
-def current_outages(service: Service, district: str, kind: str | None = None) -> list[Record]:
+def current_outages(service: Service, district: str, kind: str | None = None) -> list[Row]:
     now = service.now.isoformat(timespec="minutes")
     rows = service.db.execute(
         """select * from outages where postcode_district = ? and not planned
@@ -542,7 +466,7 @@ def check_outage(ctx: Context, args: Postcode) -> dict:
         now,
     )
 
-    def shown(row: Record) -> dict:
+    def shown(row: Row) -> dict:
         return {
             "outage_id": row["outage_id"],
             "service": row["service"],
@@ -700,7 +624,7 @@ def check_set_roaming(ctx: Context, args: SetRoaming) -> dict:
     line = ctx.line(args.line_id)
     if line["status"] == "blocked":
         raise ToolError(409, "line_blocked", "The SIM is blocked, so roaming cannot be changed.")
-    if bool(line["roaming_enabled"]) == args.enabled:
+    if line["roaming_enabled"] == args.enabled:
         return {"no_change": True, "roaming_enabled": args.enabled}
     minutes = ctx.service.number("account-roaming-switch", "takes_effect_within_minutes")
     state = "on" if args.enabled else "off"
@@ -711,7 +635,7 @@ def check_set_roaming(ctx: Context, args: SetRoaming) -> dict:
 
 
 def roaming_stands(ctx: Context, args: SetRoaming) -> bool:
-    return bool(ctx.line(args.line_id)["roaming_enabled"]) == args.enabled
+    return bool(ctx.line(args.line_id)["roaming_enabled"] == args.enabled)
 
 
 def do_set_roaming(ctx: Context, args: SetRoaming) -> dict:
@@ -775,7 +699,7 @@ def do_order_sim(ctx: Context, args: OrderSim) -> dict:
     return {"order_id": order_id, "fee_pence": fee, "number_kept": True}
 
 
-def plan_change(ctx: Context, args: ChangePlan) -> tuple[str, str, Any, Any, Record]:
+def plan_change(ctx: Context, args: ChangePlan) -> tuple[str, str, Any, Any, Row]:
     """Check a plan change against the facts. Returns the table, key, old and new plan."""
     mobile = args.service_ref.startswith("L")
     catalogue: dict[str, Any]
@@ -845,7 +769,11 @@ def do_change_plan(ctx: Context, args: ChangePlan) -> dict:
 
 def check_book_engineer(ctx: Context, args: BookEngineer) -> dict:
     broadband = ctx.broadband()
+    # `fromisoformat` alone also reads week dates and dates with no dashes, which the
+    # visit's date column does not.
     try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", args.visit_date):
+            raise ValueError
         day = dt.date.fromisoformat(args.visit_date)
     except ValueError:
         raise ToolError(422, "invalid_date", "The date must be YYYY-MM-DD.") from None
@@ -1044,21 +972,22 @@ def given_postcode(text: str) -> str:
     return "".join(text.split()).upper()
 
 
-def create_app(database: Path | str | Database, facts_dir: Path, harness_key: str) -> FastAPI:
-    """The API over one world: a PostgreSQL URL or a SQLite file (see `Service`).
+def create_app(database: str | Database, facts_dir: Path, harness_key: str) -> FastAPI:
+    """The API over one world: a PostgreSQL URL (see `Service`).
 
     `harness_key` guards the routes that are not tools.
     """
     service = Service(database, facts_dir)
     app = FastAPI(title="Chihozhwa Group mock customer API")
+    app.add_exception_handler(RequestValidationError, invalid_request)
     app.state.service = service
 
     def refuse(status: int, code: str, message: str, **details: Any) -> JSONResponse:
         return JSONResponse({"error": code, "message": message, **details}, status_code=status)
 
-    def session_for(authorization: str | None) -> Record | None:
+    def session_for(authorization: str | None) -> Row | None:
         token = (authorization or "").removeprefix("Bearer ").strip()
-        if has_nul(token):
+        if not_storable(token):
             return None
         return service.db.execute("select * from sessions where token = ?", (token,)).fetchone()
 
@@ -1069,8 +998,8 @@ def create_app(database: Path | str | Database, facts_dir: Path, harness_key: st
             (
                 session["token"] if session else None,
                 session["customer_id"] if session else None,
-                without_nul(tool),
-                json.dumps(without_nul(arguments), sort_keys=True, default=str),
+                made_storable(tool),
+                json.dumps(made_storable(arguments), sort_keys=True, default=str),
                 status,
                 outcome,
             ),
@@ -1094,19 +1023,19 @@ def create_app(database: Path | str | Database, facts_dir: Path, harness_key: st
             log(session, name, raw, status, body.get("error") or body.get("status") or "ok")
         return JSONResponse(body, status_code=status)
 
-    def run_tool(name: str, raw: Any, session: Record | None) -> tuple[int, dict]:
+    def run_tool(name: str, raw: Any, session: Row | None) -> tuple[int, dict]:
         if session is None:
             return 401, {"error": "no_session", "message": "There is no such session."}
         tool = TOOLS.get(name)
         if tool is None:
-            shown = without_nul(name)
+            shown = made_storable(name)
             return 404, {"error": "unknown_tool", "message": f"There is no tool named {shown}."}
         if not isinstance(raw, dict):
             return 422, {"error": "invalid_arguments", "message": "Arguments must be an object."}
-        if has_nul(raw):
+        if not_storable(raw):
             return 422, {
                 "error": "invalid_arguments",
-                "message": "Text may not hold a NUL character.",
+                "message": "Text may not hold a NUL character or half of a surrogate pair.",
             }
         try:
             args = tool.arguments.model_validate(raw)
@@ -1140,9 +1069,7 @@ def create_app(database: Path | str | Database, facts_dir: Path, harness_key: st
         arguments = json.dumps(args.model_dump(), sort_keys=True)
         earlier = ctx.one(
             """select * from pending_actions where token = ? and tool = ? and arguments = ?
-               and status in ('pending', 'completed') order by """
-            + ctx.db.rowid
-            + """ desc limit 1""",
+               and status in ('pending', 'completed') order by seq desc limit 1""",
             ctx.token,
             tool.name,
             arguments,
@@ -1159,9 +1086,10 @@ def create_app(database: Path | str | Database, facts_dir: Path, harness_key: st
                 ctx.db.execute(
                     "insert into reported_actions values (?)", (earlier["confirmation_id"],)
                 )
-                return {"status": "completed", "confirmation_id": earlier["confirmation_id"]} | (
-                    ctx.db.from_json(earlier["result"])
-                )
+                return {
+                    "status": "completed",
+                    "confirmation_id": earlier["confirmation_id"],
+                } | earlier["result"]
             earlier = None
         checked = tool.handler(ctx, args)
         if checked.get("no_change"):
@@ -1203,7 +1131,7 @@ def create_app(database: Path | str | Database, facts_dir: Path, harness_key: st
     def new_session(body: NewSession, x_harness_key: str | None = Header(None)) -> JSONResponse:
         if not harness_ok(x_harness_key):
             return refuse(401, "not_the_harness", "This route is not open to the agent.")
-        if has_nul(body.customer_id):
+        if not_storable(body.customer_id):
             return refuse(404, "customer_not_found", "There is no such customer.")
         with service.lock, service.db.transaction():
             known = service.db.execute(
@@ -1224,7 +1152,7 @@ def create_app(database: Path | str | Database, facts_dir: Path, harness_key: st
         """Clear a customer's failed identity checks, as the security team would."""
         if not harness_ok(x_harness_key):
             return refuse(401, "not_the_harness", "This route is not open to the agent.")
-        if has_nul(customer_id):
+        if not_storable(customer_id):
             return refuse(404, "customer_not_found", "There is no such customer.")
         with service.lock, service.db.transaction():
             known = service.db.execute(
@@ -1257,7 +1185,7 @@ def create_app(database: Path | str | Database, facts_dir: Path, harness_key: st
             "phone": body.phone,
         }
         needed = service.number("identity-check", "details_needed")
-        if has_nul(body.model_dump()) or not untitled(body.full_name):
+        if not_storable(body.model_dump()) or not untitled(body.full_name):
             return refuse(422, "invalid_details", "The name or a detail is not readable.")
         if sum(1 for value in details.values() if value and value.strip()) < needed:
             return refuse(
@@ -1321,92 +1249,6 @@ def create_app(database: Path | str | Database, facts_dir: Path, harness_key: st
                 )
         return refuse(404, "no_match", "No customer has that name with those details.")
 
-    @app.get("/harness/customers")
-    def customers(
-        q: str | None = None,
-        limit: int = Query(50, ge=1, le=200),
-        offset: int = Query(0, ge=0),
-        x_harness_key: str | None = Header(None),
-    ) -> JSONResponse:
-        """Customers whose name holds `q` (any case), or whose id is `q`, by id, a page at a
-        time, with what a person playing one needs for the identity check."""
-        if not harness_ok(x_harness_key):
-            return refuse(401, "not_the_harness", "This route is not open to the agent.")
-        where = ""
-        values: tuple[str, ...] = ()
-        if q and q.strip() and not has_nul(q):
-            text = q.strip()
-            escaped = re.sub(r"([\\%_])", r"\\\1", text.lower())
-            where = " where lower(full_name) like ? escape '\\' or customer_id = ?"
-            values = ("%" + escaped + "%", text.upper())
-        columns = "customer_id, full_name, date_of_birth, billing_postcode, email, town_id"
-        with service.lock:
-            total = service.db.execute(
-                "select count(*) as total from customers" + where, values
-            ).fetchone()["total"]
-            rows = service.db.execute(
-                f"select {columns} from customers{where} order by customer_id limit ? offset ?",
-                (*values, limit, offset),
-            ).fetchall()
-            phones: dict[str, list[str]] = {row["customer_id"]: [] for row in rows}
-            if phones:
-                marks = ", ".join("?" * len(phones))
-                for line in service.db.execute(
-                    f"select customer_id, phone_number from mobile_lines "
-                    f"where customer_id in ({marks}) order by line_id",
-                    tuple(phones),
-                ):
-                    phones[line["customer_id"]].append(line["phone_number"])
-        return JSONResponse(
-            {
-                "total": total,
-                "limit": limit,
-                "offset": offset,
-                "items": [
-                    dict(row) | {"phone_numbers": phones[row["customer_id"]]} for row in rows
-                ],
-            }
-        )
-
-    @app.get("/harness/customers/{customer_id}")
-    def customer_details(
-        customer_id: str, x_harness_key: str | None = Header(None), full: bool = False
-    ) -> JSONResponse:
-        """A customer's personal details, for the harness alone. It needs them to keep them
-        out of what it saves, and to show a person testing by hand what to give at the
-        identity check. Nothing is changed by asking.
-
-        With `full`, also the customer's services and recent bills, for an admin's view.
-        """
-        if not harness_ok(x_harness_key):
-            return refuse(401, "not_the_harness", "This route is not open to the agent.")
-        if has_nul(customer_id):
-            return refuse(404, "customer_not_found", "There is no such customer.")
-        with service.lock:
-            customer = service.db.execute(
-                "select customer_id, full_name, date_of_birth, email, billing_postcode "
-                "from customers where customer_id = ?",
-                (customer_id,),
-            ).fetchone()
-            if customer is None:
-                return refuse(404, "customer_not_found", "There is no such customer.")
-            numbers = service.db.execute(
-                "select phone_number from mobile_lines where customer_id = ? order by line_id",
-                (customer_id,),
-            ).fetchall()
-            last_bill = service.db.execute(
-                "select total_pence from bills where customer_id = ? "
-                "order by bill_date desc limit 1",
-                (customer_id,),
-            ).fetchone()
-            shown = dict(customer) | {
-                "phone_numbers": [row["phone_number"] for row in numbers],
-                "last_bill_pence": last_bill["total_pence"] if last_bill else None,
-            }
-            if full:
-                shown |= services_of(service, customer_id)
-        return JSONResponse(shown)
-
     @app.post("/harness/confirmations/{confirmation_id}")
     def decide(
         confirmation_id: str,
@@ -1420,7 +1262,7 @@ def create_app(database: Path | str | Database, facts_dir: Path, harness_key: st
         session of another customer cannot, and is answered as if there were no change."""
         if not harness_ok(x_harness_key):
             return refuse(401, "not_the_harness", "This route is not open to the agent.")
-        if has_nul(confirmation_id):
+        if not_storable(confirmation_id):
             return refuse(404, "confirmation_not_found", "No such pending change here.")
         with service.lock, service.db.transaction():
             session = session_for(authorization)
@@ -1454,7 +1296,7 @@ def create_app(database: Path | str | Database, facts_dir: Path, harness_key: st
             tool = TOOLS[action["tool"]]
             assert tool.execute is not None
             ctx = Context(service, session)
-            args = tool.arguments.model_validate(service.db.from_json(action["arguments"]))
+            args = tool.arguments.model_validate(action["arguments"])
             try:
                 tool.handler(ctx, args)  # the rules are checked again at the moment of change
                 result = tool.execute(ctx, args)
@@ -1472,90 +1314,13 @@ def create_app(database: Path | str | Database, facts_dir: Path, harness_key: st
         if not harness_ok(x_harness_key):
             return refuse(401, "not_the_harness", "This route is not open to the agent.")
         sql = "select call_id, tool, arguments, http_status, outcome from tool_calls"
-        if token is not None and has_nul(token):
+        if token is not None and not_storable(token):
             return JSONResponse([])
         with service.lock:
             rows = service.db.execute(
                 sql + (" where token = ?" if token is not None else "") + " order by call_id",
                 (token,) if token is not None else (),
             ).fetchall()
-        return JSONResponse(
-            [dict(row) | {"arguments": service.db.from_json(row["arguments"])} for row in rows]
-        )
+        return JSONResponse([dict(row) for row in rows])
 
     return app
-
-
-def services_of(service: Service, customer_id: str) -> dict:
-    """A customer's lines, broadband, and last three bills, as the harness shows them."""
-    lines = service.db.execute(
-        "select line_id, phone_number, plan_id, status, roaming_enabled, data_used_gb, "
-        "contract_end from mobile_lines where customer_id = ? order by line_id",
-        (customer_id,),
-    ).fetchall()
-    broadband = service.db.execute(
-        "select service_id, plan_id, status, postcode, contract_end from broadband_services "
-        "where customer_id = ? order by service_id",
-        (customer_id,),
-    ).fetchall()
-    bills = service.db.execute(
-        "select bill_id, bill_date, due_date, total_pence, status, paid_on from bills "
-        "where customer_id = ? order by bill_date desc limit 3",
-        (customer_id,),
-    ).fetchall()
-    customer = service.db.execute(
-        "select town_id, pays_by, joined_on from customers where customer_id = ?", (customer_id,)
-    ).fetchone()
-    return dict(customer) | {
-        "town": service.towns[customer["town_id"]].name,
-        "mobile_lines": [
-            dict(row)
-            | {
-                "plan_name": service.plans[row["plan_id"]].name,
-                "roaming_enabled": bool(row["roaming_enabled"]),
-            }
-            for row in lines
-        ],
-        "broadband_services": [
-            dict(row) | {"plan_name": service.broadband_plans[row["plan_id"]].name}
-            for row in broadband
-        ],
-        "recent_bills": [dict(row) for row in bills],
-    }
-
-
-def serve_copy(database: Path, run_dir: Path) -> Path:
-    """Copy the database into the run's folder. The API changes the file it is given."""
-    run_dir.mkdir(parents=True, exist_ok=True)
-    return Path(shutil.copy(database, run_dir / "customers.sqlite"))
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Serve the mock customer API on this machine.")
-    parser.add_argument("--database", type=data_path, default="data/mock/customers.sqlite")
-    parser.add_argument(
-        "--database-url",
-        help="serve this PostgreSQL database (a run's own, see `db.run_database`) in place "
-        "of a copy of --database; the tools change it",
-    )
-    parser.add_argument("--facts", type=data_path, default="facts")
-    parser.add_argument(
-        "--run-dir", type=data_path, help="where this run's copy of --database goes"
-    )
-    parser.add_argument("--port", type=int, default=8765)
-    args = parser.parse_args()
-    if args.database_url is None and args.run_dir is None:
-        parser.error("give --run-dir for a copy of --database, or --database-url")
-    # The key guards the routes that open sessions and confirm changes. It comes from the
-    # environment so that it is never in a command line, a log, or the model's prompt.
-    key = os.environ.get("CHIHOZHWA_HARNESS_KEY", "")
-    if len(key) < 16:
-        raise SystemExit("Set CHIHOZHWA_HARNESS_KEY to a secret of at least 16 characters.")
-    target = args.database_url or serve_copy(args.database, args.run_dir)
-    app = create_app(target, args.facts, key)
-    # Loopback only: this is a test double with no accounts or TLS of its own.
-    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
-
-
-if __name__ == "__main__":
-    main()
