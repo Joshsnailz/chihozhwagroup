@@ -15,8 +15,9 @@ every turn and every step into the `app` tables: each request to the model exact
 sent, the raw answer with its token counts and times, each search with its ranked pages,
 each tool call with its arguments and answer
 ([Server and tracing](../components/server-and-tracing.md)). The customer chats
-anonymously and becomes known only by passing the identity check inside the chat. A reply
-streams as server-sent events, and a change waits for the customer's own buttons:
+anonymously and becomes known only by passing the identity check inside the chat. A
+reply comes back as server-sent events once the turn's checks have read it, and a
+change waits for the customer's own buttons:
 
 [`src/chihozhwagroup/server.py`](https://github.com/Joshsnailz/chihozhwagroup/blob/develop/src/chihozhwagroup/server.py) · `confirm`
 

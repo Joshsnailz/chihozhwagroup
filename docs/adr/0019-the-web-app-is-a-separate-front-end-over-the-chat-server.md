@@ -21,11 +21,11 @@ chat, and the page did not look or behave like a support chat.
    and knows nothing of the agent: it calls the server's routes and renders what
    comes back.
 2. **The server owns the contract.** Customer chat: start a session, send a message,
-   read a session back, confirm or decline a waiting change. A reply is streamed as
+   read a session back, confirm or decline a waiting change. A reply is sent as
    server-sent events: a status line while the agent searches or looks something
-   up, the reply's text as it is written, then a final event with any change waiting
-   for a yes and any hand-over. Admin: a login, and read-only routes over the
-   recorded conversations and the mock customers.
+   up, the reply's text once the turn's checks have read it, then a final event with
+   any change waiting for a yes and any hand-over. Admin: a login, and read-only routes
+   over the recorded conversations and the mock customers.
 3. **The front end starts from an open-source template.** Next.js with the free
    TailAdmin dashboard template (MIT) and its component library, with the unused
    parts of the template removed. I did not write a design system for a case study

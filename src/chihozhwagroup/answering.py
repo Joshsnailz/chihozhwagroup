@@ -30,7 +30,11 @@ What differs from a baseline row, and is to be read with any comparison:
   measured beside them (`all_needs_retrieved_by_the_first_search`). A question the
   agent did not search for was shown nothing.
 - `wait_for_reply_s` is the customer's wait: from the question to the first word of the
-  reply they are shown, with every search and every earlier step of the model in it. A
+  reply they are shown, with every search and every earlier step of the model in it.
+  Since the reply checks were added (after `1920455`) a reply is shown only once the whole
+  of it has been written and checked, so this is the wait for the whole reply; in a run
+  made at `1920455` it was the wait for the reply's first streamed word. Waits from the
+  two are different measures under one name and are not compared. A
   baseline row has no such key; its wait is its `search_s` and `first_token_s` together.
 - `first_token_s` means what it means in a baseline row, the first token of a chat
   request timed from that request: here the request that wrote the reply, the last of
@@ -266,9 +270,11 @@ READ_WITH = {
     "wait": (
         "The customer's wait is wait_for_reply_s: from the question to the first word of "
         "the reply they are shown, with every search and every earlier step of the model in "
-        "it. It is set beside a baseline run's search and first token, never beside its "
-        "first token. first_token_s here is the first token of the one model request that "
-        "wrote the reply, timed from that request, and only where the model wrote the "
+        "it. After 1920455 a reply is shown only once all of it is written and checked, so "
+        "this is the wait for the whole reply; at 1920455 it was the wait for the first "
+        "streamed word, and the two are not compared. It is set beside a baseline run's "
+        "search and first token, never beside its first token. first_token_s here is the "
+        "first token of the one model request that wrote the reply, timed from that request, and only where the model wrote the "
         "reply: it is not a wait."
     ),
     "one_run": "One run with one seed at temperature 0.",

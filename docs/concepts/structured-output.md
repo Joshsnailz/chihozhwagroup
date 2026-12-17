@@ -71,12 +71,15 @@ def read(self, content: str) -> tuple[dict[str, Any] | None, str | None]:
     return decision, None
 ```
 
-### Streaming text out of JSON
+### Reading text out of JSON
 
-A schema has a cost for a chat: the customer should see words as they are written, and
-the words are inside a JSON string. The agent reads the decision as it streams, and
-once the action is known to be one the customer is shown, passes on the `text` field's
-characters as they arrive, decoding JSON escapes by hand:
+The words the customer is shown are inside a JSON string. The agent reads the decision
+as it streams, and once the action is known to be one the customer is shown, keeps the
+`text` field's characters as they arrive, decoding JSON escapes by hand. It does not
+pass them on: a reply is sent to the customer only after the turn's checks have read it
+(an instruction quoted, a fix time or a payment no result gave), so a reply that is
+withdrawn is never seen. The cost is that the customer sees the whole reply at once,
+not word by word:
 
 [`src/chihozhwagroup/conversation.py`](https://github.com/Joshsnailz/chihozhwagroup/blob/develop/src/chihozhwagroup/conversation.py) · `TextTap.feed`
 
@@ -93,10 +96,7 @@ def feed(self, piece: str) -> None:
     start = TEXT_START.search(self.raw)
     if start is None:
         return
-    text, _ = partial_string(self.raw[start.end() :])
-    if len(text) > self.sent:
-        self.emit(text[self.sent :])
-        self.sent = len(text)
+    self.text, _ = partial_string(self.raw[start.end() :])
 ```
 
 ### Arguments checked where they are used

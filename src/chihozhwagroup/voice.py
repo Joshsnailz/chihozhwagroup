@@ -1,4 +1,8 @@
-"""Speech to text and text to speech for the support app's push-to-talk voice.
+"""Speech to text and text to speech on the support app's text chat.
+
+This is not the design's voice channel (Silero voice activity detection, barge-in, the
+reply streamed into speech, scored on word error rate and time to first audio), none of
+which is built.
 
 There is no web code here: `server.py` puts its voice routes over a `Voice`.
 
@@ -27,7 +31,8 @@ reader and to local files. Left to choose, it would also read a playlist, which 
 other files and addresses to open.
 
 whisper-cli's own voice activity detection is not used: in whisper.cpp 1.9.5 `--vad` needs
-a second model file (`--vad-model`) and stops without one. In its place a recording whose
+a second model file (`--vad-model`) and stops without one. Until the design's voice
+activity detection is built, a recording whose
 loudest sample is under `SILENT_BELOW` of full scale is answered as silence without being
 read, because the small model writes "you" for a recording with nothing in it. That level
 is from a few readings on generated noise, not from microphones.

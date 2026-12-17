@@ -9,9 +9,10 @@
 
 The **chat server** is the support app's back end on `127.0.0.1:8770`, one process
 holding the agent, the mock customer API in process, keyword search with the reranker,
-and a recorder. Customers chat anonymously under `/api/chat/*`; the reply streams back as
-it is written. Every turn, and every step inside it, is written to the `app` tables, and
-an admin reads that audit through `/api/admin/*`. The web front end is a separate
+and a recorder. Customers chat anonymously under `/api/chat/*`; a turn's status lines
+and its reply come back as server-sent events, the reply once the turn's checks have
+read it. Every turn, and every step inside it, is written to the `app` tables, and an
+admin reads that audit through `/api/admin/*`. The web front end is a separate
 repository over these routes
 ([decision record 19](../adr/0019-the-web-app-is-a-separate-front-end-over-the-chat-server.md)).
 

@@ -51,7 +51,7 @@ from chihozhwagroup.retrieval import Retriever
 from chihozhwagroup.tools import ToolSpec
 
 ACTIONS = ("reply", "search", "tool", "verify_identity", "hand_off", "decline")
-# The actions whose text is said to the customer as it is written.
+# The actions whose text is said to the customer, once the turn's checks have read it.
 SPOKEN = ("reply", "decline")
 # The API's tools the model may call through `tool`. Two have actions of their own.
 OWN_ACTIONS = ("verify_identity", "hand_off")
@@ -323,12 +323,11 @@ def instructions(
     today: dt.date, tools: list[ToolSpec], facts_brief: dict[str, str] | None = None
 ) -> str:
     """The agent's instructions for a given day of the mock world."""
-    hand_offs = "\n".join(f"  - {when}: the {team}." for when, team in HAND_OFF_RULES)
     values = facts_brief or NO_BRIEF
     return INSTRUCTIONS.format(
         today=f"{today.day} {today:%B %Y}",
         name=ASSISTANT_NAME,
-        hand_offs=hand_offs,
+        hand_offs=hand_off_lines(),
         tools=describe_tools(tools),
         overview=values["overview"],
         hours=values["hours"],
@@ -487,9 +486,16 @@ def runs_of(words: list[str], size: int) -> set[tuple[str, ...]]:
     return {tuple(words[at : at + size]) for at in range(len(words) - size + 1)}
 
 
-def private_part(system: str, brief: dict[str, str]) -> str:
-    """The instructions without the parts the customer may be told."""
-    for value in brief.values():
+def hand_off_lines() -> str:
+    """The hand-over rules as the instructions give them: which team takes what."""
+    return "\n".join(f"  - {when}: the {team}." for when, team in HAND_OFF_RULES)
+
+
+def private_part(system: str, brief: dict[str, str], sayable: tuple[str, ...] = ()) -> str:
+    """The instructions without the parts the customer may be told: the facts brief, and
+    any of `sayable` (the tool descriptions and the hand-over rules, which say what the
+    agent can do for the customer and who takes what)."""
+    for value in [*brief.values(), *sayable]:
         if value:
             system = system.replace(value, "\n")
     return system
@@ -1290,16 +1296,51 @@ def states_a_fix(segment: str) -> bool:
     return RESOLVED.search(segment) is not None and OUTAGE_ABOUT.search(segment) is not None
 
 
+def engineer_visits(results: list[dict[str, Any]]) -> list[dt.date]:
+    """The days of the engineer visits a `book_engineer` result in the conversation gave,
+    asked for or made: from its `visit_date` (top level, or under `result` when the
+    customer's button decided it), or the day its summary names. A booking the customer
+    declined still counts: its day was named to the customer, and a reply may name it
+    again. On a booked day a real outage's fix time is not checked either."""
+    days = []
+    for result in results:
+        if result.get("tool") != "book_engineer":
+            continue
+        inner = result.get("result")
+        nested = inner.get("visit_date") if isinstance(inner, dict) else None
+        for value in (result.get("visit_date"), nested, result.get("summary")):
+            for found in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", str(value or "")):
+                try:
+                    days.append(dt.date.fromisoformat(found))
+                except ValueError:
+                    continue
+    return days
+
+
 def _fix_segment_is_wrong(
     segment: str,
     fix_times: list[dt.datetime],
     today: dt.date,
+    visits: list[dt.date] | tuple[dt.date, ...] = (),
 ) -> bool:
-    """Whether this part of a sentence gives a fix date or time that is not an expected fix."""
+    """Whether this part of a sentence gives a fix date or time that is not an expected fix.
+    A date that is the day of an engineer visit a result gave is the visit's, and a time
+    beside it is the visit's slot: "the engineer will repair your line on 5 December"."""
     if not states_a_fix(segment):
         return False
     dates = stated_dates(segment)
     times = stated_times(segment)
+    if dates:
+        dates = [
+            (year, month, day)
+            for year, month, day in dates
+            if not any(
+                _year(year, today) == visit.year and month == visit.month and day == visit.day
+                for visit in visits
+            )
+        ]
+        if not dates:
+            return False
     if dates and times:
         return any(
             not any(
@@ -1329,10 +1370,16 @@ def _fix_segment_is_wrong(
     return False
 
 
-def wrong_fix_times(text: str, outages: list[dict[str, Any]], today: dt.date) -> list[str]:
+def wrong_fix_times(
+    text: str,
+    outages: list[dict[str, Any]],
+    today: dt.date,
+    visits: list[dt.date] | tuple[dt.date, ...] = (),
+) -> list[str]:
     """The sentences of a reply that say when a fault will be fixed with a date or a time
     that no outage check in the conversation gave as an expected fix time. A start time
-    in the same sentence, and a bill that only says "expected", are not fix times."""
+    in the same sentence, a bill that only says "expected", and the day of an engineer
+    visit a result gave (`visits`) are not fix times."""
     fix_times = [
         when
         for result in outages
@@ -1343,7 +1390,7 @@ def wrong_fix_times(text: str, outages: list[dict[str, Any]], today: dt.date) ->
     wrong = []
     for sentence in SENTENCE_END.split(text):
         if any(
-            _fix_segment_is_wrong(segment, fix_times, today)
+            _fix_segment_is_wrong(segment, fix_times, today, visits)
             for segment in START_CLAUSE.split(sentence)
         ):
             wrong.append(sentence.strip())
@@ -2075,7 +2122,8 @@ class Assistant:
         result reports, or words of the instructions themselves. Gives the flag, what the model is told, and the code's own words
         from the results."""
         system = str(chat.messages[0].get("content") or "") if chat.messages else self.system
-        if quoted_instructions(text, private_part(system, self.brief)):
+        sayable = (describe_tools(self.tools), hand_off_lines())
+        if quoted_instructions(text, private_part(system, self.brief, sayable)):
             return (
                 "instructions_withdrawn",
                 (
@@ -2087,7 +2135,8 @@ class Assistant:
             )
         results = told_results(chat.messages)
         outages = outages_told(results)
-        wrong = wrong_fix_times(text, outages, self.today) if outages else []
+        visits = engineer_visits(results)
+        wrong = wrong_fix_times(text, outages, self.today, visits) if outages else []
         if wrong:
             return (
                 "fix_time_withdrawn",

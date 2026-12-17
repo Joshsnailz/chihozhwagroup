@@ -236,7 +236,7 @@ def test_schema_puts_action_first_and_the_instructions_carry_the_day_and_teams()
 # Turns
 
 
-def test_search_then_reply_streams_the_reply_and_records_every_step():
+def test_search_then_reply_sends_the_reply_and_records_every_step():
     seen: list[dict] = []
     agent = assistant(
         [

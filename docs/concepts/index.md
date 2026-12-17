@@ -10,7 +10,7 @@ linked to the file, and with what was measured. If a term is new, the
 | [Local models](local-models.md) | Ollama, chat templates, context length and silent truncation, quantisation, thinking mode, the prefix cache |
 | [Retrieval](retrieval.md) | Retrieval-augmented generation, BM25, embeddings and dense search, hybrid search with reciprocal rank fusion, cross-encoder reranking, chunking, coverage@k |
 | [Tools and agents](tools-and-agents.md) | Tool calling and the agent loop, schema-constrained decisions, confirmation before changes, identity checks by code |
-| [Structured output](structured-output.md) | JSON schemas, constrained decoding, validation, streaming text out of JSON |
+| [Structured output](structured-output.md) | JSON schemas, constrained decoding, validation, reading text out of JSON |
 | [Evaluation](evaluation.md) | Golden and held-out sets, synthetic data, scoring by rule checked with Cohen's kappa, LLM-as-judge, bootstrap, paired tests, Holm's correction, power |
 | [Safety](safety.md) | The OWASP Top 10 for LLM applications, direct and planted prompt injection, authorisation in the tool layer, redaction |
 | [Voice](voice.md) | Speech-to-text, text-to-speech, voice activity detection, word error rate, time to first audio |

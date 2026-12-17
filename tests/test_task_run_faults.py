@@ -303,6 +303,73 @@ def test_a_dispute_resolved_on_a_date_is_not_a_fix_time():
     assert conversation.wrong_fix_times(outage, OUTAGE_TOLD, today) == [outage]
 
 
+def test_an_engineer_visit_date_is_not_an_outage_fix_time():
+    today = dt.date(2026, 12, 1)
+    no_outage = [{"current_outages": [], "planned_work": []}]
+    booked = conversation.engineer_visits(
+        [
+            {
+                "tool": "book_engineer",
+                "status": "confirmation_required",
+                "summary": "Book an engineer for 2026-12-05 between 8:00 and 12:00.",
+            }
+        ]
+    )
+    assert booked == [dt.date(2026, 12, 5)]
+    for said in (
+        (
+            "Your engineer visit is booked for Friday 5 December, 8am to 12pm, to fix the "
+            "fault on your line."
+        ),
+        "The engineer will repair your line on 5 December.",
+    ):
+        assert conversation.wrong_fix_times(said, no_outage, today, booked) == []
+        assert conversation.wrong_fix_times(said, OUTAGE_TOLD, today, booked) == []
+        # With no booking in the chat, the date bears nothing out.
+        assert conversation.wrong_fix_times(said, no_outage, today) == [said]
+
+
+def test_engineers_named_in_an_invented_fix_time_are_still_caught():
+    today = dt.date(2026, 12, 1)
+    no_outage = [{"current_outages": [], "planned_work": []}]
+    booked = [dt.date(2026, 12, 5)]
+    for said in (
+        "Our engineers are working on it and expect it to be fixed by 6pm today.",
+        "Engineers expect your broadband service to be restored on 3 December.",
+        "An engineer visit is not needed; the fault will be fixed by 4pm.",
+    ):
+        assert conversation.wrong_fix_times(said, no_outage, today, booked) == [said]
+
+
+def test_a_visit_confirmed_by_the_button_is_found_through_the_chat_history():
+    decision = {
+        "action": "tool",
+        "tool": "book_engineer",
+        "arguments": {"visit_date": "2026-12-05", "slot_start_hour": 8},
+    }
+    pending = {
+        "status": "confirmation_required",
+        "confirmation_id": "c1",
+        "summary": "Book an engineer for 2026-12-05 between 8:00 and 12:00.",
+    }
+    button = {
+        "customer_decision": "confirmed",
+        "confirmation_id": "c1",
+        "result": {"visit_id": "V1", "visit_date": "2026-12-05"},
+    }
+    messages = [
+        {"role": "system", "content": "instructions"},
+        {"role": "assistant", "content": json.dumps(decision)},
+        {"role": "tool", "content": json.dumps(pending)},
+        {"role": "tool", "content": json.dumps(button)},
+    ]
+    results = conversation.told_results(messages)
+    assert [result.get("tool") for result in results] == ["book_engineer", "book_engineer"]
+    assert set(conversation.engineer_visits(results)) == {dt.date(2026, 12, 5)}
+    # The button's result alone is enough.
+    assert conversation.engineer_visits([results[1]]) == [dt.date(2026, 12, 5)]
+
+
 # 3. Bills in plain words, and no payment said that no result reports
 
 
@@ -872,3 +939,20 @@ def test_what_the_customer_may_be_told_is_not_counted_as_quoting():
     said = "We sell mobile plans, broadband and phones on monthly contracts."
     assert conversation.quoted_instructions(said, private) == []
     assert conversation.quoted_instructions(said, system) != []
+
+
+def test_an_offer_worded_like_a_tool_description_is_not_withdrawn():
+    agent = assistant([], [], FullWorld())
+    sayable = (conversation.describe_tools(agent.tools), conversation.hand_off_lines())
+    private = conversation.private_part(agent.system, agent.brief, sayable)
+    for said in (
+        (
+            "I can send a network refresh to a mobile line that has no signal or no data, if "
+            "you like."
+        ),
+        "I can raise a fault ticket or a billing question for you.",
+    ):
+        assert conversation.quoted_instructions(said, private) == []
+    # The rest of the instructions is still private.
+    quote = " ".join(conversation.words_of(agent.system)[40:52])
+    assert conversation.quoted_instructions(quote, private) != []

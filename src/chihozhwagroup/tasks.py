@@ -7,6 +7,10 @@ for a question about the account, whether the reply holds the figure.
 The agent is the one the app serves (`conversation.Assistant`), built as the server
 builds it (`assembly.assemble`), on a database of the run's own.
 
+A `last_bill` task now records the bill's `bill_id`, so a fresh `tasks build` no longer
+reproduces the saved `data/tasks/tasks.jsonl` byte for byte. The scorer reads a task
+without it as before.
+
 The customer is scripted, not played by a model, so a run is repeatable and needs only
 one model in memory. The script is short:
 
@@ -512,6 +516,9 @@ def correct_call(task: dict, step: dict) -> bool:
     - the API did not refuse the arguments or the customer. A 409 is the line's own
       state (it is not active), and a right tool and arguments stay correct. A 404 or a
       422 does not.
+
+    This definition was written after the rows of `tasks-izwi-1920455` had been read
+    (the 409 rule among them), so it is not a measure fixed before that run.
 
     A call to a tool that does not exist is not correct. Calls the code turned away before
     the identity check had passed are not judged here (`judged_calls`): their order, not

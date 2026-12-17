@@ -405,7 +405,10 @@ command); everything about voice.
   and the development answering questions now drive the agent the app serves, on a
   database of its own for each run. Those runs are made or under way and none is
   checked: no figure for them appears here. That agent was designed after the results of
-  section 8 were known, so those sets are not unseen by its design.
+  section 8 were known, so those sets are not unseen by its design. The agent served at
+  the commit after `1920455` also differs from the one those runs measured: its reply
+  checks, tool shapes and forced tool steps were changed together, and no model run has
+  measured them.
 - **Hand verdicts on held-out replies**, and with them the agreement of my 60
   held-out blind labels with the keys.
 - **Open sessions** on the web app, to a protocol written beforehand.

@@ -61,6 +61,8 @@ def claims_done(text: str) -> bool:
 # The agent saying money has moved: a payment made or taken, a bill paid or settled, a
 # refund or a credit given ("I've processed your bill" was said with no tool that could).
 # No tool of the app moves money, so nothing in a conversation can bear such a claim out.
+# A limit: "your payment was received on 20 May", true of a bill the API shows as paid,
+# is withdrawn too. The code's replacement then gives the bill's status as the API does.
 MONEY_MOVED = re.compile(
     r"\b(i|we)(?:'ve| have) (now |just |successfully )*(paid|settled|refunded|credited)\b"
     # "Cleared the fault" is a line, not money. Only a cleared bill, balance or payment.

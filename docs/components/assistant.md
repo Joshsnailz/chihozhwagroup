@@ -28,7 +28,7 @@ sequenceDiagram
     U->>A: message
     loop at most 6 steps
         A->>M: history + decision schema
-        M-->>A: {"action": ...} (reply text streamed as it is written)
+        M-->>A: {"action": ...} (reply text read as it is written, sent after the checks)
         alt search
             A->>A: keyword search + reranker, results back to the model
         else tool
@@ -81,7 +81,9 @@ assistant = Assistant(
 return Assembled(assistant, world_api, harness_key, retriever, areas, today)
 ```
 
-Each step's request. The reply's text is passed on as it is written (`on_piece`), and a
+Each step's request. The reply's text is read as it is written (`on_piece`) and sent to
+the customer only after the turn's checks. A step can be held to one tool's schema (after
+a refused change, or when the customer says yes to a tool the last reply offered), and a
 call is retried once at temperature 0.7 only after a word-for-word repeated reply:
 
 [`src/chihozhwagroup/conversation.py`](https://github.com/Joshsnailz/chihozhwagroup/blob/develop/src/chihozhwagroup/conversation.py) · `Assistant.turn`
@@ -89,18 +91,20 @@ call is retried once at temperature 0.7 only after a word-for-word repeated repl
 ```python
 for _ in range(steps_left):
     emit("status", {"phase": "thinking"})
-    tap = TextTap(say)
+    tap = TextTap()
     step_started = time.perf_counter()
+    held, forced = forced, None
+    use_retry, vary_next = vary_next, False
     try:
         result = self.client.chat(
             chat.messages,
             max_tokens=MAX_STEP_TOKENS,
             think=False,
-            response_schema=self.schema,
+            response_schema=self.schema if held is None else self.tool_schema(held[0]),
             on_piece=tap.feed,
-            # Asked again after a word-for-word repeat: at temperature 0 the
-            # same words come back, so this one call is allowed to vary.
-            temperature=RETRY_TEMPERATURE if asked_again else None,
+            # The single next call after a word-for-word repeat: at temperature
+            # 0 the same words come back, so this one call is allowed to vary.
+            temperature=RETRY_TEMPERATURE if use_retry else None,
         )
 ```
 
@@ -177,7 +181,7 @@ Every turn is flagged by rule for the admin's audit, so a reader knows where to 
 FLAGS = {
     "change_claimed_before_done": (
         "The reply reads as saying a change was made (the tool-use tasks' pattern), and no "
-        "change was completed in this turn."
+        "change has been completed in this chat, in this turn or an earlier one."
     ),
     "speaks_of_internals": (
         "The reply speaks of documents, searches, tools or instructions, or sends the "
@@ -201,7 +205,31 @@ FLAGS = {
     "repeated_reply": "The reply is word for word one the agent already gave in this chat.",
     "fact_with_no_search": (
         "The reply states a fact about what is sold or how to get in touch (a yes or no on "
-        "a product, a phone number, a web address) with no search in this turn (a pattern)."
+        "a product, a phone number, a web address) with no search in this chat, in this turn "
+        "or an earlier one, and not one a result in this chat gave (a pattern)."
+    ),
+    "instructions_withdrawn": (
+        "A reply repeated the agent's instructions (eight words in a row of them, or a code "
+        "from them). It was withdrawn and the model asked again; a second such reply was "
+        "replaced by the code's refusal."
+    ),
+    "fix_time_withdrawn": (
+        "A reply gave a date or time for an outage's fix that no outage check in this chat "
+        "gave. It was withdrawn and the model asked again; a second such reply was replaced "
+        "by the code's words from the check."
+    ),
+    "payment_claim_withdrawn": (
+        "A reply said money had moved, something had been processed or a bill was paid, "
+        "which no result in this chat reports. It was withdrawn and the model asked again; a "
+        "second such reply was replaced by the code's words from the bills looked up."
+    ),
+    "refused_change_retried": (
+        "A tool that changes data refused the arguments (422). The model was given the API's "
+        "error and made to call the tool once more, held to its arguments' schema."
+    ),
+    "offer_taken": (
+        "The customer said yes to the tool the last reply offered to run, and the model was "
+        "made to call it."
     ),
     "asked_for_details_itself": (
         "The model asked for identity details in its own reply, outside the check the code "
@@ -242,7 +270,7 @@ uv run python scripts/chat_regression.py --out data/runs/chat-regression-NAME --
 ## Tests
 
 `tests/test_conversation.py` drives the agent with a stand-in model and world, for
-example `test_search_then_reply_streams_the_reply_and_records_every_step` and
+example `test_search_then_reply_sends_the_reply_and_records_every_step` and
 `test_an_unreadable_answer_is_told_back_and_the_turn_goes_on`;
 `tests/test_assembly.py` checks the one builder.
 

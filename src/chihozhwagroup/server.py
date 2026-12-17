@@ -16,7 +16,8 @@ name. It holds, in one process:
 - `/api/admin/*`: a login (argon2 password hashes, an httpOnly session cookie `cg_admin`)
   and read-only routes over the record and the mock customers. Personal details are shown
   to the admin: the customers are invented.
-- `/api/voice` and `/api/chat/sessions/{id}/voice/*`: push-to-talk for the chat, over
+- `/api/voice` and `/api/chat/sessions/{id}/voice/*`: speech to text and text to speech
+  on the text chat (not the design's voice channel), over
   `voice.py`. A recording comes back as text and nothing more: the web app shows the
   transcript and sends it through the message route, so a spoken turn is recorded exactly
   as a typed one. A reply is spoken by asking for a WAV of its text. Nothing said is kept

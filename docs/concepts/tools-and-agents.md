@@ -34,7 +34,7 @@ flowchart TD
     D -->|tool| T["Code: mock customer API<br/>(only after the identity check)"] --> D
     D -->|verify_identity| V["Code: asks one detail at a time,<br/>checks it against the customers"]
     D -->|hand_off| H["Code: hand-over to one of six teams;<br/>code writes what the customer is told"]
-    D -->|reply / decline| R["Text streamed to the customer"]
+    D -->|reply / decline| R["Code checks the text,<br/>then sends it to the customer"]
     T -->|change requested| C["Code tells the customer the summary;<br/>buttons to confirm or decline"]
 ```
 
@@ -44,7 +44,7 @@ A turn has at most six steps (`MAX_STEPS`), each one request to the model:
 
 ```python
 ACTIONS = ("reply", "search", "tool", "verify_identity", "hand_off", "decline")
-# The actions whose text is said to the customer as it is written.
+# The actions whose text is said to the customer, once the turn's checks have read it.
 SPOKEN = ("reply", "decline")
 # The API's tools the model may call through `tool`. Two have actions of their own.
 OWN_ACTIONS = ("verify_identity", "hand_off")
@@ -66,34 +66,42 @@ schema (its `format` option), so the model cannot write anything that does not f
 
 **How this project does it.** Every step's answer is held to one shape per action, each
 with `action` first, so code knows what follows before it is written. A tool's name must
-be one of the tools that exist, and a team one of the six teams that exist:
+be one of the tools that exist, and a team one of the six teams that exist. A tool with an
+argument from a fixed set (a reason, a kind of SIM) gets a shape of its own, so that the
+value can only be one of the set:
 
 [`src/chihozhwagroup/conversation.py`](https://github.com/Joshsnailz/chihozhwagroup/blob/develop/src/chihozhwagroup/conversation.py) · `decision_schema`
 
 ```python
-def decision_schema(teams: list[str], tool_names: list[str]) -> dict[str, Any]:
+def decision_schema(
+    teams: list[str], tool_names: list[str], tools: list[ToolSpec] | None = None
+) -> dict[str, Any]:
     """The JSON schema every step's answer is held to: one shape for each kind of action,
     each with `action` first, so that the code knows what follows before it is written,
     and with the fields that action needs made required. (One shape with every field
     optional was tried first: the model left `query` out and put the words in `text`.)
-    Only a reply and a decline have `text`, the words the customer is shown."""
+    Only a reply and a decline have `text`, the words the customer is shown.
 
-    def shape(action: Any, **fields: Any) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {"action": action, **fields},
-            "required": ["action", *fields],
-        }
-
+    A tool of `tools` with an argument from a fixed set has a shape of its own, so that
+    the value can only be one of the set; the other tools share one shape."""
+    own = [spec for spec in tools or [] if spec.name in tool_names and has_choices(spec)]
+    shared = [name for name in tool_names if name not in {spec.name for spec in own}]
     return {
         "anyOf": [
             shape({"type": "string", "enum": list(SPOKEN)}, text={"type": "string"}),
             shape({"const": "search"}, query={"type": "string"}),
-            shape(
-                {"const": "tool"},
-                tool={"type": "string", "enum": tool_names},
-                arguments={"type": "object"},
+            *(
+                [
+                    shape(
+                        {"const": "tool"},
+                        tool={"type": "string", "enum": shared},
+                        arguments={"type": "object"},
+                    )
+                ]
+                if shared
+                else []
             ),
+            *(tool_shape(spec) for spec in own),
             # No details: the model was seen to invent a name to fill a required field.
             # The code asks the customer for each detail and reads the answer itself.
             shape({"const": "verify_identity"}),
