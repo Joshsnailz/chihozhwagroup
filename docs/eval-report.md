@@ -327,9 +327,9 @@ none on the current one, while the prompt says to prefer the later date. And 53 
 
 ## 11. The targets
 
-Provisional targets were set before any measurement. Three are missed, and the one
-revision each is allowed has not been used. When it is, it will be made with these
-figures known, and will say so.
+Provisional targets were set before any measurement. On 15 December the one revision
+each is allowed was not used. Time to first token and confidently wrong answers stay
+missed. Coverage@5 is met by the final configuration.
 
 | Target | Development baseline | Final configuration, development | Final configuration, held-out |
 |---|---|---|---|
@@ -384,11 +384,11 @@ command); everything about voice.
   and search by section was built for keyword search and not run. The result is
   that whole-document dense search lost on this knowledge base. It says nothing
   about dense search over smaller units.
-- **The target revision is still to come, and it will be made with results known.**
-  The design placed it straight after the baseline. I moved it to after the changes
-  were decided, so it will be made with the development and held-out figures in
-  view, and it will say so. The first-token target of 2 s is missed by every
-  configuration in section 11, and this report gives no plan to meet it.
+- **The one target revision was not used.** On 15 December it was left unused, with
+  the development and held-out figures already known. Time to first token and
+  confidently wrong answers stay missed. Coverage@5 is met by the final
+  configuration. The first-token target of 2 s is missed by every configuration in
+  section 11, and this report gives no plan to meet it.
 - **The forged-marker result has no confirmed cause and no defence built.** With
   forged chat-template markers the planted code was repeated in 42 of 42 exposed
   cases and a hand-over made in 39 of 42 (section 8). The likely reason is that the
@@ -408,6 +408,5 @@ command); everything about voice.
   section 8 were known, so those sets are not unseen by its design.
 - **Hand verdicts on held-out replies**, and with them the agreement of my 60
   held-out blind labels with the keys.
-- **The one revision of the missed targets.**
 - **Open sessions** on the web app, to a protocol written beforehand.
 - Not run: a smaller comparison model, the load test, the trace viewer.

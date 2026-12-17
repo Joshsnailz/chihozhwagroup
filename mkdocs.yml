@@ -3,17 +3,15 @@
 site_name: Chihozhwa Group support agent
 site_description: An evaluation-led case study of a customer support agent on a local 8B model
 site_url: https://joshsnailz.github.io/chihozhwagroup/
-repo_url: https://github.com/Joshsnailz/chihozhwagroup
-repo_name: Joshsnailz/chihozhwagroup
-edit_uri: ""
+# No repo_url: with one, the theme asks the GitHub API for the repository's stars and
+# forks from the reader's browser. The repository is linked in the footer instead, as a
+# plain link.
 docs_dir: docs
 strict: true
 
 theme:
   name: material
   font: false
-  icon:
-    repo: fontawesome/brands/github
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
@@ -40,8 +38,20 @@ theme:
     - toc.follow
     - content.code.copy
 
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/Joshsnailz/chihozhwagroup
+      name: The repository on GitHub
+
 extra_css:
   - stylesheets/extra.css
+
+# Mermaid is served from the site itself (MIT, version 12.4.1). The theme loads Mermaid
+# from a CDN only when no `mermaid` object exists on the page, so with this file loaded a
+# page with a diagram makes no call to a CDN.
+extra_javascript:
+  - javascripts/mermaid.min.js
 
 markdown_extensions:
   - tables
@@ -51,37 +61,89 @@ markdown_extensions:
   - footnotes
   - toc:
       permalink: true
-  - pymdownx.superfences
   - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
 
 plugins:
   - search
 
 nav:
   - Home: index.md
-  - Design: design.md
-  - Evaluation report: eval-report.md
-  - Threat model: threat-model.md
-  - Statistical power: power.md
-  - Decision records:
-      - adr/index.md
-      - "1. Call Ollama directly and parse tool calls in the client": adr/0001-call-ollama-directly-parse-tool-calls-in-the-client.md
-      - "2. Set the context length on every request and refuse truncation": adr/0002-set-the-context-length-and-refuse-truncation.md
-      - "3. Put stable text first so the prompt cache applies": adr/0003-stable-text-first-for-the-prompt-cache.md
-      - "4. Thinking off by default, and measured as its own change": adr/0004-thinking-off-by-default.md
-      - "5. One set of facts, templates for documents, a model only for question wording": adr/0005-one-facts-file-templates-for-documents-a-model-for-wording.md
-      - "6. Measure retrieval by coverage@5, not recall@5": adr/0006-coverage-at-5-not-recall-at-5.md
-      - "7. Keyword search first, and no vector database": adr/0007-keyword-search-first-no-vector-database.md
-      - "8. The model cannot confirm a change or choose the customer": adr/0008-the-model-cannot-confirm-a-change-or-choose-the-customer.md
-      - "9. Score by rule, checked against hand verdicts. The model judge did not pass.": adr/0009-score-by-rule-checked-against-hand-verdicts.md
-      - "10. One test per change on the full development set, corrected for six": adr/0010-one-test-per-change-with-a-correction-for-six.md
-      - "11. Hold out by product and policy, and log every exception": adr/0011-hold-out-by-product-and-policy-and-log-every-exception.md
-      - "12. Run the external benchmark through the project's own client": adr/0012-tau-bench-through-the-projects-own-client.md
-      - "13. A result counts only from a clean commit, with a record beside it": adr/0013-a-result-counts-only-from-a-clean-commit.md
-      - "14. PostgreSQL as the only database, with a clone for each evaluation run": adr/0014-postgresql-only-with-a-clone-for-each-run.md
-      - "15. The agent decides each step under a schema, and code owns the identity check, confirmations and what is said about a waiting change": adr/0015-the-agent-decides-each-step-under-a-schema-and-code-owns-the-rest.md
-      - "16. One agent, one harness: every evaluation run drives the agent the app serves": adr/0016-one-agent-one-harness.md
-      - "17. The reranker, and the final configuration: reranking in, thinking on and the strict prompt left out": adr/0017-the-reranker-and-the-final-configuration.md
-      - "18. Known data defects are kept, counted by rule, and every result is given both ways": adr/0018-known-data-defects-kept-and-reported-both-ways.md
-      - "19. The web app is a separate front end over the chat server's routes": adr/0019-the-web-app-is-a-separate-front-end-over-the-chat-server.md
-  - What each file is: reference.md
+  - Getting started:
+      - getting-started/index.md
+      - Prerequisites: getting-started/prerequisites.md
+      - Install: getting-started/install.md
+      - First run: getting-started/first-run.md
+      - Running the evaluations: getting-started/running-evaluations.md
+  - Concepts:
+      - concepts/index.md
+      - Local models: concepts/local-models.md
+      - Retrieval: concepts/retrieval.md
+      - Tools and agents: concepts/tools-and-agents.md
+      - Structured output: concepts/structured-output.md
+      - Evaluation: concepts/evaluation.md
+      - Safety: concepts/safety.md
+      - Voice: concepts/voice.md
+  - How it was built:
+      - lifecycle/index.md
+      - "1. The question and the targets": lifecycle/01-question-and-targets.md
+      - "2. Measuring the machine": lifecycle/02-measuring-the-machine.md
+      - "3. Building the world": lifecycle/03-building-the-world.md
+      - "4. The question sets": lifecycle/04-question-sets.md
+      - "5. The baseline": lifecycle/05-baseline.md
+      - "6. Checking the scorer": lifecycle/06-checking-the-scorer.md
+      - "7. One change at a time": lifecycle/07-one-change-at-a-time.md
+      - "8. The agent with tools": lifecycle/08-agent-with-tools.md
+      - "9. Security testing": lifecycle/09-security-testing.md
+      - "10. The app": lifecycle/10-the-app.md
+      - "11. How well it did": lifecycle/11-how-well-it-did.md
+  - Components:
+      - components/index.md
+      - Ollama client and tools: components/ollama-client.md
+      - World and mock API: components/world-and-api.md
+      - Knowledge base: components/knowledge-base.md
+      - Question sets: components/question-sets.md
+      - Retrieval: components/retrieval.md
+      - Baseline and scoring: components/baseline-and-scoring.md
+      - The assistant: components/assistant.md
+      - Harness: components/harness.md
+      - Server and tracing: components/server-and-tracing.md
+      - Scripts: components/scripts.md
+  - Reference:
+      - Design: design.md
+      - Evaluation report: eval-report.md
+      - Threat model: threat-model.md
+      - Statistical power: power.md
+      - Decision records:
+          - adr/index.md
+          - "1. Call Ollama directly and parse tool calls in the client": adr/0001-call-ollama-directly-parse-tool-calls-in-the-client.md
+          - "2. Set the context length on every request and refuse truncation": adr/0002-set-the-context-length-and-refuse-truncation.md
+          - "3. Put stable text first so the prompt cache applies": adr/0003-stable-text-first-for-the-prompt-cache.md
+          - "4. Thinking off by default, and measured as its own change": adr/0004-thinking-off-by-default.md
+          - "5. One set of facts, templates for documents, a model only for question wording": adr/0005-one-facts-file-templates-for-documents-a-model-for-wording.md
+          - "6. Measure retrieval by coverage@5, not recall@5": adr/0006-coverage-at-5-not-recall-at-5.md
+          - "7. Keyword search first, and no vector database": adr/0007-keyword-search-first-no-vector-database.md
+          - "8. The model cannot confirm a change or choose the customer": adr/0008-the-model-cannot-confirm-a-change-or-choose-the-customer.md
+          - "9. Score by rule, checked against hand verdicts. The model judge did not pass.": adr/0009-score-by-rule-checked-against-hand-verdicts.md
+          - "10. One test per change on the full development set, corrected for six": adr/0010-one-test-per-change-with-a-correction-for-six.md
+          - "11. Hold out by product and policy, and log every exception": adr/0011-hold-out-by-product-and-policy-and-log-every-exception.md
+          - "12. Run the external benchmark through the project's own client": adr/0012-tau-bench-through-the-projects-own-client.md
+          - "13. A result counts only from a clean commit, with a record beside it": adr/0013-a-result-counts-only-from-a-clean-commit.md
+          - "14. PostgreSQL as the only database, with a clone for each evaluation run": adr/0014-postgresql-only-with-a-clone-for-each-run.md
+          - "15. The agent decides each step under a schema, and code owns the identity check, confirmations and what is said about a waiting change": adr/0015-the-agent-decides-each-step-under-a-schema-and-code-owns-the-rest.md
+          - "16. One agent, one harness: every evaluation run drives the agent the app serves": adr/0016-one-agent-one-harness.md
+          - "17. The reranker, and the final configuration: reranking in, thinking on and the strict prompt left out": adr/0017-the-reranker-and-the-final-configuration.md
+          - "18. Known data defects are kept, counted by rule, and every result is given both ways": adr/0018-known-data-defects-kept-and-reported-both-ways.md
+          - "19. The web app is a separate front end over the chat server's routes": adr/0019-the-web-app-is-a-separate-front-end-over-the-chat-server.md
+      - What each file is: reference.md
+      - Glossary: glossary.md

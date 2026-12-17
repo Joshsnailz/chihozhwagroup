@@ -298,11 +298,15 @@ Working choices:
 A narrow, measured extension, not a full product.
 
 - Whisper for speech-to-text, Piper for text-to-speech
-- Voice activity detection, and sentence-by-sentence streaming into speech
+- Silero voice activity detection, barge-in, and sentence-by-sentence streaming into speech
 - Scored on word error rate with accented and noisy speech, and on time to first audio
 
-**In progress.** Push-to-talk on the web chat is being built now. Nothing about voice
-has been measured, and no figure for it appears anywhere in these documents.
+**Not built.** On 15 December a narrower path was recorded: push-to-talk, with silence
+judged by loudness, and time to first audio left unmeasured. That narrowing is withdrawn
+(17 December). Whisper and Piper remain the engines named here. A route that transcribes
+a recording into the text box, and a route that reads a reply aloud, do not by themselves
+meet this section. Nothing about voice has been measured, and no figure for it appears
+anywhere in these documents.
 
 ## 11. Targets
 
@@ -369,12 +373,9 @@ Not measured or not computed:
   for that change.
 - Voice: unmeasured (section 10).
 
-The one revision each target is allowed has not been used. The design placed it
-after the baseline; on 8 December I moved it to after the changes were decided, so
-that a target would not be moved while results were still coming in. When it is
-made it will be made with the development and held-out figures known, and it will
-say so, give its reason, and keep the original targets and their misses beside any
-revised one.
+On 15 December the one revision each provisional target is allowed was not used.
+Time to first token and confidently wrong answers stay missed. Coverage@5 is met
+by the final configuration. The misses stand as findings.
 
 ## 12. What would show the implementation is right
 
@@ -431,7 +432,7 @@ revised one.
 | 8 Dec 2026 | The judge model is not used. Scoring rests on the rule, checked against my verdicts. | The judge did not reach the agreement set for it (record 9) |
 | 8 Dec 2026 | The grounding target (95%) is stated as not measured | The only measure of grounding was the judge's, and it is not validated: no hand label of grounding exists |
 | 8 Dec 2026 | Departure, stated: the judge was chosen for memory and speed, not by comparing two candidates against my labels | Only one candidate fits this machine comfortably |
-| 8 Dec 2026 | The one revision of the provisional targets is taken after the changes are decided, not straight after the baseline. As of 15 December it has not been used. | So that a target is not moved while results are coming in. The cost: it will be made with the development and held-out figures known, which is said with it. |
+| 8 Dec 2026 | The one revision of the provisional targets is taken after the changes are decided, not straight after the baseline. | So that a target is not moved while results are coming in. Closed on 15 December: the revision is not used. |
 | 8 Dec 2026 | Search by section (the design's "chunking") is built, checked without a model, and not run | 13 long documents in 3,228: this knowledge base cannot answer the chunking question, and the check showed coverage at five lower by section, not higher (record 7) |
 | 8 Dec 2026 | Every full-set result is one run at temperature 0 with one seed, and no full run has been repeated. What was checked instead: two pairs of 300-question runs of one configuration, made about 16 hours apart with the knowledge base rebuilt between them (`scripts/repeat_agreement.py`; `runs/repeat-smoke-reworded-d02a1a5.json`, `-templates-`). Where the request looks the same in both runs (same wording, same documents in the same order, same number of prompt tokens), every reply is the same text: 239 of 239 in reworded wording and 250 of 250 as templates. The two pairs are one check, not two: the same 300 questions and the same two sessions. Between the reworded smoke run and the first 300 rows of the development baseline, on the rebuilt knowledge base, it is 288 of 288 (`runs/repeat-smoke-reworded-against-development-d02a1a5.json`; one model load and one order of requests) | A full repeat is about 4 hours. That a full run would repeat exactly is an assumption, stated beside every result: no differing reply in 239 questions is consistent with a true rate of up to about 1.6% (Wilson, 95%), which over a full development run is about 50 replies, the size of the smallest change the acceptance rule can detect. Not covered: thinking on, dense or fused search, reranking, the tool-use tasks, the adversarial set, tau-bench, another seed, a temperature above 0, another machine or Ollama version. The records of these runs hold no temperature, thinking setting, reply limit or prompt hash |
 | 8 Dec 2026 | Traces are written to a file with personal details removed. The link to the trace viewer is built and not yet tried; it is proved once with the demo, after the evaluation is finished | The evaluation comes first |
@@ -439,12 +440,14 @@ revised one.
 | 9 Dec 2026 | The known defects of the generated data are kept, not rebuilt. Each is counted by rule, and every result is given a second time with the questions left out whose key or label is known wrong | A rebuild changes the knowledge base and held-out answer keys and means running every configuration again; this is a proof of concept on a shared machine (record 18) |
 | 9 Dec 2026 | The final configuration is the baseline prompt with reranking. Thinking on and the strict prompt are accepted alone and left out. No run combines two changes. | Record 17 |
 | 9 Dec 2026 | The 60 held-out blind labels and the 240 held-out answer keys were done before the six changes were decided and before the held-out run: a dated exception to the order of 4 December | The decision is one command on a frozen rule and saved replies, which my reading of held-out questions cannot move. Nothing about the agent, prompt, search, scoring rule or wording is changed from held-out rows (record 11) |
-| 10 Dec 2026 | The project gains one integrated agent (the conversation loop with tools, given the final search), a small web app over it with an audit of each turn, a written protocol for open sessions before the first one, and push-to-talk voice on the same app after | The fixed question sets say what the agent does on generated questions. The app is for what it does with new, hand-typed input, where every decision can be read. Stated with it: the integrated agent is not what the answering results were measured on, and a live session gives an audit and counts, not a rate with an interval |
+| 10 Dec 2026 | The project gains one integrated agent (the conversation loop with tools, given the final search), a small web app over it with an audit of each turn, a written protocol for open sessions before the first one, and push-to-talk voice on the same app after | The fixed question sets say what the agent does on generated questions. The app is for what it does with new, hand-typed input, where every decision can be read. Stated with it: the integrated agent is not what the answering results were measured on, and a live session gives an audit and counts, not a rate with an interval. The push-to-talk voice in this row was withdrawn on 17 December. |
 | 10 to 11 Dec 2026 | Two things tried in front of the agent and removed: a keyword gate on the customer's message, then a separate step that labels each message | Record 15 |
 | 11 Dec 2026 | The first page (a Gradio page over an earlier service) is replaced by a front end in a repository of its own over the chat server's routes | Record 19 |
 | 11 Dec 2026 | PostgreSQL is the only database (SQLite fully removed on 15 December) | Record 14 |
 | 11 Dec 2026 | The served agent decides each step under a schema, and code owns the identity check, confirmations and what is said about a waiting change | Record 15 |
+| 15 Dec 2026 | The one revision of the provisional targets is not used. Time to first token and confidently wrong answers stay missed. Coverage@5 is met by the final configuration. | The misses are findings. A revision made with the held-out result already known would fit the target to the result. |
 | 15 Dec 2026 | Every evaluation run drives the agent the app serves, built in one place. The earlier tool loop is removed. | Record 16. The cost: the task and adversarial results so far are of the earlier loop, and the served agent's are pending |
+| 17 Dec 2026 | The voice narrowing of 15 December is withdrawn. Section 10 stands: Silero voice activity detection, barge-in, sentence-by-sentence streaming, word error rate on the named speech sets, and time to first audio. | A microphone that fills the text box and a control that reads a reply aloud were being treated as the voice channel. They are speech engines on the text chat. They are not a measured voice path. |
 
 Not yet done from this design, and stated as such in the report: the open phrasing
 datasets (Bitext, Talkmap) are not used; no smaller comparison model has been run;

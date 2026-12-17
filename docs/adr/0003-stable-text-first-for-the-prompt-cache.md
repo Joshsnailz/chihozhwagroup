@@ -50,11 +50,11 @@ reranked run's 5.58 are not the same measure and are not set side by side as a c
 With thinking on (record 4) the reply's first token arrives after a median of 14.1
 seconds, and 37.65 seconds at the 95th percentile.
 
-The design allows each provisional target one revision, with the reason recorded. I
-have not used it. On 8 December I moved it from straight after the baseline to after
-the six planned changes were decided, so that the target would not be moved while
-results were still coming in. The cost is that it will now be made with the
-development and held-out figures known, and it will say so.
+The design allows each provisional target one revision, with the reason recorded. On
+8 December I moved it from straight after the baseline to after the six planned
+changes were decided, so that the target would not be moved while results were still
+coming in. On 15 December it was not used. Time to first token and confidently wrong
+answers stay missed. Coverage@5 is met by the final configuration.
 
 ## Consequences
 
