@@ -69,7 +69,10 @@ build-backend = "uv_build"
 testpaths = ["tests"]
 # A script imports another by its name, as it does when run from the folder.
 pythonpath = ["scripts"]
-markers = ["live: needs a running Ollama server with the chat model pulled"]
+markers = [
+    "live: needs a running Ollama server with the chat model pulled",
+    "voice: runs ffmpeg, whisper-cli and Piper with their model files; only with CHIHOZHWA_VOICE_TESTS=1",
+]
 
 [tool.ruff]
 line-length = 100

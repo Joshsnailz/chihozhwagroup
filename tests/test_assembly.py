@@ -3,6 +3,7 @@
 import argparse
 import datetime as dt
 import json
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -83,7 +84,14 @@ def test_the_server_serves_the_agent_the_builder_gives(monkeypatch, world):
     monkeypatch.setattr(
         server, "create_app", lambda store, assistant, **named: served.append(assistant)
     )
-    args = argparse.Namespace(facts=FACTS, model=MODEL, base_url="http://localhost:1", rerank=None)
+    args = argparse.Namespace(
+        facts=FACTS,
+        model=MODEL,
+        base_url="http://localhost:1",
+        rerank=None,
+        whisper_model=Path("no-model.bin"),
+        piper_voice=Path("no-voice.onnx"),
+    )
     server.build(args)
     built = assembly.assemble(world, FACTS, MODEL, "http://localhost:1")
     assert assembly.agent_hashes(served[0]) == assembly.agent_hashes(built.assistant)
