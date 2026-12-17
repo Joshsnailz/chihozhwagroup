@@ -4,9 +4,13 @@ Needs `CHIHOZHWA_TEST_DATABASE_URL` (a role that may create databases); skipped 
 Each run makes its own database, migrated to the head, and drops it afterwards.
 """
 
+import asyncio
 import datetime as dt
 import json
+import threading
+import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import sqlalchemy as sa
@@ -14,11 +18,11 @@ from argon2 import PasswordHasher
 from fastapi.testclient import TestClient
 from test_conversation import TEAMS, TODAY, Search, World, model
 
-from chihozhwagroup import config, db
+from chihozhwagroup import config, db, voice
 from chihozhwagroup.appstore import Store
 from chihozhwagroup.conversation import GREETING, Assistant
 from chihozhwagroup.ollama import OllamaClient
-from chihozhwagroup.server import COOKIE, create_app
+from chihozhwagroup.server import COOKIE, VOICE_THREADS, create_app, voice_status_of
 
 PASSWORD = "a long test password"
 
@@ -50,12 +54,40 @@ def store(engine: sa.Engine) -> Store:
     return made
 
 
-def app_with(store: Store, decisions: list, seen: list | None = None, world=None) -> TestClient:
+def app_with(
+    store: Store, decisions: list, seen: list | None = None, world=None, speech=None
+) -> TestClient:
     client = OllamaClient(
         "qwen3:8b", num_ctx=12288, transport=model(decisions, [] if seen is None else seen)
     )
     assistant = Assistant(client, world or World(), Search(), TEAMS, TODAY)
-    return TestClient(create_app(store, assistant, world=store.engine), base_url="http://127.0.0.1")
+    app = create_app(store, assistant, world=store.engine, speech=speech)
+    return TestClient(app, base_url="http://127.0.0.1")
+
+
+class Speech:
+    """Stands in for `voice.Voice`: it answers with what it was made with, or raises it."""
+
+    def __init__(self, heard=None, spoken=b"RIFF a wav", listens=True, speaks=True) -> None:
+        self.heard = heard or {"text": "Is there an outage?", "seconds": 1.23, "audio_seconds": 2}
+        self.spoken, self.listens, self.speaks = spoken, listens, speaks
+        self.recordings: list[tuple[bytes, str]] = []
+        self.texts: list[str] = []
+
+    def availability(self) -> dict:
+        return {"speech_to_text": self.listens, "text_to_speech": self.speaks, "missing": []}
+
+    def transcribe(self, audio: bytes, content_type: str) -> dict:
+        self.recordings.append((audio, content_type))
+        if isinstance(self.heard, Exception):
+            raise self.heard
+        return self.heard
+
+    def speak(self, text: str) -> bytes:
+        self.texts.append(text)
+        if isinstance(self.spoken, Exception):
+            raise self.spoken
+        return self.spoken
 
 
 def events(text: str) -> list[tuple[str, dict]]:
@@ -525,3 +557,257 @@ def test_a_confirmation_not_saved_keeps_nothing_and_the_change_still_waits(
     after = client.get(f"/api/chat/sessions/{session}").json()
     assert len(after["messages"]) == turns_before
     assert [p["confirmation_id"] for p in after["pending"]] == ["CONF-1"]
+
+
+VOICE_LIMITS = {"max_audio_seconds": 30, "max_speak_characters": 600}
+WEBM = {"Content-Type": "audio/webm;codecs=opus"}
+
+
+def test_the_voice_route_says_what_can_work_and_never_fails(store: Store):
+    def asked(speech) -> dict:
+        response = app_with(store, [], speech=speech).get("/api/voice")
+        assert response.status_code == 200
+        return response.json()
+
+    off = {"available": False, "speech_to_text": False, "text_to_speech": False, **VOICE_LIMITS}
+    assert asked(None) == off
+    assert asked(Speech()) == {
+        "available": True,
+        "speech_to_text": True,
+        "text_to_speech": True,
+        **VOICE_LIMITS,
+    }
+    # Voice is available only when it can both listen and speak; each is also said apart.
+    assert asked(Speech(speaks=False)) == off | {"speech_to_text": True}
+    assert asked(Speech(listens=False)) == off | {"text_to_speech": True}
+
+    class Broken(Speech):
+        def availability(self) -> dict:
+            raise OSError("the drive has gone")
+
+    assert asked(Broken()) == off
+
+
+def test_a_recording_comes_back_as_text_and_nothing_is_sent_to_the_agent_or_kept(store: Store):
+    seen: list[dict] = []
+    speech = Speech()
+    client = app_with(store, [], seen, speech=speech)
+    session = client.post("/api/chat/sessions").json()["session_id"]
+    response = client.post(
+        f"/api/chat/sessions/{session}/voice/transcribe",
+        content=b"\x1aE\xdf\xa3 opus",
+        headers=WEBM,
+    )
+    assert response.status_code == 200
+    assert response.json() == {"text": "Is there an outage?", "seconds": 1.23}
+    assert speech.recordings == [(b"\x1aE\xdf\xa3 opus", "audio/webm;codecs=opus")]
+    # The transcript is the web app's to show and send: no turn was made of it.
+    assert [body for body in seen if "format" in body] == []
+    read = client.get(f"/api/chat/sessions/{session}").json()
+    assert [message["role"] for message in read["messages"]] == ["agent"]
+    sign_in(client)
+    assert client.get(f"/api/admin/conversations/{session}").json()["turns"] == []
+    # Silence is an answer too.
+    quiet = Speech(heard={"text": "", "seconds": 0.05, "audio_seconds": 1.0})
+    client = app_with(store, [], speech=quiet)
+    silent = client.post(
+        f"/api/chat/sessions/{session}/voice/transcribe", content=b"OggS", headers=WEBM
+    )
+    assert silent.status_code == 200 and silent.json() == {"text": "", "seconds": 0.05}
+
+
+def test_a_recording_that_cannot_be_transcribed_is_refused_in_the_apps_shape(
+    store: Store, capsys: pytest.CaptureFixture[str]
+):
+    def sent(speech, content: bytes = b"OggS", session: str | None = None, headers=WEBM):
+        client = app_with(store, [], speech=speech)
+        session = session or client.post("/api/chat/sessions").json()["session_id"]
+        url = f"/api/chat/sessions/{session}/voice/transcribe"
+        response = client.post(url, content=content, headers=headers)
+        assert set(response.json()) == {"error", "message"}
+        return response.status_code, response.json()["error"]
+
+    # An unknown session is answered as the message route answers it, before anything else.
+    assert sent(Speech(), session="nope") == (404, "session_not_found")
+    assert sent(None, session="nope") == (404, "session_not_found")
+    # Voice that is not set up, in whole or for listening alone.
+    assert sent(None) == (503, "voice_not_set_up")
+    assert sent(Speech(listens=False)) == (503, "voice_not_set_up")
+    assert sent(Speech(heard=voice.NotSetUp("voice_not_set_up", "Gone."))) == (
+        503,
+        "voice_not_set_up",
+    )
+    # A recording over the limit is not handed on at all.
+    large = Speech()
+    assert sent(large, content=b"x" * (voice.MAX_AUDIO_BYTES + 1)) == (413, "audio_too_large")
+    assert large.recordings == []
+    at_limit = app_with(store, [], speech=large)
+    session = at_limit.post("/api/chat/sessions").json()["session_id"]
+    url = f"/api/chat/sessions/{session}/voice/transcribe"
+    whole = at_limit.post(url, content=b"x" * voice.MAX_AUDIO_BYTES, headers=WEBM)
+    assert whole.status_code == 200 and len(large.recordings) == 1
+    assert sent(Speech(heard=voice.TooLarge("audio_too_long", "Too long."))) == (
+        413,
+        "audio_too_long",
+    )
+    # What is not sound, or cannot be read. The stand-in is told the type as it was sent.
+    not_audio = Speech(heard=voice.Unreadable("not_audio", "Send a sound recording."))
+    assert sent(not_audio, headers={"Content-Type": "text/plain"}) == (422, "not_audio")
+    assert not_audio.recordings == [(b"OggS", "text/plain")]
+    assert sent(Speech(heard=voice.Unreadable("audio_unreadable", "No."))) == (
+        422,
+        "audio_unreadable",
+    )
+    # A tool that failed, and an error nobody expected: its type is printed, not its text.
+    assert sent(Speech(heard=voice.Failed("voice_failed", "No."))) == (500, "voice_failed")
+    assert capsys.readouterr().out == ""
+    assert sent(Speech(heard=ValueError("the customer said: my secret words"))) == (
+        500,
+        "voice_failed",
+    )
+    printed = capsys.readouterr().out
+    assert "ValueError" in printed and "secret" not in printed
+    # A voice error of no kind, or of a kind with no status of its own, is still answered
+    # in the app's shape, with the status of the nearest kind that has one.
+    assert sent(Speech(heard=voice.VoiceError("voice_failed", "No."))) == (500, "voice_failed")
+
+    class Truncated(voice.TooLarge):
+        pass
+
+    assert sent(Speech(heard=Truncated("audio_too_long", "Too long."))) == (413, "audio_too_long")
+    assert voice_status_of(voice.VoiceError("x", "y")) == 500
+    assert voice_status_of(Truncated("x", "y")) == 413
+
+
+def test_the_real_checks_on_a_recording_reach_the_route(store: Store, tmp_path, monkeypatch):
+    """The routes over a real `Voice` whose tools are there in name and never run."""
+    for name in ("model.bin", "voice.onnx", "voice.onnx.json"):
+        (tmp_path / name).write_bytes(b"x")
+    monkeypatch.setattr(voice, "on_path", lambda tool: True)
+    monkeypatch.setattr(voice, "installed", lambda package: True)
+    speech = voice.Voice(
+        tmp_path / "model.bin", tmp_path / "voice.onnx", run=lambda *a, **k: pytest.fail("ran")
+    )
+    client = app_with(store, [], speech=speech)
+    assert client.get("/api/voice").json()["available"] is True
+    session = client.post("/api/chat/sessions").json()["session_id"]
+    url = f"/api/chat/sessions/{session}/voice/transcribe"
+    cases = [
+        (b"OggS....", {"Content-Type": "application/json"}, 422, "not_audio"),
+        (b"OggS....", {}, 422, "not_audio"),
+        (b"not a recording", WEBM, 422, "audio_unreadable"),
+        (b"", WEBM, 422, "audio_unreadable"),
+        (b"x" * (voice.MAX_AUDIO_BYTES + 1), WEBM, 413, "audio_too_large"),
+    ]
+    for content, headers, status, code in cases:
+        response = client.post(url, content=content, headers=headers)
+        assert (response.status_code, response.json()["error"]) == (status, code)
+    spoken = client.post(f"/api/chat/sessions/{session}/voice/speak", json={"text": " \n "})
+    assert (spoken.status_code, spoken.json()["error"]) == (422, "no_text")
+    # With a model file gone the same app says so, and the routes answer 503.
+    (tmp_path / "model.bin").unlink()
+    assert client.get("/api/voice").json() == {
+        "available": False,
+        "speech_to_text": False,
+        "text_to_speech": True,
+        **VOICE_LIMITS,
+    }
+    assert client.post(url, content=b"OggS....", headers=WEBM).status_code == 503
+
+
+def test_a_text_is_spoken_as_a_wav_and_what_cannot_be_spoken_is_refused(store: Store):
+    speech = Speech(spoken=b"RIFF....WAVEfmt ")
+    client = app_with(store, [], speech=speech)
+    session = client.post("/api/chat/sessions").json()["session_id"]
+    url = f"/api/chat/sessions/{session}/voice/speak"
+    response = client.post(url, json={"text": "Your bill is £20.00."})
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "audio/wav"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.content == b"RIFF....WAVEfmt " and speech.texts == ["Your bill is £20.00."]
+    assert client.post(url, json={"text": "a" * 600}).status_code == 200
+
+    def refused(response) -> tuple[int, str]:
+        assert set(response.json()) == {"error", "message"}
+        return response.status_code, response.json()["error"]
+
+    # Too long, empty or not there: refused as any other body that does not fit.
+    for body in ({"text": "a" * 601}, {"text": ""}, {}):
+        assert refused(client.post(url, json=body)) == (422, "invalid_request")
+    assert len(speech.texts) == 2
+    assert refused(client.post("/api/chat/sessions/nope/voice/speak", json={"text": "Hi"})) == (
+        404,
+        "session_not_found",
+    )
+    for off in (None, Speech(speaks=False)):
+        assert refused(app_with(store, [], speech=off).post(url, json={"text": "Hi"})) == (
+            503,
+            "voice_not_set_up",
+        )
+    failing = Speech(spoken=voice.Failed("voice_failed", "The text could not be spoken."))
+    assert refused(app_with(store, [], speech=failing).post(url, json={"text": "Hi"})) == (
+        500,
+        "voice_failed",
+    )
+    # No turn is made of a text that was spoken.
+    assert [m["role"] for m in client.get(f"/api/chat/sessions/{session}").json()["messages"]] == [
+        "agent"
+    ]
+
+
+def test_the_voice_routes_answer_only_this_machine_by_name(store: Store):
+    client = app_with(store, [], speech=Speech())
+    other = TestClient(client.app, base_url="http://attacker.example")
+    assert other.get("/api/voice").status_code == 400
+    assert other.post("/api/chat/sessions/x/voice/speak", json={"text": "Hi"}).status_code == 400
+
+
+def test_the_chat_still_answers_while_voice_requests_wait(store: Store):
+    """Voice requests held up do not hold the threads the chat's own work runs on."""
+    go, inside = threading.Event(), threading.Semaphore(0)
+
+    class Slow(Speech):
+        def transcribe(self, audio: bytes, content_type: str) -> dict:
+            inside.release()
+            go.wait(10)
+            return super().transcribe(audio, content_type)
+
+    async def few_threads() -> None:
+        # Fewer threads for the chat's work than voice requests that wait, so that voice
+        # held on those threads would leave the chat none.
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(2))
+
+    answers: list[tuple[int, str]] = []
+    with app_with(store, [{"action": "reply", "text": "Hello."}], speech=Slow()) as client:
+        client.portal.call(few_threads)
+        session = client.post("/api/chat/sessions").json()["session_id"]
+        url = f"/api/chat/sessions/{session}/voice/transcribe"
+
+        def record() -> None:
+            response = client.post(url, content=b"OggS", headers=WEBM)
+            answers.append((response.status_code, response.json().get("error", "")))
+
+        def chat() -> None:
+            response = client.post(f"/api/chat/sessions/{session}/messages", json={"text": "Hi"})
+            answers.append((response.status_code, events(response.text)[-1][0]))
+
+        recordings = [threading.Thread(target=record) for _ in range(VOICE_THREADS + 2)]
+        try:
+            for thread in recordings:
+                thread.start()
+            for _ in range(VOICE_THREADS):
+                assert inside.acquire(timeout=5)
+            # Those beyond the voice threads were refused at once, not queued.
+            deadline = time.monotonic() + 5
+            while len(answers) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert answers == [(429, "voice_busy")] * 2
+            talking = threading.Thread(target=chat)
+            talking.start()
+            talking.join(5)
+            assert not talking.is_alive() and answers[-1] == (200, "done")
+        finally:
+            go.set()
+            for thread in recordings:
+                thread.join(10)
+    assert sorted(answers).count((200, "")) == VOICE_THREADS

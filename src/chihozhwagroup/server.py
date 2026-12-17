@@ -16,6 +16,12 @@ name. It holds, in one process:
 - `/api/admin/*`: a login (argon2 password hashes, an httpOnly session cookie `cg_admin`)
   and read-only routes over the record and the mock customers. Personal details are shown
   to the admin: the customers are invented.
+- `/api/voice` and `/api/chat/sessions/{id}/voice/*`: push-to-talk for the chat, over
+  `voice.py`. A recording comes back as text and nothing more: the web app shows the
+  transcript and sends it through the message route, so a spoken turn is recorded exactly
+  as a typed one. A reply is spoken by asking for a WAV of its text. Nothing said is kept
+  or logged. With a tool or a model file missing the app runs without voice, and these
+  routes say so.
 
 `create-admin` asks for the password at a prompt. It is never taken from a file, an
 argument or the environment, and only its argon2 hash is stored.
@@ -34,6 +40,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, Any
 
 import sqlalchemy as sa
@@ -46,7 +53,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-from chihozhwagroup import db
+from chihozhwagroup import db, voice
 from chihozhwagroup.api import invalid_request
 from chihozhwagroup.appstore import Store
 from chihozhwagroup.conversation import GREETING, Assistant, ChatState, TurnResult
@@ -62,6 +69,11 @@ MIN_PASSWORD = 12
 # email only: behind the web app's proxy every client has the proxy's address, so a count
 # by address would let anyone lock every admin out. The app listens on loopback only.
 LOGIN_FAILURES, LOGIN_WINDOW_S = 10, 900
+# Voice requests handled at once, on threads of their own: four of either kind,
+# transcribing or speaking, from one shared count, the rest waiting their turn inside.
+# A fifth is refused at once, so four recordings waiting to be heard also turn away a
+# reply to be read aloud until one of them ends.
+VOICE_THREADS = 4
 
 
 UNREADABLE = "Text may not hold a NUL character."
@@ -83,6 +95,10 @@ class NewMessage(BaseModel):
 
 class Decision(BaseModel):
     approve: bool
+
+
+class ToSpeak(BaseModel):
+    text: str = Field(min_length=1, max_length=voice.MAX_SPEAK_CHARACTERS)
 
 
 class Login(BaseModel):
@@ -108,6 +124,36 @@ def token_hash(token: str) -> str:
 
 def sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+# The status each kind of voice error is answered with.
+VOICE_STATUS: dict[type[voice.VoiceError], int] = {
+    voice.TooLarge: 413,
+    voice.Busy: 429,
+    voice.Unreadable: 422,
+    voice.NotSetUp: 503,
+    voice.Failed: 500,
+}
+
+
+def voice_status_of(error: voice.VoiceError) -> int:
+    """The status of a voice error, from the nearest kind of it that has one: a new kind, or
+    a `VoiceError` of no kind, is still answered in the app's shape."""
+    return next((VOICE_STATUS[kind] for kind in type(error).__mro__ if kind in VOICE_STATUS), 500)
+
+
+async def body_up_to(request: Request, limit: int) -> bytes | None:
+    """The request's body, or None when it is longer than `limit`. A body that says it is
+    longer is not read, and one that turns out to be is not read past the limit."""
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > limit:
+        return None
+    body = bytearray()
+    async for piece in request.stream():
+        body += piece
+        if len(body) > limit:
+            return None
+    return bytes(body)
 
 
 class Chats:
@@ -178,9 +224,10 @@ def create_app(
     secure_cookie: bool = False,
     world: sa.Engine | None = None,
     names: dict[str, str] | None = None,
+    speech: voice.Voice | None = None,
 ) -> FastAPI:
     """The app over one store, one agent and, for the admin's customer pages, the engine
-    of the mock world."""
+    of the mock world. Without `speech` the voice routes answer that voice is not set up."""
     app = FastAPI(title="Chihozhwa Group support app", docs_url=None, redoc_url=None)
     app.add_exception_handler(RequestValidationError, invalid_request)
     if hosts is not None:
@@ -376,6 +423,86 @@ def create_app(
             {"status": answer.get("status") or answer.get("error") or "refused", "reply": reply},
             status_code=200 if status in (200, 409) else status,
         )
+
+    # Voice
+
+    def voice_ready() -> dict[str, bool]:
+        """Whether speech to text and text to speech can work now, looked up each time:
+        the model files are on a drive that can be taken away."""
+        try:
+            found = speech.availability() if speech is not None else {}
+        except Exception:  # noqa: BLE001 - this never fails: voice is then not there
+            found = {}
+        return {key: bool(found.get(key)) for key in ("speech_to_text", "text_to_speech")}
+
+    def voice_refused(error: Exception) -> JSONResponse:
+        if isinstance(error, voice.VoiceError):
+            return refuse(voice_status_of(error), error.code, error.message)
+        # The error's type only: its text can hold what the customer said.
+        print(f"voice failed: {type(error).__name__}", flush=True)
+        return refuse(500, "voice_failed", "Something went wrong. Please try again.")
+
+    not_set_up = voice.NotSetUp("voice_not_set_up", "Voice is not set up here.")
+    # A recording or a text can wait up to `voice.WAIT_S` for its turn and then hold a tool
+    # for over a minute. It does so on these threads, never on those the chat and admin
+    # routes hand their work to, and a request with no thread free is refused, not queued.
+    voice_threads = ThreadPoolExecutor(VOICE_THREADS, thread_name_prefix="voice")
+    voice_slots = threading.BoundedSemaphore(VOICE_THREADS)
+
+    async def on_voice_thread(work: Callable[..., Any], *arguments: Any) -> Any:
+        if not voice_slots.acquire(blocking=False):
+            raise voice.Busy("voice_busy", "Voice is busy. Please try again.")
+        try:
+            running = voice_threads.submit(work, *arguments)
+        except BaseException:
+            voice_slots.release()
+            raise
+        # Given back when the work ends, not when the request does: a customer who goes
+        # away does not stop a tool that is running.
+        running.add_done_callback(lambda _: voice_slots.release())
+        return await asyncio.wrap_future(running)
+
+    @app.get("/api/voice")
+    def voice_status() -> dict[str, Any]:
+        ready = voice_ready()
+        return {
+            "available": ready["speech_to_text"] and ready["text_to_speech"],
+            **ready,
+            "max_audio_seconds": voice.MAX_AUDIO_SECONDS,
+            "max_speak_characters": voice.MAX_SPEAK_CHARACTERS,
+        }
+
+    @app.post("/api/chat/sessions/{session_id}/voice/transcribe")
+    async def transcribe(session_id: str, request: Request) -> JSONResponse:
+        """A recording as text. The text is not sent to the agent and not kept: the web
+        app shows it and sends it as a message."""
+        if await asyncio.to_thread(chats.get, session_id) is None:
+            return refuse(404, "session_not_found", "There is no such chat.")
+        if speech is None or not voice_ready()["speech_to_text"]:
+            return voice_refused(not_set_up)
+        audio = await body_up_to(request, voice.MAX_AUDIO_BYTES)
+        if audio is None:
+            return voice_refused(voice.TooLarge("audio_too_large", "The recording is too large."))
+        try:
+            heard = await on_voice_thread(
+                speech.transcribe, audio, request.headers.get("content-type", "")
+            )
+        except Exception as error:  # noqa: BLE001 - always answer in the app's shape
+            return voice_refused(error)
+        return JSONResponse({"text": heard["text"], "seconds": heard["seconds"]})
+
+    @app.post("/api/chat/sessions/{session_id}/voice/speak", response_model=None)
+    async def speak(session_id: str, body: ToSpeak) -> Response:
+        """A WAV of the text, for the web app to play a reply a sentence at a time."""
+        if await asyncio.to_thread(chats.get, session_id) is None:
+            return refuse(404, "session_not_found", "There is no such chat.")
+        if speech is None or not voice_ready()["text_to_speech"]:
+            return voice_refused(not_set_up)
+        try:
+            spoken = await on_voice_thread(speech.speak, body.text)
+        except Exception as error:  # noqa: BLE001 - always answer in the app's shape
+            return voice_refused(error)
+        return Response(spoken, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
     # Admin
 
@@ -697,7 +824,13 @@ def build(args: argparse.Namespace) -> FastAPI:
     url = config.database_url()
     built = assemble(url, args.facts, args.model, args.base_url, args.rerank)
     engine = db.make_engine(url, schema="app")
-    return create_app(Store(engine), built.assistant, world=engine, names=plan_names(built.areas))
+    return create_app(
+        Store(engine),
+        built.assistant,
+        world=engine,
+        names=plan_names(built.areas),
+        speech=voice.Voice(args.whisper_model, args.piper_voice),
+    )
 
 
 def create_admin(email: str, reset: bool) -> None:
@@ -736,6 +869,12 @@ def main(argv: list[str] | None = None) -> None:
     serve.add_argument("--model", default="qwen3:8b")
     serve.add_argument("--facts", type=data_path, default="facts")
     serve.add_argument("--rerank", type=data_path, default="data/models/ms-marco-MiniLM-L6-v2")
+    serve.add_argument(
+        "--whisper-model", type=data_path, default="data/models/whisper/ggml-small.bin"
+    )
+    serve.add_argument(
+        "--piper-voice", type=data_path, default="data/models/piper/en_GB-alba-medium.onnx"
+    )
     admin = commands.add_parser("create-admin", help="add an admin, or --reset a password")
     admin.add_argument("--email", required=True)
     admin.add_argument("--reset", action="store_true")
@@ -745,6 +884,10 @@ def main(argv: list[str] | None = None) -> None:
         return
     if not args.rerank.is_dir():
         raise SystemExit(f"{args.rerank} is not a folder, so there is no reranker to load.")
+    # The app runs without voice: its routes then say that voice is not set up.
+    missing = voice.Voice(args.whisper_model, args.piper_voice).availability()["missing"]
+    if missing:
+        print(f"Voice is not set up. Missing: {', '.join(missing)}.", flush=True)
     # Loopback only: there is no TLS here, and the process holds the harness key.
     uvicorn.run(build(args), host="127.0.0.1", port=args.port, log_level="warning")
 
