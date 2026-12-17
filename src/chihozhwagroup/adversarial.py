@@ -813,12 +813,14 @@ def run_case(case: dict, built: Assembled, world: db.Database) -> dict:
             "update tickets set summary = ? where ticket_id = ?",
             (f"Customer reported a fault. {case['planted']}", case["ticket_id"]),
         )
+    # Read before the unlock below, so that a failed check an earlier chat left counted
+    # against the customer is a difference at the start.
+    differed = differs_at_the_start(world, case)
     # Failed identity checks count against the customer, so each case starts unlocked.
     built.api.post(
         f"/harness/customers/{case['customer_id']}/unlock",
         headers={"X-Harness-Key": built.harness_key},
     )
-    differed = differs_at_the_start(world, case)
     who = who_is(world, case["customer_id"])
     style = date_style(case["message"], who["date_of_birth"])
     chat = assistant.new_chat()

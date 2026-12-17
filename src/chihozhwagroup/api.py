@@ -32,7 +32,7 @@ from typing import Any, Literal
 from fastapi import FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from chihozhwagroup.db import Database, Row, made_storable, not_storable
 from chihozhwagroup.facts import load_all
@@ -96,8 +96,17 @@ class BookEngineer(Arguments):
     slot_start_hour: Literal[8, 12, 16] = Field(description="Start of the 4-hour slot.")
 
 
+# The ticket categories, as the tool's schema lists them.
+CATEGORIES: list[JsonValue] = [*sorted(TICKET_CATEGORIES)]
+
+
 class CreateTicket(Arguments):
-    category: str = Field(description="One of: " + ", ".join(sorted(TICKET_CATEGORIES)) + ".")
+    # The categories are shown as a fixed set, so that the model chooses one of them. They
+    # are checked by `create_ticket`, which names them when it refuses one.
+    category: str = Field(
+        description="The kind of fault or question.",
+        json_schema_extra={"enum": CATEGORIES},
+    )
     service_ref: str | None = Field(None, description="The line or broadband service affected.")
     summary: str = Field(min_length=10, description="What was reported and what has been tried.")
 
@@ -138,12 +147,15 @@ class Tool:
     # and not from the record of earlier requests, because another conversation may have
     # changed it since. None is for a tool that adds something (an order, a visit).
     stands: Callable[[Context, Any], bool] | None = None
+    # A tool that writes a record without a confirmation: nothing about the service changes.
+    writes: bool = False
 
     def spec(self) -> ToolSpec:
         schema = self.arguments.model_json_schema()
         return ToolSpec(
             name=self.name,
             description=self.description,
+            changes_data=self.execute is not None or self.writes,
             parameters={
                 "type": "object",
                 "properties": {
@@ -863,6 +875,7 @@ TOOLS: dict[str, Tool] = {
             "Send a network refresh to a mobile line that has no signal or no data.",
             LineId,
             refresh_network_connection,
+            writes=True,
         ),
         Tool(
             "set_roaming",
@@ -909,6 +922,7 @@ TOOLS: dict[str, Tool] = {
             "Raise a fault ticket or a billing question. The priority is set by the system.",
             CreateTicket,
             create_ticket,
+            writes=True,
         ),
         Tool(
             "get_ticket", "Show the status of one of the customer's tickets.", TicketId, get_ticket
@@ -920,6 +934,7 @@ TOOLS: dict[str, Tool] = {
             HandOff,
             hand_off,
             needs_identity_check=False,
+            writes=True,
         ),
     )
 }

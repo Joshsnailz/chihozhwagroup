@@ -501,6 +501,17 @@ def test_a_task_says_when_the_world_is_not_what_it_was_built_on(monkeypatch, bui
         (bill["customer_id"],),
     )
     assert tasks.differs_at_the_start(database, bill) == ["last_bill_differs"]
+    database.execute(
+        "update bills set total_pence = total_pence - 1 where customer_id = ?",
+        (bill["customer_id"],),
+    )
+    database.execute(
+        "insert into bills "
+        "(bill_id, customer_id, bill_date, due_date, total_pence, vat_included_pence, status) "
+        "values ('INV-NEWEST', ?, '2099-01-31', '2099-02-28', ?, 0, 'due')",
+        (bill["customer_id"], bill["amount_pence"]),
+    )
+    assert tasks.differs_at_the_start(database, bill) == ["last_bill_differs"]
     down = next(t for t in built.values() if t["kind"] == "outage" and t["outage"])
     database.execute(
         "update outages set resolved_at = started_at where postcode_district = ?",
@@ -535,11 +546,12 @@ def test_a_task_says_when_the_world_is_not_what_it_was_built_on(monkeypatch, bui
     # A change the customer has since answered still numbers the next confirmation.
     database.execute("update pending_actions set status = 'declined' where token = 'tok-x'")
     assert tasks.differs_at_the_start(database, wrong) == left
-    # A task starts with its customer's count of failed checks cleared, so the count an
-    # earlier task of the same customer left is not a difference.
+    # A task starts with its customer's count of failed checks cleared, and the count an
+    # earlier chat left is read before it is cleared, so it is a difference.
     database.execute("update sessions set failed_attempts = 3 where token = 'tok-x'")
     row = play(monkeypatch, wrong, world, [reply("I can't help with that.")])
-    assert row["differed_at_the_start"] == left
+    assert row["differed_at_the_start"] == ["failed_identity_checks", *left]
+    assert tasks.differs_at_the_start(database, wrong) == left
     # A ticket raised or a connection refreshed needs no yes from the customer, so the
     # tool log is where an earlier chat's shows. A call the API refused left nothing.
     lost_who = lost["customer_id"]

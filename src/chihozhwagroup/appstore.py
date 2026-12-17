@@ -107,7 +107,7 @@ steps = sa.Table(
         index=True,
     ),
     sa.Column("step", sa.Integer, nullable=False),
-    sa.Column("kind", sa.Text, nullable=False),  # model, search, tool, identity, hand_off
+    sa.Column("kind", sa.Text, nullable=False),  # model, search, tool, identity, hand_off, check
     sa.Column("request", JSONB, nullable=False),
     sa.Column("response", JSONB, nullable=False),
     sa.Column("status", sa.Text, nullable=False),

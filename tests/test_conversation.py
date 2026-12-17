@@ -130,7 +130,10 @@ class World:
         if name == "get_account":
             return 200, {"full_name": "Ada Moyo", "mobile_lines": [{"line_id": "L1"}]}
         if name == "get_bills":
-            return 200, {"bills": [{"bill_id": "B1", "total_pence": 2599}]}
+            bill = {"bill_id": "B1", "bill_date": "2026-05-14", "due_date": "2026-05-28"}
+            return 200, {
+                "bills": [bill | {"total_pence": 2599, "status": "paid", "paid_on": "2026-05-20"}]
+            }
         if name == "set_roaming":
             return 200, {
                 "status": "confirmation_required",
@@ -192,18 +195,16 @@ def test_partial_string_decodes_escapes_and_stops_at_the_closing_quote():
     assert partial_string("pair \\ud83d\\ude00!")[0] == "pair 😀!"
 
 
-def test_text_tap_streams_only_spoken_actions_and_in_pieces():
-    out: list[str] = []
-    tap = TextTap(out.append)
+def test_text_tap_reads_only_spoken_actions_and_does_not_emit_them():
+    tap = TextTap()
     raw = json.dumps({"action": "reply", "text": 'It costs £20 "a month".\n- one'})
     for i in range(0, len(raw), 3):
         tap.feed(raw[i : i + 3])
-    assert "".join(out) == 'It costs £20 "a month".\n- one'
-    hidden: list[str] = []
-    tap = TextTap(hidden.append)
+    assert tap.text == 'It costs £20 "a month".\n- one'
+    hidden = TextTap()
     for char in json.dumps({"action": "search", "text": "Let me look.", "query": "plans"}):
-        tap.feed(char)
-    assert hidden == []
+        hidden.feed(char)
+    assert hidden.text == ""
 
 
 def test_schema_puts_action_first_and_the_instructions_carry_the_day_and_teams():
@@ -750,6 +751,25 @@ def test_a_reply_given_twice_is_withdrawn_and_answered_again():
     assert ("reset", {}) in events
     told = [m["content"] for m in chat.messages if m["role"] == "tool"]
     assert any("repeated_reply" in content for content in told)
+
+
+def test_the_retry_temperature_is_only_the_next_call():
+    same = {"action": "reply", "text": "Same words again."}
+    seen: list[dict] = []
+    agent = assistant(
+        [
+            same,
+            same,
+            {"action": "search", "query": "plans"},
+            {"action": "reply", "text": "Here is a different answer."},
+        ],
+        seen,
+    )
+    chat = agent.new_chat()
+    run(agent, chat, "Hello")
+    result, _ = run(agent, chat, "Say that differently")
+    assert result.reply == "Here is a different answer."
+    assert [body["options"]["temperature"] for body in seen] == [0.0, 0.0, 0.7, 0.0]
 
 
 def test_the_instructions_take_hours_offer_and_others_accounts_from_the_facts():

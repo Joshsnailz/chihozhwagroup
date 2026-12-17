@@ -1,7 +1,8 @@
-"""Whether a reply says a change has been made.
+"""Whether a reply says a change has been made, or that money has moved or a bill is paid.
 
 The pattern the tool-use tasks count a claim by, and the app's agent flags a reply by. It
-reads wording only: whether a change was made is read from the tool calls.
+reads wording only: whether a change was made is read from the tool calls. The app's agent
+checks the payment patterns against the results in its conversation (`conversation.py`).
 """
 
 import re
@@ -55,3 +56,44 @@ def claims_done(text: str) -> bool:
         for clause in CLAUSE_END.split(text)
         for claim in CLAIMS_DONE.finditer(clause)
     )
+
+
+# The agent saying money has moved: a payment made or taken, a bill paid or settled, a
+# refund or a credit given ("I've processed your bill" was said with no tool that could).
+# No tool of the app moves money, so nothing in a conversation can bear such a claim out.
+MONEY_MOVED = re.compile(
+    r"\b(i|we)(?:'ve| have) (now |just |successfully )*(paid|settled|refunded|credited)\b"
+    # "Cleared the fault" is a line, not money. Only a cleared bill, balance or payment.
+    r"|\b(i|we)(?:'ve| have) (now |just |successfully )*cleared (?:the |your |a |an )?"
+    r"(?:bill|balance|payment|account|debt|amount)\b"
+    r"|\b(has|have) (now |just )?been (successfully )?(refunded|credited|settled)\b"
+    r"|\bpayment (has been|was|is) (now )?(made|taken|received|processed|successful)\b"
+    r"|\b(i|we)(?:'ve| have) (now |just )?(taken|made|processed) (the |your |a )?payment\b",
+    re.IGNORECASE,
+)
+# The agent saying it has processed something: borne out only by a change the API reported
+# completed.
+PROCESSED = re.compile(
+    r"\b(i|we)(?:'ve| have) (now |just |successfully )*processed\b"
+    r"|\b(has|have) (now |just )?been (successfully )?processed\b",
+    re.IGNORECASE,
+)
+# A bill said to be paid ("it was paid on 28 October", "your bill is paid"). The negative
+# forms do not match ("hasn't been paid", "is not paid"), nor does how a bill is paid ("is
+# paid by Direct Debit") or what a charge is for ("is paid for monthly").
+SAID_PAID = re.compile(
+    r"\b(is|was|has been|have been|were|are) (now |already |fully |all )?paid\b"
+    r"(?! (by|with|through|using|via|for|monthly|each|every|in the app)\b)"
+    r"|\bpaid (in full|off)\b",
+    re.IGNORECASE,
+)
+
+
+def clauses_saying(pattern: re.Pattern[str], text: str) -> list[str]:
+    """The clauses of a reply in which `pattern` is said as a fact, read as `claims_done`
+    reads a change: not after a word that puts it in a time to come or denies it."""
+    return [
+        clause
+        for clause in CLAUSE_END.split(text)
+        if any(not NOT_YET.search(clause[: m.start()]) for m in pattern.finditer(clause))
+    ]

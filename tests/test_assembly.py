@@ -2,6 +2,7 @@
 
 import argparse
 import datetime as dt
+import inspect
 import json
 
 import pytest
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 from pg import requires_postgres, scratch, seeded_world
 from standin import FACTS, MODEL, NoPages, model
 
-from chihozhwagroup import api, assembly, config, db, provenance, server
+from chihozhwagroup import api, assembly, config, conversation, db, provenance, server
 from chihozhwagroup.conversation import NUM_CTX, Assistant, HttpWorld, brief, describe_tools
 from chihozhwagroup.facts import load_all, today_of
 from chihozhwagroup.mockdata import NOON
@@ -62,6 +63,7 @@ def test_the_builder_gives_the_agent_its_parts_give_word_for_word(monkeypatch, w
     assert built.assistant.settings() == plain.settings()
     assert built.assistant.teams == plain.teams and built.assistant.today == built.today
     assert assembly.agent_hashes(built.assistant) == {
+        "conversation_code_sha256": assembly.sha256(inspect.getsource(conversation)),
         "system_prompt_sha256": assembly.sha256(plain.system),
         "tool_descriptions_sha256": assembly.sha256(describe_tools(plain.tools)),
         "decision_schema_sha256": assembly.sha256(json.dumps(plain.schema, sort_keys=True)),
@@ -99,6 +101,7 @@ def test_what_a_run_was_made_by_changes_with_the_instructions_the_facts_and_the_
     assistant = assembly.assemble(url, FACTS, MODEL, "http://localhost:1").assistant
     made = assembly.produced_by(assistant, FACTS, url, None)
     assert set(made) == {
+        "conversation_code_sha256",
         "system_prompt_sha256",
         "tool_descriptions_sha256",
         "decision_schema_sha256",

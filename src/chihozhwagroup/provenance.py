@@ -67,7 +67,19 @@ def environment(base_url: str, models: dict[str, str]) -> dict[str, Any]:
         },
         "packages": {
             name: importlib.metadata.version(name)
-            for name in ("httpx", "bm25s", "numpy", "onnxruntime", "tokenizers")
+            for name in (
+                "httpx",
+                "bm25s",
+                "numpy",
+                "onnxruntime",
+                "tokenizers",
+                # The app's customer API and its database: the support app's runs go
+                # through them.
+                "fastapi",
+                "pydantic",
+                "sqlalchemy",
+                "psycopg",
+            )
         },
     }
 
@@ -160,6 +172,7 @@ def record(
     rows_already: int = 0,
     name: str = "run.json",
     base_url: str | None = None,
+    more_environment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Write the run's record, or check it against the one already there.
 
@@ -172,6 +185,9 @@ def record(
     split, a second wording file). The record cannot tell the two apart, so the message
     names both. A run started on earlier code is resumed from the commit it was started
     at, where the record still matches.
+
+    `more_environment` is added to what `environment` records, such as the version of the
+    database server a run used.
     """
     made: dict[str, Any] = {
         "models": models,
@@ -231,7 +247,7 @@ def record(
     # resumed after an upgrade shows both.
     setups = list(earlier.get("environments", [])) if file.exists() else []
     if base_url:
-        now = environment(base_url, models)
+        now = environment(base_url, models) | (more_environment or {})
         if now not in setups:
             setups.append(now)
     if setups:

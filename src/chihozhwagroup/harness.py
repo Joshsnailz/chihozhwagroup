@@ -407,7 +407,9 @@ WORLD_NOTE = (
 )
 UNLOCKED_FIRST = (
     "Failed identity checks are counted against a customer across chats, so the run "
-    "clears its customer's count before each row; the app does not do this for a customer."
+    "clears its customer's count before each row; the app does not do this for a customer. "
+    "The count is read before it is cleared, so a row whose customer had one counted says "
+    "so in differed_at_the_start."
 )
 MESSAGE_LIMIT = (
     "The app's server refuses a customer's message of more than 2,000 characters. The run "
@@ -432,8 +434,9 @@ def record(
 ) -> dict[str, Any]:
     """Write the run's record, or stop a resume whose record no longer fits.
 
-    The record holds the commit, the model's digest, the server's version, the agent's
-    own settings, and the hashes of what decides its replies: the instructions, the tools
+    The record holds the commit, the model's digest, the versions of Ollama, PostgreSQL
+    and the libraries the app runs on, the agent's own settings (the retry temperature
+    among them), and the hashes of what decides its replies: the instructions, the tools
     as the model is shown them, the decision schema, the documents the run's database
     holds, and (as inputs) the facts and the reranker. A run resumed after any of them
     changed stops here. `hashes` gives the hashes of a run that changes the agent it was
@@ -463,4 +466,15 @@ def record(
         | produced
         | settings,
         base_url=args.base_url,
+        more_environment={"postgresql": server_version(url)},
     )
+
+
+def server_version(url: str) -> str:
+    """The version of the PostgreSQL server holding the run's database."""
+    engine = db.make_engine(url)
+    try:
+        with engine.connect() as connection:
+            return str(connection.exec_driver_sql("show server_version").scalar())
+    finally:
+        engine.dispose()

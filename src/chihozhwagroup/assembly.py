@@ -14,6 +14,7 @@ that is resumed after any of them changed is stopped.
 
 import datetime as dt
 import hashlib
+import inspect
 import json
 import secrets
 from dataclasses import dataclass
@@ -23,7 +24,7 @@ from typing import Any
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
-from chihozhwagroup import api, db, provenance
+from chihozhwagroup import api, conversation, db, provenance
 from chihozhwagroup.conversation import NUM_CTX, Assistant, HttpWorld, brief, describe_tools
 from chihozhwagroup.facts import load_all, today_of
 from chihozhwagroup.mockdata import NOON
@@ -114,8 +115,11 @@ def document_hashes(url: str) -> dict[str, str]:
 
 def agent_hashes(assistant: Assistant) -> dict[str, str]:
     """Hashes of the three texts the model is held by: the instructions, the tools as it is
-    shown them, and the schema of a decision."""
+    shown them, and the schema of a decision; and of the code that writes the rest of what
+    the model and the customer are shown (tool results put in words, the identity
+    questions, withdrawn replies and the code's own replies), which no text hash covers."""
     return {
+        "conversation_code_sha256": sha256(inspect.getsource(conversation)),
         "system_prompt_sha256": sha256(assistant.system),
         "tool_descriptions_sha256": sha256(describe_tools(assistant.tools)),
         "decision_schema_sha256": sha256(json.dumps(assistant.schema, sort_keys=True)),

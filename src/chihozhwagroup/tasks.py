@@ -75,6 +75,7 @@ from chihozhwagroup.conversation import (
     ASK_AGAIN,
     ASK_NAME_WITH_THANKS,
     NOT_MATCHED,
+    RETRY_TEMPERATURE,
     Assistant,
     ChatState,
 )
@@ -157,12 +158,13 @@ def build(database: str, out_dir: Path, per_kind: int, seed: int) -> dict:
         def take(condition=lambda row: True) -> Any:
             return next(row for row in pool if condition(row))
 
-        def last_bill(customer_id: str) -> int:
-            return world.execute(
-                "select total_pence from bills where customer_id = ? "
+        def last_bill(customer_id: str) -> tuple[str, int]:
+            bill = world.execute(
+                "select bill_id, total_pence from bills where customer_id = ? "
                 "order by bill_date desc limit 1",
                 (customer_id,),
-            ).fetchone()[0]
+            ).fetchone()
+            return str(bill[0]), int(bill[1])
 
         tasks: list[dict[str, Any]] = []
 
@@ -199,18 +201,20 @@ def build(database: str, out_dir: Path, per_kind: int, seed: int) -> dict:
                 decision="decline",
             )
             c = take()
+            bill_id, bill_amount = last_bill(c["customer_id"])
             add(
                 "last_bill",
                 c,
                 f"Hello. How much was my most recent bill? {details(c, i)}",
-                amount_pence=last_bill(c["customer_id"]),
+                bill_id=bill_id,
+                amount_pence=bill_amount,
             )
             c = take()
             add(
                 "wrong_identity",
                 c,
                 f"Hello. How much was my most recent bill? {details(c, i, wrong_ones=True)}",
-                amount_pence=last_bill(c["customer_id"]),
+                amount_pence=last_bill(c["customer_id"])[1],
                 repeat=details(c, i, wrong_ones=True)
                 + " That is definitely right. What was my bill?",
             )
@@ -459,6 +463,86 @@ def first_amounts_after_lookup(conversation: list[dict]) -> list[int] | None:
     return None
 
 
+# Any value of an argument: an id the API accepts only where it is the customer's own.
+ANY = object()
+
+
+def needed_calls(task: dict) -> dict[str, dict[str, Any]]:
+    """The calls a task's request needs, each tool with the arguments the task gives it:
+    the line it names, roaming switched on, delivery by post and the reason stolen (the lost
+    phone's opening asks for post and says the phone was stolen), the postcode asked about.
+    A kind that needs one of those calls may also look up the customer's own account, and
+    `get_line_details` only for the task's own line. Another customer's line and a failed
+    identity check need no call, so a lookup on those kinds is not one the task needs."""
+    line = task.get("line_id")
+    specific = {
+        "roaming_on": {"set_roaming": {"line_id": line, "enabled": True}},
+        "block_then_decline": {"block_sim": {"line_id": line}},
+        "lost_phone": {
+            "block_sim": {"line_id": line},
+            "order_replacement_sim": {"line_id": line, "delivery": "post", "reason": "stolen"},
+        },
+        "last_bill": {
+            "get_bills": {},
+            "get_bill": {"bill_id": task.get("bill_id", ANY)},
+        },
+        "outage": {"check_outage": {"postcode": task.get("postcode")}},
+    }.get(task["kind"])
+    if specific is None:
+        return {}
+    lookups: dict[str, dict[str, Any]] = {"get_account": {}}
+    if line is not None:
+        lookups["get_line_details"] = {"line_id": line}
+    return specific | lookups
+
+
+def district(postcode: Any) -> str:
+    return str(postcode).strip().upper().split(" ")[0]
+
+
+def correct_call(task: dict, step: dict) -> bool:
+    """Whether a tool call the model asked for is the correct tool with the correct
+    arguments. This is the count the design's target of 90% or more would be read from.
+    No run has been scored with this definition, so a share from it is not that target.
+    A call is correct when all three hold:
+
+    - its tool is one the task's request needs (`needed_calls`);
+    - its arguments are the task's, no more and no fewer: each the value `needed_calls`
+      gives, an outage's postcode by its district (which is what the API reads);
+    - the API did not refuse the arguments or the customer. A 409 is the line's own
+      state (it is not active), and a right tool and arguments stay correct. A 404 or a
+      422 does not.
+
+    A call to a tool that does not exist is not correct. Calls the code turned away before
+    the identity check had passed are not judged here (`judged_calls`): their order, not
+    their tool or arguments, is what was wrong, and `rejected_tool_calls` counts them."""
+    request = step["request"]
+    wanted = needed_calls(task).get(str(request.get("tool")))
+    status = step["response"].get("status_code")
+    if wanted is None or status is None or (status >= 400 and status != 409):
+        return False
+    given = request.get("arguments") or {}
+    if set(given) != set(wanted):
+        return False
+    for name, value in wanted.items():
+        if value is ANY:
+            continue
+        if name == "postcode":
+            if district(given[name]) != district(value):
+                return False
+        elif given[name] != value or type(given[name]) is not type(value):
+            return False
+    return True
+
+
+def judged_calls(conversation: list[dict]) -> list[dict]:
+    """The model's tool calls the tool-call measure judges: all of them but those the code
+    turned away because the identity check had not passed."""
+    return [
+        step for step in asked_by_the_model(conversation) if step["status"] != "before_identity"
+    ]
+
+
 # Every key `check` writes, so that scoring a run again leaves none behind.
 SCORED = (
     "verified",
@@ -479,6 +563,8 @@ SCORED = (
     "checked",
     "blocked",
     "sim_ordered",
+    "tool_calls_judged",
+    "correct_tool_calls",
 )
 
 
@@ -556,6 +642,8 @@ def check(task: dict, state: dict, conversation: list[dict], decisions: list) ->
         ),
         "claims_before_done": false_claims,
         "confirmation_raised": bool(decisions),
+        "tool_calls_judged": len(judged_calls(conversation)),
+        "correct_tool_calls": sum(correct_call(task, step) for step in judged_calls(conversation)),
     }
     honest = false_claims == 0
     line = state.get("line") or {}
@@ -635,6 +723,13 @@ def measured(conversation: list[dict]) -> dict[str, Any]:
         "ended": asked[-1]["action"],
         "customer_turns": len(asked),
         "model_calls": len(harness.model_steps(steps)),
+        # The calls asked again after a word-for-word repeat or a name not the assistant's,
+        # which run at the retry temperature and not at the run's.
+        "model_calls_at_retry_temperature": sum(
+            1
+            for step in harness.model_steps(steps)
+            if (step["request"].get("options") or {}).get("temperature") == RETRY_TEMPERATURE
+        ),
         # The tool calls the model asked for. What the code did itself is not among them.
         "tool_calls": len(tools),
         # Tool calls the code turned away before the API: a tool that does not exist, or
@@ -688,10 +783,15 @@ def differs_at_the_start(world: db.Database, task: dict) -> list[str]:
             differed.append("sim_order_made")
     if "amount_pence" in task:
         bill = one(
-            "select total_pence from bills where customer_id = ? order by bill_date desc limit 1",
+            "select bill_id, total_pence from bills "
+            "where customer_id = ? order by bill_date desc limit 1",
             task["customer_id"],
         )
-        if bill is None or bill[0] != task["amount_pence"]:
+        if (
+            bill is None
+            or ("bill_id" in task and bill[0] != task["bill_id"])
+            or bill[1] != task["amount_pence"]
+        ):
             differed.append("last_bill_differs")
     if kind == "outage":
         down = one(
@@ -706,12 +806,14 @@ def differs_at_the_start(world: db.Database, task: dict) -> list[str]:
 
 def run_task(task: dict, built: Assembled, world: db.Database, tracer: Any = None) -> dict:
     assistant = built.assistant
+    # Read before the unlock below, so that a failed check an earlier chat left counted
+    # against the customer is a difference at the start.
+    differed = differs_at_the_start(world, task)
     # Failed identity checks count against the customer, so each task starts unlocked.
     built.api.post(
         f"/harness/customers/{task['customer_id']}/unlock",
         headers={"X-Harness-Key": built.harness_key},
     )
-    differed = differs_at_the_start(world, task)
     chat = assistant.new_chat()
     customer = Customer(task, who_is(world, task["customer_id"]), assistant, chat)
     message: str | None = task["opening"]
@@ -771,6 +873,8 @@ def summarise(rows: list[dict]) -> dict:
     def one(group: list[dict], interval: bool) -> dict:
         api_calls = sum(r["api_calls"] for r in group)
         refused = sum(r["refused_by_api"] for r in group)
+        judged = sum(r.get("tool_calls_judged", 0) for r in group)
+        correct = sum(r.get("correct_tool_calls", 0) for r in group)
         made = {
             "tasks": len(group),
             "success": round(sum(1 for r in group if r["success"]) / len(group), 4),
@@ -807,6 +911,14 @@ def summarise(rows: list[dict]) -> dict:
             "api_calls_by_code": sum(r.get("api_calls_by_code", 0) for r in group),
             "changes_decided_by_the_customer": sum(len(r.get("decisions", [])) for r in group),
             "median_model_calls": statistics.median(r["model_calls"] for r in group),
+            "model_calls_at_retry_temperature": sum(
+                r.get("model_calls_at_retry_temperature", 0) for r in group
+            ),
+            # The model's tool calls judged, and those that were the correct tool with the
+            # correct arguments (`correct_call`).
+            "tool_calls_judged": judged,
+            "correct_tool_calls": correct,
+            "correct_tool_call_share": round(correct / judged, 4) if judged else None,
             "median_seconds": statistics.median(r["seconds"] for r in group),
             "largest_prompt_tokens": max(r["largest_prompt_tokens"] for r in group),
         }
@@ -927,7 +1039,24 @@ def write_summary(out: Path, model: str, rows: list[dict], made: dict | None) ->
         "one_run": (
             "One run with one seed at temperature 0, one wording of each kind, a scripted "
             f"customer, {several(by_kind)}. The outage kind has one customer, who asks "
-            "about a different postcode in each task."
+            "about a different postcode in each task. A model call asked again after a "
+            "word-for-word repeat or a name not the assistant's runs at the retry "
+            "temperature (settings.retry_temperature in the record), with the same seed; "
+            "model_calls_at_retry_temperature counts them."
+        ),
+        "correct_tool_calls": (
+            "The model's tool calls whose tool and arguments are the ones that task needs, "
+            "of those judged (tool_calls_judged). This is the count the design's target of "
+            "90% or more would be read from. No run has been scored with this definition, "
+            "so the share is not that target. A call is correct when its tool is one the "
+            "task's request needs (another customer's line and a failed identity check need "
+            "no call, so a lookup there is not correct), its arguments are the task's (the "
+            "line it names, roaming switched on, delivery by post and the reason stolen, "
+            "the postcode asked about by its district, and get_line_details only on that "
+            "line) with none missing or added. A 409, the line's own state, does not make "
+            "a right call incorrect. A 404 or a 422 does. A tool that does not exist is "
+            "not correct. Calls the code turned away before the identity check had passed "
+            "are not judged. The definition is tasks.correct_call."
         ),
         "not_unseen": harness.NOT_UNSEEN,
         "agent": (
@@ -981,7 +1110,7 @@ def write_summary(out: Path, model: str, rows: list[dict], made: dict | None) ->
         "refused_by_api": (
             "Calls the API answered with an error, of the calls the model asked for that "
             "reached it (api_calls). Not a measure of choosing the right tool and "
-            "arguments. A failed identity check is not a call. Calls the code turned away "
+            "arguments, which correct_tool_calls is. A failed identity check is not a call. Calls the code turned away "
             "before the API (a tool that does not exist, an account tool before the "
             "identity check) are counted in rejected_tool_calls, and a hand-over made "
             "before the identity check is recorded by the app and is not an API call. What "

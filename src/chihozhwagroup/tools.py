@@ -44,6 +44,10 @@ class ToolSpec(BaseModel):
     parameters: dict[str, Any] = Field(
         default_factory=lambda: {"type": "object", "properties": {}, "required": []}
     )
+    # Whether a call changes the customer's data: a change to the service, made on the
+    # customer's yes, or a record written (a ticket, a network refresh, a hand-over). Not
+    # part of what the model is shown.
+    changes_data: bool = False
 
     @classmethod
     def from_openai(cls, tool: dict[str, Any]) -> Self:
