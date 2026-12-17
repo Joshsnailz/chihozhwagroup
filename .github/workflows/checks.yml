@@ -1,4 +1,7 @@
 # The fast tier: everything that needs no model. It runs on every push and pull request.
+# PostgreSQL is a service of the job, at the major version of the development machine's
+# server and with its locale (C, UTF-8), so that text sorts the same in both. Its password
+# is for this job's container alone and guards nothing.
 # The slow tier (the smoke questions against a local model, then scripts/check_gate.py)
 # needs Ollama and about 8 GB of memory, so it is run on the development machine.
 name: checks
@@ -11,24 +14,53 @@ jobs:
   fast:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: chihozhwa
+          POSTGRES_PASSWORD: checks-only
+          POSTGRES_DB: chihozhwa_test
+          POSTGRES_INITDB_ARGS: --encoding=UTF8 --locale=C
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready --username chihozhwa --dbname chihozhwa_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      # The tests connect through this database and make their scratch databases beside it.
+      CHIHOZHWA_TEST_DATABASE_URL: postgresql+psycopg://chihozhwa:checks-only@localhost:5432/chihozhwa_test
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
       - name: System libraries
         run: sudo apt-get update && sudo apt-get install -y libportaudio2
       - name: Install
-        run: uv sync --locked
+        run: uv sync --locked --all-groups
       - name: Lint
         run: uv run ruff check . && uv run ruff format --check .
       - name: Types
         run: uv run mypy src
+      # Without a server the tests that need a database would be skipped, not failed. This
+      # step fails instead, and makes the database the last step seeds.
+      - name: The database server answers
+        run: >-
+          uv run python -c "import os; from chihozhwagroup import db;
+          db.create_database(os.environ['CHIHOZHWA_TEST_DATABASE_URL'], 'chihozhwa')"
+      # -rs prints each skipped test with its reason, so a database test that did not run
+      # shows in the log.
       - name: Tests that need no model
-        run: uv run pytest -m "not live"
+        run: uv run pytest -m "not live" -rs
       - name: The data builds from the facts
+        env:
+          CHIHOZHWA_DATABASE_URL: postgresql+psycopg://chihozhwa:checks-only@localhost:5432/chihozhwa
         run: |
-          uv run python -m chihozhwagroup.mockdata --out data/mock
+          uv run python -m chihozhwagroup.mockdata
+          uv run python -m chihozhwagroup.seed
           uv run python -m chihozhwagroup.kb --out data/kb
           uv run python -m chihozhwagroup.questions --out data/questions
           uv run python scripts/check_question_sets.py

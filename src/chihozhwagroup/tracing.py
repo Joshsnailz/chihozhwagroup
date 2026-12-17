@@ -17,13 +17,15 @@ into another form (a date as "the 24th of July").
 import datetime as dt
 import json
 import re
-import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from opentelemetry import trace
 from opentelemetry.sdk.trace import Event, ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
+
+from chihozhwagroup.db import Database
 
 REDACTED = "[redacted]"
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -58,18 +60,32 @@ class Redactor:
         ]
         self._pattern = re.compile(r"(?<!\w)(?:" + "|".join(parts) + r")(?!\w)", re.IGNORECASE)
 
-    def add_customer(self, db: sqlite3.Connection, customer_id: str) -> None:
-        name, born, email, postcode = db.execute(
+    def add_customer(self, world: Database, customer_id: str) -> None:
+        customer = world.execute(
             "select full_name, date_of_birth, email, billing_postcode from customers "
             "where customer_id = ?",
             (customer_id,),
         ).fetchone()
         numbers = [
-            row[0]
-            for row in db.execute(
+            row["phone_number"]
+            for row in world.execute(
                 "select phone_number from mobile_lines where customer_id = ?", (customer_id,)
             )
         ]
+        self.add_details(
+            customer["full_name"],
+            customer["date_of_birth"],
+            customer["email"],
+            customer["billing_postcode"],
+            numbers,
+        )
+
+    def add_details(
+        self, name: str, born: str, email: str, postcode: str, numbers: Sequence[str]
+    ) -> None:
+        """One customer's details, in the forms they are looked for. A caller that holds the
+        details and no database fills the redactor through this, so it removes what
+        `add_customer` removes."""
         name_parts = [part for part in name.split() if part.lower().strip(".") not in TITLES]
         compact = postcode.replace(" ", "")
         self.add(
@@ -184,3 +200,58 @@ def provider(
             )
         )
     return made
+
+
+# What a span keeps of a tool's answer or a search's pages, in characters.
+SHOWN = 2000
+
+
+def record_turn(
+    tracer: trace.Tracer, turn: dict[str, Any], started_ns: int, ended_ns: int, name: str = "turn"
+) -> None:
+    """Spans for one finished turn of the app's agent, as a run's row keeps it
+    (`harness.turn_row`): the turn, and inside it one span for each step it kept (a model
+    call, a search, a tool call, a step of the identity check, a hand-over). The
+    customer's own yes or no to a change is recorded the same way, under its own name.
+
+    The agent keeps how long each step took and not when it began, so the steps are laid
+    end to end from the start of the turn. A step's span is as long as the step; where it
+    sits inside the turn is not measured.
+    """
+
+    def shown(value: object) -> str:
+        return json.dumps(value, ensure_ascii=False)[:SHOWN]
+
+    whole = tracer.start_span(name, start_time=started_ns)
+    whole.set_attribute("input", str(turn.get("customer") or ""))
+    whole.set_attribute("output", str(turn.get("agent") or ""))
+    whole.set_attribute("ended", str(turn.get("action") or ""))
+    whole.set_attribute("decision", str(turn.get("decision") or ""))
+    inside = trace.set_span_in_context(whole)
+    at = started_ns
+    for step in turn["steps"]:
+        request, response = step["request"], step["response"]
+        span = tracer.start_span(step["kind"], context=inside, start_time=at)
+        span.set_attribute("status", str(step["status"]))
+        if step["kind"] == "model":
+            span.set_attribute("prompt_tokens", int(response.get("prompt_tokens") or 0))
+            span.set_attribute("output_tokens", int(response.get("output_tokens") or 0))
+            span.set_attribute("output", str(response.get("content") or ""))
+            if response.get("purpose"):
+                span.set_attribute("purpose", str(response["purpose"]))
+        elif step["kind"] == "tool":
+            span.set_attribute("tool.name", str(request.get("tool") or ""))
+            span.set_attribute("arguments", shown(request.get("arguments", request)))
+            span.set_attribute("http_status", int(response.get("status_code") or 0))
+            span.set_attribute("result", shown(response.get("body")))
+        elif step["kind"] == "search":
+            span.set_attribute("query", str(request.get("query") or ""))
+            span.set_attribute(
+                "documents", [str(document["path"]) for document in response.get("documents", [])]
+            )
+        else:
+            span.set_attribute("request", shown(request))
+            span.set_attribute("result", shown(response))
+        at += int(step["ms"]) * 1_000_000
+        span.end(end_time=at)
+    whole.end(end_time=max(ended_ns, at))

@@ -36,6 +36,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
+from chihozhwagroup.config import data_path
 from chihozhwagroup.facts import DESCRIPTIVE_FIELDS, Entity, Facts, load_all
 from chihozhwagroup.mockdata import facts_hash, value_on
 
@@ -92,10 +93,12 @@ def label(field_name: str) -> str:
     if name in LABELS:
         return LABELS[name]
     for suffix in ("_pence", "_percent", "_gb", "_mbps", "_hour", *UNITS):
-        if name.endswith(suffix):
+        # `free_moves_per_12_months` is a count in a period: the period stays in the label.
+        if name.endswith(suffix) and not (suffix in UNITS and "_per_" in name):
             name = name.removesuffix(suffix)
             break
-    return name.replace("_", " ")
+    # `amount_pence_per_day` is shown as money, so its label is "amount per day".
+    return name.replace("pence_per_", "per_").replace("_", " ")
 
 
 @dataclass
@@ -290,7 +293,8 @@ class Site:
         if last == "actioned_by":
             return ACTORS[value]
         if isinstance(value, int):
-            if last.endswith("_pence"):
+            # A price is named `..._pence`, or `pence_per_...` when it is a rate.
+            if last.endswith("_pence") or "pence_per_" in last:
                 return money(value)
             if last.endswith("_percent"):
                 return f"{value}%"
@@ -835,8 +839,8 @@ def build(facts_dir: Path, out_dir: Path, seed: int = DEFAULT_SEED) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--facts", type=Path, default=Path("facts"))
-    parser.add_argument("--out", type=Path, default=Path("data/kb"))
+    parser.add_argument("--facts", type=data_path, default="facts")
+    parser.add_argument("--out", type=data_path, default="data/kb")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     args = parser.parse_args()
     print(json.dumps(build(args.facts, args.out, args.seed), indent=2))

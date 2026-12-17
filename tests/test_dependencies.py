@@ -5,23 +5,36 @@ relies on. Run with: uv run pytest tests/test_dependencies.py
 """
 
 import json
-import sqlite3
 import subprocess
 import sys
 
 import pytest
+from pg import empty_database, requires_postgres
 
 
 def test_python_version():
     assert sys.version_info[:2] == (3, 14)
 
 
-def test_sqlite_json_and_fts5():
-    con = sqlite3.connect(":memory:")
-    con.execute("create virtual table docs using fts5(body)")
-    con.execute("insert into docs values ('fibre broadband outage')")
-    assert con.execute("select count(*) from docs where docs match 'outage'").fetchone() == (1,)
-    assert con.execute("""select json_extract('{"a": 2}', '$.a')""").fetchone() == (2,)
+@requires_postgres
+def test_psycopg_copies_rows_in_and_reads_jsonb():
+    import sqlalchemy as sa
+
+    from chihozhwagroup.db import drop_database
+
+    url = empty_database()
+    engine = sa.create_engine(url, poolclass=sa.NullPool)
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("create table docs (id integer primary key, body jsonb)")
+            raw = connection.connection.driver_connection
+            with raw.cursor() as cursor, cursor.copy("copy docs from stdin") as copy:
+                copy.write_row((1, '{"a": 2}'))
+            found = connection.exec_driver_sql("select body -> 'a', body from docs").one()
+        assert tuple(found) == (2, {"a": 2})
+    finally:
+        engine.dispose()
+        drop_database(url)
 
 
 def test_numpy_exact_search():
@@ -190,6 +203,23 @@ def test_ir_measures_recall_and_ndcg():
     assert 0 < scores[nDCG @ 5] < 1
 
 
+def test_matplotlib_draws_a_png_with_no_display():
+    import io
+
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.font_manager import findfont
+
+    # The typeface that comes with the library, so a figure does not depend on the machine.
+    assert "DejaVuSans" in findfont("DejaVu Sans", fallback_to_default=False)
+    fig = Figure(figsize=(2, 1), dpi=100)
+    FigureCanvasAgg(fig)
+    fig.add_subplot().plot([0, 1], [0, 1])
+    held = io.BytesIO()
+    fig.savefig(held, format="png", metadata={"Software": None})
+    assert held.getvalue().startswith(b"\x89PNG") and b"Software" not in held.getvalue()
+
+
 def test_duckdb_reads_jsonl(tmp_path):
     import duckdb
 
@@ -242,7 +272,14 @@ def test_piper_imports():
 
 
 def test_sounddevice_finds_portaudio():
-    import sounddevice
+    try:
+        import sounddevice
+    except Exception as error:
+        # A machine with no sound server (a hosted test runner) loads PortAudio and then
+        # cannot start it. The library was found, which is what this test is about.
+        if type(error).__name__ == "PortAudioError" and "connect to server" in str(error):
+            pytest.skip("PortAudio loaded, but there is no sound server on this machine")
+        raise
 
     assert "PortAudio" in sounddevice.get_portaudio_version()[1]
 

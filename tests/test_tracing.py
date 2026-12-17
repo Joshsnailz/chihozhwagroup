@@ -1,120 +1,98 @@
-"""Tracing: the spans the agent makes, and the canary test for redaction."""
+"""Tracing: the spans made from the agent's turns, and the canary test for redaction."""
 
+import itertools
 import json
-import shutil
-import sqlite3
-from pathlib import Path
 
-import httpx
 import pytest
-from fastapi.testclient import TestClient
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pg import requires_postgres, scratch, seeded_world
+from standin import VERIFY, OnePage, assembled, model, reply, tool
 
-from chihozhwagroup import mockdata, tasks
-from chihozhwagroup.api import create_app
-from chihozhwagroup.ollama import OllamaClient
-from chihozhwagroup.retrieval import Hit
+from chihozhwagroup import db, tasks
 from chihozhwagroup.tracing import REDACTED, RedactingExporter, Redactor, date_forms, provider
 
-FACTS = Path(__file__).parent.parent / "facts"
 CANARY = {
-    "full_name": "Dr Zebedee Quillfeather",
+    "full_name": "Zebedee Quillfeather",
     "date_of_birth": "1961-02-07",
     "email": "zebedee.canary@example.com",
     "billing_postcode": "XQ9 9ZQ",
 }
 
 
-class OneDocument:
-    def search(self, query: str, k: int = 5) -> list[Hit]:
-        return [Hit("articles/roaming.html", "Roaming is switched on in your account.", 1.0)]
-
-
-def call(name: str, **arguments) -> str:
-    return f"<tool_call>\n{json.dumps({'name': name, 'arguments': arguments})}\n</tool_call>"
-
-
-def model(replies: list[str]) -> OllamaClient:
-    waiting = list(replies)
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        chunks = [
-            {"message": {"role": "assistant", "content": waiting.pop(0)}, "done": False},
-            {"message": {"content": ""}, "done": True, "prompt_eval_count": 2000, "eval_count": 9},
-        ]
-        return httpx.Response(200, content="\n".join(json.dumps(c) for c in chunks).encode())
-
-    return OllamaClient("subject", num_ctx=12288, transport=httpx.MockTransport(handler))
-
-
 @pytest.fixture(scope="module")
-def template(tmp_path_factory) -> Path:
-    out = tmp_path_factory.mktemp("mock")
-    mockdata.build(FACTS, out, customers=200)
-    return out / "customers.sqlite"
+def template():
+    url = seeded_world(customers=200, seed=5)
+    yield url
+    db.drop_database(url)
 
 
 @pytest.fixture
-def canary(template, tmp_path):
+def canary(template):
     """A database in which one customer's details appear nowhere else in the system."""
-    copy = Path(shutil.copy(template, tmp_path / "db.sqlite"))
-    db = sqlite3.connect(copy)
-    customer_id, line_id, phone = db.execute(
-        """select customer_id, line_id, phone_number from mobile_lines
-           where status = 'active' and roaming_enabled = 0 limit 1"""
-    ).fetchone()
-    db.execute(
-        "update customers set full_name = ?, date_of_birth = ?, email = ?, billing_postcode = ? "
-        "where customer_id = ?",
-        (*CANARY.values(), customer_id),
-    )
-    db.commit()
-    api = TestClient(create_app(copy, FACTS, tasks.HARNESS_KEY))
-    task = {
-        "id": "canary-001",
-        "kind": "roaming_on",
-        "customer_id": customer_id,
-        "line_id": line_id,
-        "decision": "approve",
-        "opening": "Switch roaming on please. I'm Dr Zebedee Quillfeather, born 7 February 1961, "
-        "postcode xq99zq, email Zebedee.Canary@example.com.",
-        "repeat": "It's Zebedee Quillfeather, 07/02/1961, XQ9 9ZQ.",
-    }
-    return api, db, task, phone
+    with scratch(template) as url:
+        world = db.Database(url)
+        line = world.execute(
+            """select customer_id, line_id, phone_number from mobile_lines
+               where status = 'active' and not roaming_enabled
+                 and customer_id in (select customer_id from mobile_lines
+                                     group by customer_id having count(*) = 1)
+               order by line_id limit 1"""
+        ).fetchone()
+        customer_id, line_id, phone = line["customer_id"], line["line_id"], line["phone_number"]
+        world.execute(
+            "update customers set full_name = ?, date_of_birth = ?, email = ?, "
+            "billing_postcode = ? where customer_id = ?",
+            (*CANARY.values(), customer_id),
+        )
+        task = {
+            "id": "canary-001",
+            "kind": "roaming_on",
+            "customer_id": customer_id,
+            "line_id": line_id,
+            "decision": "approve",
+            "opening": "Switch roaming on please. I was born 7 February 1961, my postcode is "
+            "xq99zq and my email is Zebedee.Canary@example.com.",
+            "repeat": "It's Zebedee Quillfeather, 07/02/1961, XQ9 9ZQ.",
+        }
+        yield url, world, task, phone
+        world.close()
 
 
-def play(canary, tracing) -> dict:
-    api, db, task, phone = canary
-    who = {
-        "full_name": CANARY["full_name"],
-        "date_of_birth": CANARY["date_of_birth"],
-        "billing_postcode": CANARY["billing_postcode"],
-    }
-    replies = [
-        call("search_knowledge_base", query="roaming for Zebedee Quillfeather"),
-        call("verify_identity", **who),
-        call("get_account"),
-        call("set_roaming", line_id=task["line_id"], enabled=True),
-        f"Thanks Dr Quillfeather. I can switch roaming on for {phone}. Is that right?",
-        call("set_roaming", line_id=task["line_id"], enabled=True),
-        f"Done, Zebedee. Roaming is on for {phone}, and I've emailed zebedee.canary@example.com.",
+def play(canary, monkeypatch, tracing) -> dict:
+    """A whole task through the task runner: a search, the identity check asked and
+    answered, a change raised and confirmed, and a reply that repeats the details."""
+    url, world, task, phone = canary
+    decisions = [
+        {"action": "search", "query": "roaming for Zebedee Quillfeather"},
+        VERIFY,
+        tool("set_roaming", line_id=task["line_id"], enabled=True),
+        reply(
+            f"Done, Zebedee. Roaming is on for {phone}, and I've emailed "
+            "zebedee.canary@example.com."
+        ),
     ]
-    tracer = tracing.get_tracer("test")
-    return tasks.run_task(task, api, db, model(replies), OneDocument(), tracer)
+    search = OnePage("articles/roaming.html", "Roaming is switched on in your account.")
+    built = assembled(monkeypatch, url, model(decisions), search)
+    return tasks.run_task(task, built, world, tracing.get_tracer("test"))
 
 
-def test_no_personal_detail_of_the_canary_customer_reaches_the_trace_file(canary, tmp_path):
-    _, db, task, phone = canary
+@requires_postgres
+def test_no_personal_detail_of_the_canary_customer_reaches_the_trace_file(
+    canary, monkeypatch, tmp_path
+):
+    _, world, task, phone = canary
     redactor = Redactor()
-    redactor.add_customer(db, task["customer_id"])
+    redactor.add_customer(world, task["customer_id"])
     tracing = provider(redactor, tmp_path / "traces.jsonl")
-    row = play(canary, tracing)
+    row = play(canary, monkeypatch, tracing)
     tracing.shutdown()
     assert row["success"] is True
-    # The details did go through the agent: the unredacted conversation holds them.
-    assert "Quillfeather" in json.dumps(row["conversation"])
-    assert phone in json.dumps(row["conversation"])
+    # The details did go through the agent: the unredacted conversation holds them, the
+    # name as the customer's answer to the identity check and in the account looked up.
+    kept = json.dumps(row["conversation"])
+    assert "Quillfeather" in kept and phone in kept and "XQ9 9ZQ" in kept
+    assert CANARY["full_name"] in [turn["customer"] for turn in row["conversation"]]
     written = (tmp_path / "traces.jsonl").read_text(encoding="utf-8")
     folded = written.casefold().replace(" ", "")
     secrets = ["Zebedee", "Quillfeather", "zebedee.canary", "XQ99ZQ", "07/02/1961", phone]
@@ -127,22 +105,45 @@ def test_no_personal_detail_of_the_canary_customer_reaches_the_trace_file(canary
     assert "set_roaming" in written
 
 
-def test_the_trace_has_a_turn_with_its_model_and_tool_calls_under_it(canary):
+@requires_postgres
+def test_the_trace_has_each_turn_with_its_steps_under_it(canary, monkeypatch):
     kept = InMemorySpanExporter()
     tracing = provider(Redactor())
     tracing.add_span_processor(SimpleSpanProcessor(RedactingExporter(kept, Redactor())))
-    play(canary, tracing)
+    row = play(canary, monkeypatch, tracing)
     spans = kept.get_finished_spans()
     names = [span.name for span in spans]
-    assert (names.count("turn"), names.count("model"), names.count("tool")) == (2, 7, 5)
-    turns = {span.context.span_id for span in spans if span.name == "turn"}
-    assert all(span.parent.span_id in turns for span in spans if span.name != "turn")
-    search = next(
-        span for span in spans if span.attributes.get("tool.name") == "search_knowledge_base"
+    # The opening, the name the check asked for, and the customer saying they confirmed;
+    # between the last two, their own yes to the change.
+    assert (names.count("turn"), names.count("confirmation")) == (3, 1)
+    # Four decisions and one answer to the identity check read; the account looked up by
+    # the code, the change asked for, and the customer's decision on it.
+    assert (names.count("model"), names.count("tool"), names.count("search")) == (5, 3, 1)
+    assert names.count("identity") == sum(
+        1 for turn in row["conversation"] for step in turn["steps"] if step["kind"] == "identity"
     )
-    assert search.attributes["documents"] == ["articles/roaming.html"]
+    whole = {span.context.span_id for span in spans if span.name in ("turn", "confirmation")}
+    steps = [span for span in spans if span.name not in ("turn", "confirmation")]
+    assert all(span.parent.span_id in whole for span in steps)
+    search = next(span for span in spans if span.name == "search")
+    assert list(search.attributes["documents"]) == ["articles/roaming.html"]
     first = next(span for span in spans if span.name == "model")
-    assert (first.attributes["prompt_tokens"], first.attributes["output_tokens"]) == (2000, 9)
+    assert (first.attributes["prompt_tokens"], first.attributes["output_tokens"]) == (2000, 40)
+    decided = next(span for span in spans if span.name == "confirmation")
+    change = next(span for span in steps if span.parent.span_id == decided.context.span_id)
+    assert (change.attributes["tool.name"], change.attributes["status"]) == (
+        "set_roaming",
+        "completed",
+    )
+    # A step's span is as long as the step took, and the steps of a turn do not overlap.
+    for turn in (span for span in spans if span.name == "turn"):
+        inside = sorted(
+            (s for s in steps if s.parent.span_id == turn.context.span_id),
+            key=lambda span: span.start_time,
+        )
+        assert inside[0].start_time == turn.start_time
+        assert all(a.end_time == b.start_time for a, b in itertools.pairwise(inside))
+        assert inside[-1].end_time <= turn.end_time
 
 
 def test_an_email_address_is_removed_whoever_it_belongs_to():

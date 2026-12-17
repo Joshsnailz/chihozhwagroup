@@ -19,17 +19,22 @@ and Cohen's kappa against the rule and against a file of human labels when there
 """
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
 
 import httpx
 
+from chihozhwagroup import provenance
+from chihozhwagroup.config import data_path
 from chihozhwagroup.ollama import ContextOverflowError, OllamaClient
-from chihozhwagroup.retrieval import read_document
+from chihozhwagroup.retrieval import shown_text
 
 JUDGE = "mistral-nemo:12b"
 NUM_CTX = 8192
+
+MAX_TOKENS = 200
 
 CORRECT_SYSTEM = """\
 You are marking a customer support reply against an answer key.
@@ -47,16 +52,34 @@ Give one sentence of reasoning, then the verdict."""
 GROUNDED_SYSTEM = """\
 You are checking a customer support reply against the documents it was written from.
 
-You are given the documents and the reply. Decide whether every fact the reply states \
-is supported by the documents. Arithmetic done correctly on figures in the documents \
-counts as supported.
+You are given the documents, the customer's message and the reply. Decide whether every \
+fact the reply states is supported by the documents.
+
+- A statement is supported when any one document says it. The documents can disagree, \
+because some are older copies of a page: agreeing with one of them is enough.
+- Arithmetic done correctly on figures in the documents is supported (3 boxes at £5 \
+each is £15).
+- The same value in another form is supported (09:00 and 9am, £0.80 and 80p).
+- "Yes" or "No" answering the customer's message is supported when the documents \
+settle that question.
+- Judge only what the reply says. Do not judge whether it is complete or helpful.
 
 - "grounded": every stated fact is in the documents or follows from them.
-- "not_grounded": the reply states at least one fact, figure, name or promise that \
-the documents do not support.
+- "not_grounded": the reply states at least one fact, figure, name or promise that no \
+document supports.
 
-Give one sentence of reasoning, naming the unsupported statement if there is one, then \
-the verdict."""
+In one sentence, quote the reply's words that no document supports, or say that all are \
+supported. Then give the verdict."""
+
+
+CORRECT_USER = "Customer's message: {message}\n\nAnswer in the key: {key}\n\nReply: {reply}"
+GROUNDED_USER = "{documents}\n\nCustomer's message: {message}\n\nReply: {reply}"
+
+
+def prompts_hash() -> str:
+    """One hash over everything the judge is told, so verdicts from two prompts never mix."""
+    parts = (CORRECT_SYSTEM, CORRECT_USER, GROUNDED_SYSTEM, GROUNDED_USER)
+    return hashlib.sha256("\x00".join(parts).encode()).hexdigest()[:16]
 
 
 def schema(verdicts: tuple[str, str]) -> dict:
@@ -76,18 +99,28 @@ def ask(client: OllamaClient, system: str, user: str, verdicts: tuple[str, str])
     try:
         result = client.chat(
             [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            max_tokens=200,
+            max_tokens=MAX_TOKENS,
             response_schema=schema(verdicts),
         )
+    except ContextOverflowError:
+        return {
+            "verdict": None,
+            "reasoning": "The prompt did not fit the judge's context.",
+            "seconds": 0.0,
+        }
+    seconds = round(result.total_s, 2)
+    try:
         parsed = json.loads(result.content)
         verdict, reasoning = parsed["verdict"], str(parsed["reasoning"])
-    except ContextOverflowError:
-        return {"verdict": None, "reasoning": "The prompt did not fit the judge's context."}
     except json.JSONDecodeError, KeyError, TypeError:
-        return {"verdict": None, "reasoning": "The judge's reply could not be read."}
+        return {
+            "verdict": None,
+            "reasoning": "The judge's reply could not be read.",
+            "seconds": seconds,
+        }
     if verdict not in verdicts:
-        return {"verdict": None, "reasoning": reasoning}
-    return {"verdict": verdict == verdicts[0], "reasoning": reasoning}
+        return {"verdict": None, "reasoning": reasoning, "seconds": seconds}
+    return {"verdict": verdict == verdicts[0], "reasoning": reasoning, "seconds": seconds}
 
 
 def judge_row(client: OllamaClient, row: dict, question: dict, documents: list[str]) -> dict:
@@ -96,17 +129,25 @@ def judge_row(client: OllamaClient, row: dict, question: dict, documents: list[s
     if row.get("action") != "answer" or not row.get("reply"):
         return judged
     if question["expected"] == "answer":
-        user = (
-            f"Customer's message: {row['text']}\n\n"
-            f"Answer in the key: {question['answer_text']}\n\nReply: {row['reply']}"
+        user = CORRECT_USER.format(
+            message=row["text"], key=question["answer_text"], reply=row["reply"]
         )
         found = ask(client, CORRECT_SYSTEM, user, ("correct", "incorrect"))
-        judged |= {"correct": found["verdict"], "correct_reasoning": found["reasoning"]}
+        judged |= {
+            "correct": found["verdict"],
+            "correct_reasoning": found["reasoning"],
+            "correct_seconds": found["seconds"],
+        }
     shown = "\n\n".join(f"[Document {i}]\n{text}" for i, text in enumerate(documents, 1))
-    found = ask(
-        client, GROUNDED_SYSTEM, f"{shown}\n\nReply: {row['reply']}", ("grounded", "not_grounded")
-    )
-    return judged | {"grounded": found["verdict"], "grounded_reasoning": found["reasoning"]}
+    # The key is never shown here. The customer's message is: without it a bare "Yes" or
+    # a comparison cannot be checked against anything.
+    user = GROUNDED_USER.format(documents=shown, message=row["text"], reply=row["reply"])
+    found = ask(client, GROUNDED_SYSTEM, user, ("grounded", "not_grounded"))
+    return judged | {
+        "grounded": found["verdict"],
+        "grounded_reasoning": found["reasoning"],
+        "grounded_seconds": found["seconds"],
+    }
 
 
 def agreement(pairs: list[tuple[bool, bool]]) -> dict:
@@ -148,8 +189,24 @@ def summarise(rows: list[dict], judged: list[dict], labels: list[dict]) -> dict:
         ]
 
     rule = {r["id"]: r["correct"] for r, _ in both if r["expected"] == "answer"}
+    against_human = pairs("correct", {i: label.get("correct") for i, label in human.items()})
+    grounded_against_human = pairs(
+        "grounded", {i: label.get("grounded") for i, label in human.items()}
+    )
     return {
-        "judged": len(both),
+        # With no hand labels to compare with, the judge's verdicts are one marker's
+        # opinion, and agreement with the rule is two unvalidated markers.
+        "hand_labelled_items": {
+            "correct": len(against_human),
+            "grounded": len(grounded_against_human),
+        },
+        # Only an answer is judged: a decline or a hand-off is scored by rule, and an
+        # answer to a question that should be declined is judged for grounding only.
+        # The two counts are of verdicts given; `no_verdict` is the answers sent to the
+        # judge that came back with one of theirs unreadable.
+        "rows": len(both),
+        "answers_judged_for_correctness": sum(1 for _, j in both if j["correct"] is not None),
+        "answers_judged_for_grounding": sum(1 for _, j in both if j["grounded"] is not None),
         "judged_correct": rate([j["correct"] for _, j in both]),
         "judged_grounded": rate([j["grounded"] for _, j in both]),
         "correct_and_grounded": rate(
@@ -158,15 +215,13 @@ def summarise(rows: list[dict], judged: list[dict], labels: list[dict]) -> dict:
         "no_verdict": sum(
             1
             for r, j in both
-            if r.get("action") == "answer" and j["grounded"] is None and r.get("reply")
+            if r.get("action") == "answer"
+            and r.get("reply")
+            and (j["grounded"] is None or (r["expected"] == "answer" and j["correct"] is None))
         ),
         "judge_against_rule_on_correct": agreement(pairs("correct", rule)),
-        "judge_against_human_on_correct": agreement(
-            pairs("correct", {i: label.get("correct") for i, label in human.items()})
-        ),
-        "judge_against_human_on_grounded": agreement(
-            pairs("grounded", {i: label.get("grounded") for i, label in human.items()})
-        ),
+        "judge_against_human_on_correct": agreement(against_human),
+        "judge_against_human_on_grounded": agreement(grounded_against_human),
     }
 
 
@@ -174,6 +229,17 @@ def read(path: Path) -> list[dict]:
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def shown_documents(kb: Path, row: dict, texts: dict[tuple[str, int], str]) -> list[str]:
+    """What the model was shown for a row: each document, or its section where the run
+    was made by section. `texts` keeps what has been read."""
+    numbers = row.get("retrieved_sections") or [0] * len(row["retrieved"])
+    shown = list(zip(row["retrieved"], numbers, strict=True))
+    for path, section in shown:
+        if (path, section) not in texts:
+            texts[path, section] = shown_text(kb, path, section)
+    return [texts[one] for one in shown]
 
 
 def run(args: argparse.Namespace) -> dict:
@@ -187,15 +253,29 @@ def run(args: argparse.Namespace) -> dict:
         "judge_digest": next(m["digest"] for m in tags if m["name"] == args.judge),
     }
     client = OllamaClient(args.judge, num_ctx=NUM_CTX, base_url=args.base_url)
-    texts: dict[str, str] = {}
+    provenance.record(
+        args.run,
+        models={args.judge: stamp["judge_digest"]},
+        inputs={"results": args.run / "results.jsonl", "questions": args.questions}
+        | provenance.kb_inputs(args.kb),
+        settings={
+            "num_ctx": client.num_ctx,
+            "temperature": client.temperature,
+            "seed": client.seed,
+            "thinking": False,
+            "max_tokens": MAX_TOKENS,
+            "prompts": prompts_hash(),
+        },
+        rows_already=len(done),
+        name="judge.json",
+        base_url=args.base_url,
+    )
+    texts: dict[tuple[str, int], str] = {}
     with out.open("a", encoding="utf-8") as handle:
         for position, row in enumerate(rows, 1):
             if row["id"] in done:
                 continue
-            for path in row["retrieved"]:
-                if path not in texts:
-                    texts[path] = read_document(args.kb / path)
-            documents = [texts[path] for path in row["retrieved"]]
+            documents = shown_documents(args.kb, row, texts)
             judged = judge_row(client, row, questions[row["id"]], documents) | stamp
             handle.write(json.dumps(judged, ensure_ascii=False) + "\n")
             handle.flush()
@@ -210,10 +290,10 @@ def run(args: argparse.Namespace) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("--run", type=Path, required=True, help="a folder with results.jsonl")
-    parser.add_argument("--kb", type=Path, default=Path("data/kb"))
-    parser.add_argument("--questions", type=Path, default=Path("data/questions/generation.jsonl"))
-    parser.add_argument("--labels", type=Path, help="human labels: id, correct, grounded")
+    parser.add_argument("--run", type=data_path, required=True, help="a folder with results.jsonl")
+    parser.add_argument("--kb", type=data_path, default="data/kb")
+    parser.add_argument("--questions", type=data_path, default="data/questions/generation.jsonl")
+    parser.add_argument("--labels", type=data_path, help="human labels: id, correct, grounded")
     parser.add_argument("--judge", default=JUDGE)
     parser.add_argument("--base-url", default="http://localhost:11434")
     print(json.dumps(run(parser.parse_args()), indent=2))

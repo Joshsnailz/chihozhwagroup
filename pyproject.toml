@@ -5,6 +5,8 @@ description = "Evaluation-led case study: an 8B open model as a telecom customer
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
 dependencies = [
+    "alembic>=1.14",
+    "argon2-cffi>=23",
     "bm25s>=0.3",
     "fastapi>=0.165",
     "httpx>=0.29",
@@ -12,11 +14,16 @@ dependencies = [
     "jsonschema>=4.23",
     "numpy>=2.5",
     "onnxruntime>=1.32",
+    "opentelemetry-exporter-otlp-proto-http>=1.45",
     "opentelemetry-sdk>=1.45",
+    "pdfplumber>=0.11",
+    "psycopg[binary]>=3.2",
     "pydantic>=2.14",
     "pydantic-settings>=2.16",
     "pystemmer>=3.1",
     "pyyaml>=6.0",
+    "sqlalchemy>=2",
+    "tokenizers>=0.23.3",
     "uvicorn>=0.55",
 ]
 
@@ -33,13 +40,13 @@ dev = [
 ]
 data = [
     "faker",
-    "pdfplumber>=0.11",
     "reportlab>=5.1",
 ]
 eval = [
     "duckdb>=2.0",
     "inspect-ai>=0.3.294",
     "ir-measures>=0.4",
+    "matplotlib>=3.11",
     "scikit-learn>=1.9",
     "scipy>=1.18",
     "statsmodels>=0.15",
@@ -60,8 +67,18 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["live: needs a running Ollama server with the chat model pulled"]
+# A script imports another by its name, as it does when run from the folder.
+pythonpath = ["scripts"]
+markers = [
+    "live: needs a running Ollama server with the chat model pulled",
+    "voice: runs ffmpeg, whisper-cli and Piper with their model files; only with CHIHOZHWA_VOICE_TESTS=1",
+]
 
 [tool.ruff]
 line-length = 100
 target-version = "py314"
+
+[tool.ruff.format]
+# The Python in docs/ is excerpts copied from the source as written; the doc checker holds
+# them to it, so the formatter is kept off them.
+exclude = ["docs/**"]

@@ -48,9 +48,11 @@ def test_an_answer_gets_two_separate_judgements():
     judged = judge.judge_row(client, ROW, QUESTION, ["Mobile Core costs £16 a month."])
     assert judged["correct"] is True
     assert judged["grounded"] is False
+    assert judged["correct_seconds"] >= 0 and judged["grounded_seconds"] >= 0
     assert "Answer in the key: £16" in seen[0]["messages"][1]["content"]
-    # The groundedness judge sees the documents and the reply, and never the key.
+    # The groundedness judge sees the documents, the question and the reply, never the key.
     assert "Mobile Core costs £16 a month." in seen[1]["messages"][1]["content"]
+    assert f"Customer's message: {ROW['text']}" in seen[1]["messages"][1]["content"]
     assert "key" not in seen[1]["messages"][1]["content"].lower()
     assert list(seen[0]["format"]["properties"]) == ["reasoning", "verdict"]
 
@@ -97,8 +99,43 @@ def test_the_summary_compares_the_judge_with_the_rule_and_with_people():
     result = judge.summarise(rows, judged, labels)
     assert result["judged_correct"] == 0.5
     assert result["judged_grounded"] == 0.75
+    assert (result["rows"], result["answers_judged_for_correctness"]) == (4, 4)
+    declined = [*judged[:3], {"id": "3", "correct": None, "grounded": None}]
+    fewer = judge.summarise(rows, declined, [])
+    assert (fewer["rows"], fewer["answers_judged_for_correctness"]) == (4, 3)
+    assert fewer["answers_judged_for_grounding"] == 3 and "judged" not in fewer
+    # A correctness verdict that could not be read is no verdict, though grounding was.
+    unread = [*judged[:3], {"id": "3", "correct": None, "grounded": True}]
+    assert judge.summarise(rows, unread, [])["no_verdict"] == 1
+    assert judge.summarise(rows, judged, [])["no_verdict"] == 0
     assert result["correct_and_grounded"] == 0.25
     assert result["judge_against_rule_on_correct"]["agreement"] == 0.75
     assert result["judge_against_human_on_correct"]["items"] == 2
     assert result["judge_against_human_on_correct"]["agreement"] == 0.5
     assert result["judge_against_human_on_grounded"]["items"] == 1
+    assert result["hand_labelled_items"] == {"correct": 2, "grounded": 1}
+    assert judge.summarise(rows, judged, [])["hand_labelled_items"] == {
+        "correct": 0,
+        "grounded": 0,
+    }
+
+
+def test_the_prompts_hash_changes_with_any_prompt(monkeypatch):
+    before = judge.prompts_hash()
+    monkeypatch.setattr(judge, "GROUNDED_USER", judge.GROUNDED_USER + " ")
+    assert judge.prompts_hash() != before
+
+
+def test_the_judge_reads_the_section_a_run_by_section_showed(tmp_path):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "terms.md").write_text("# Terms\n\n## 1. One\n\nfirst\n\n## 2. Two\n\nsecond\n")
+    (docs / "a.txt").write_text("whole")
+    texts: dict = {}
+    row = {"retrieved": ["docs/terms.md", "docs/a.txt", "docs/terms.md"]}
+    whole = judge.shown_documents(tmp_path, row, texts)
+    assert whole[0] == whole[2] and "first" in whole[0] and "second" in whole[0]
+    assert whole[1] == "whole"
+    cut = judge.shown_documents(tmp_path, row | {"retrieved_sections": [2, 0, 1]}, texts)
+    assert cut[0] == "# Terms\n\n## 2. Two\n\nsecond" and cut[1] == "whole"
+    assert cut[2] == "# Terms\n\n## 1. One\n\nfirst"
