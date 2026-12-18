@@ -1756,6 +1756,10 @@ class Assistant:
         finally:
             self._warming.release()
 
+    def warmed(self) -> bool:
+        """Whether a warm-up has finished and the one after it has not failed."""
+        return self._warmed > 0
+
     # One turn
 
     def turn(

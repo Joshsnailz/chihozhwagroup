@@ -12,11 +12,16 @@ knows nothing of the project's data folder, so the path is given in full. The pr
 folder out.
 
 A chat is anonymous: the customer gives no id, and these questions need no account. The
-reply to a message arrives as server-sent events: `status`, `token`, now and then `reset`
-when the server withdraws what it has sent so far and writes the reply again, then `done`
-or `error`. Two times are recorded for each message, both from the moment it is sent: the
-request's, to the end of the stream, and `first token`, to the first piece of any reply,
-which for a withdrawn reply is earlier than the first piece of the one the customer keeps.
+reply to a message arrives as server-sent events (`server.py`, `conversation.py`): `status`
+while the agent searches, calls a tool or checks identity; `token` with text the customer
+is shown, sent whole once the app's checks have read it (nothing is sent while the model
+writes); now and then `reset`, which withdraws whatever text came before it (a reply the
+checks turned down, which may have been shown); then `done`, with the reply, or `error`.
+Two times are recorded for each message, both from the moment it is sent: the request's,
+to the end of the stream, and `reply shown`, to the first `token` after the last `reset`,
+which is when the customer first sees text that stays on the screen. Because replies are
+no longer streamed word by word, the two are close: `reply shown` is not a time to first
+token of the model.
 
 One model serves every chat, one request at a time, so the reply time under load is
 mostly time spent waiting in Ollama's queue. That queueing is the thing measured.
@@ -50,7 +55,7 @@ class Customer(HttpUser):
     @task
     def ask(self) -> None:
         sent = time.perf_counter()
-        first_token: float | None = None
+        shown: float | None = None
         ended = "no closing event"
         with self.client.post(
             f"/api/chat/sessions/{self.session}/messages",
@@ -67,20 +72,24 @@ class Customer(HttpUser):
                 if not line.startswith(b"event: "):
                     continue
                 event = line.removeprefix(b"event: ").decode()
-                if event == "token" and first_token is None:
-                    first_token = time.perf_counter() - sent
+                if event == "token" and shown is None:
+                    shown = time.perf_counter() - sent
+                elif event == "reset":
+                    # What was shown is withdrawn: the text that stays comes later.
+                    shown = None
                 elif event in ("done", "error"):
                     ended = event
+                    break
             # Locust times a streamed request to its headers. The reply is over when the
             # stream is, so that is the time kept.
             response.request_meta["response_time"] = (time.perf_counter() - sent) * 1000
             if ended != "done":
                 response.failure(f"The stream ended with {ended}.")
-        if first_token is not None:
+        if shown is not None and ended == "done":
             self.environment.events.request.fire(
                 request_type="SSE",
-                name="first token",
-                response_time=first_token * 1000,
+                name="reply shown",
+                response_time=shown * 1000,
                 response_length=0,
                 exception=None,
                 context={},

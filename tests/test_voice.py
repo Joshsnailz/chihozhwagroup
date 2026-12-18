@@ -741,3 +741,190 @@ def test_a_tool_under_time_that_runs_too_long_is_stopped_with_time(tmp_path, mon
     else:
         os.kill(pid, 9)
         pytest.fail("the tool was left running")
+
+
+class Process:
+    """Stands in for a whisper-server process: running until told to stop or `die`."""
+
+    def __init__(self, arguments: list[str], **options) -> None:
+        self.arguments, self.options = arguments, options
+        self.code: int | None = None
+        self.terminated = False
+
+    def poll(self) -> int | None:
+        return self.code
+
+    def die(self) -> None:
+        self.code = 1
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self.code = 0
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.code or 0
+
+    def kill(self) -> None:
+        self.code = -9
+
+
+class Engine:
+    """A WhisperServer over stand-ins for the process and its HTTP. `answers` are given in
+    turn to the inference requests: text, an exception to raise, or a status code."""
+
+    def __init__(self, answers: list, healthy: bool = True, idle_s: float = 60) -> None:
+        self.answers, self.healthy = list(answers), healthy
+        self.processes: list[Process] = []
+        self.requests: list[httpx.Request] = []
+        self.server = voice.WhisperServer(
+            Path("/models/ggml-small.bin"),
+            idle_s=idle_s,
+            popen=self.popen,
+            transport=httpx.MockTransport(self.answer),
+            port=lambda: 40000 + len(self.processes),
+            ready_timeout_s=1,
+        )
+
+    def popen(self, arguments: list[str], **options) -> Process:
+        self.processes.append(Process(arguments, **options))
+        return self.processes[-1]
+
+    def answer(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            if not self.healthy:
+                raise httpx.ConnectError("still loading")
+            return httpx.Response(200, json={"status": "ok"})
+        self.requests.append(request)
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, int):
+            return httpx.Response(answer, text="error")
+        return httpx.Response(200, json={"text": answer})
+
+
+def test_the_engine_is_started_once_on_loopback_and_reads_each_wav(tmp_path: Path):
+    wav = tmp_path / "speech.wav"
+    wav.write_bytes(wav_bytes(1.0))
+    engine = Engine([" Hello there.\n", " Again."])
+    assert engine.server.read(wav) == " Hello there.\n"
+    assert engine.server.read(wav) == " Again."
+    (process,) = engine.processes
+    assert process.arguments == [
+        "whisper-server", "-m", "/models/ggml-small.bin", "-l", "en", "-nt",
+        "--host", "127.0.0.1", "--port", "40000",
+    ]  # fmt: skip
+    # Its own output goes nowhere, so nothing it prints of a recording is kept.
+    assert process.options["stdout"] == process.options["stderr"] == subprocess.DEVNULL
+    request = engine.requests[0]
+    assert request.url == "http://127.0.0.1:40000/inference"
+    body = request.read()
+    assert b'name="file"; filename="speech.wav"' in body and wav.read_bytes() in body
+    assert b'name="response_format"\r\n\r\njson' in body
+    engine.server.stop()
+    assert process.terminated and not engine.server.running()
+
+
+def test_a_dead_engine_is_started_again_once_then_the_recording_fails(tmp_path: Path):
+    wav = tmp_path / "speech.wav"
+    wav.write_bytes(wav_bytes(1.0))
+    engine = Engine(["First."])
+    assert engine.server.read(wav) == "First."
+    engine.processes[0].die()
+    engine.answers = ["After a restart."]
+    assert engine.server.read(wav) == "After a restart."
+    assert len(engine.processes) == 2
+    # Lost mid-request twice: started again once, then the same failure as before.
+    engine.answers = [httpx.ConnectError("gone"), httpx.ConnectError("gone")]
+    with pytest.raises(Failed) as failed:
+        engine.server.read(wav)
+    assert failed.value.code == "voice_failed"
+    assert len(engine.processes) == 3
+    engine.server.stop()
+
+
+def test_an_engine_that_errs_or_runs_out_of_time_fails_with_a_fixed_message(tmp_path: Path):
+    wav = tmp_path / "speech.wav"
+    wav.write_bytes(wav_bytes(1.0))
+    engine = Engine([500, httpx.ReadTimeout("slow")])
+    with pytest.raises(Failed) as failed:
+        engine.server.read(wav)
+    assert failed.value.code == "voice_failed"
+    with pytest.raises(Failed) as late:
+        engine.server.read(wav)
+    assert late.value.code == "voice_timed_out"
+    assert len(engine.processes) == 1
+    engine.server.stop()
+
+
+def test_an_engine_that_never_answers_is_stopped_and_not_left_running():
+    engine = Engine([], healthy=False)
+    with pytest.raises(Failed) as failed:
+        engine.server.start()
+    assert failed.value.code == "voice_timed_out"
+    assert engine.processes[0].terminated and not engine.server.running()
+
+
+def test_the_engine_is_stopped_after_a_while_with_nothing_heard(tmp_path: Path):
+    wav = tmp_path / "speech.wav"
+    wav.write_bytes(wav_bytes(1.0))
+    engine = Engine(["Hello."], idle_s=0.2)
+    engine.server.read(wav)
+    assert engine.server.running()
+    deadline = time.monotonic() + 5
+    while engine.server.running() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not engine.server.running() and engine.processes[0].terminated
+    # Starting it again makes one new process, never two at once.
+    threads = [threading.Thread(target=engine.server.start) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(engine.processes) == 2
+    engine.server.stop()
+
+
+def test_a_voice_with_an_engine_posts_the_wav_and_keeps_its_checks(set_up, scratch):
+    model, piper_voice = set_up
+    tools = Tools(text="never read")
+    engine = Engine(["\n [BLANK_AUDIO] My broadband   is down.\n"])
+    speech = Voice(model, piper_voice, run=tools, server=engine.server)
+    heard = speech.transcribe(WEBM, "audio/webm;codecs=opus")
+    assert heard["text"] == "My broadband is down."
+    # ffmpeg converts, the engine reads: whisper-cli is not run.
+    assert tools.ran() == [voice.FFMPEG]
+    assert list(scratch.iterdir()) == []
+    # Silence is still answered without asking the engine.
+    quiet = Voice(model, piper_voice, run=Tools(loudest=10), server=engine.server)
+    assert quiet.transcribe(WEBM, "audio/webm")["text"] == ""
+    assert len(engine.requests) == 1
+    assert speech.engine == voice.WHISPER_SERVER
+    assert speech.warm() is True
+    speech.close()
+    assert not engine.server.running()
+
+
+def test_warming_a_voice_that_cannot_listen_starts_nothing(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(voice, "on_path", lambda tool: False)
+    engine = Engine([])
+    speech = Voice(tmp_path / "missing.bin", tmp_path / "voice.onnx", server=engine.server)
+    assert speech.warm() is False and engine.processes == []
+    assert Voice(tmp_path / "m", tmp_path / "v").warm() is False
+
+
+def test_the_engine_version_is_read_from_where_it_is_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # whisper-server has no version option; its first line of output is a log line.
+    program = tmp_path / "Cellar" / "whisper.cpp" / "1.9.5" / "bin" / "whisper-server"
+    program.parent.mkdir(parents=True)
+    program.write_text("")
+    link = tmp_path / "whisper-server"
+    link.symlink_to(program)
+    monkeypatch.setattr(voice.shutil, "which", lambda tool: str(link))
+    assert voice.engine_version() == "whisper.cpp 1.9.5"
+    monkeypatch.setattr(voice.shutil, "which", lambda tool: str(tmp_path / "elsewhere"))
+    assert voice.engine_version() is None
+    monkeypatch.setattr(voice.shutil, "which", lambda tool: None)
+    assert voice.engine_version() is None

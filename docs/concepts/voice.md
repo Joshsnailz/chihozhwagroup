@@ -29,6 +29,15 @@ talking.
 **Sentence-by-sentence streaming** starts speaking the first sentence of the reply while
 the model is still writing the rest, which cuts the wait before the first sound.
 
+## How the back end runs Whisper
+
+The transcription keeps the model loaded. `whisper-cli` reads the 488 MB model file from disk for every recording;
+`whisper-server` reads it once and is then sent each recording over HTTP on
+`127.0.0.1`. `serve` starts it, with the chat model loaded, before it takes a request; a
+chat opened starts it again if it was stopped; it is stopped after 30 minutes with no chat
+opened and nothing to transcribe, so the shared machine gets the memory back, and with the
+app. How much time this saves has not been measured.
+
 ## How it is measured
 
 **Word error rate** (WER) is the share of words a transcript gets wrong (substituted,
