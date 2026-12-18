@@ -1235,6 +1235,35 @@ START_CLAUSE = re.compile(
     r",?\s*\b(?:after|since)\b(?=\s+(?:it\s+)?(?:started|start|began)\b)",
     re.IGNORECASE,
 )
+# A start and a fix joined in one sentence ("It started at 4am on Sunday ... and is
+# expected to be fixed by 7am on Wednesday ...") are told apart: the sentence is cut at
+# "and", "but" or ";" before a new clause, and only a clause that states a start is
+# dropped. The rest is judged together, so a fix word and its date in two clauses ("We're
+# repairing it and it should be done by 9pm on 3 December") are still read as one claim.
+CLAUSE_BREAK = re.compile(
+    r";\s*|,?\s+\b(?:and|but)\b\s+(?=(?:it|it's|is|was|will|should|we|we'll|they|"
+    r"the|this|that|engineers?|our)\b)",
+    re.IGNORECASE,
+)
+# Past forms only: "start", "starts" and "starting" often describe the fix ("it should
+# start working by ...", "from the start of 3 December").
+STATES_A_START = re.compile(r"\b(?:started|began|begun|since)\b", re.IGNORECASE)
+
+
+def without_start_clauses(sentence: str) -> str:
+    """The sentence with any clause that states when the fault started, and holds no fix
+    word, taken out. A clause with both ("Repairs started this morning") is kept, so its
+    fix word stays beside the date it goes with."""
+    clauses = CLAUSE_BREAK.split(sentence)
+    if len(clauses) == 1:
+        return sentence
+    return " ".join(
+        clause
+        for clause in clauses
+        if not (STATES_A_START.search(clause) and not states_a_fix(clause))
+    )
+
+
 SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
 MONTH_NAMES = "|".join(sorted(MONTHS, key=len, reverse=True))
 STATED_DATE = re.compile(
@@ -1391,7 +1420,7 @@ def wrong_fix_times(
     for sentence in SENTENCE_END.split(text):
         if any(
             _fix_segment_is_wrong(segment, fix_times, today, visits)
-            for segment in START_CLAUSE.split(sentence)
+            for segment in START_CLAUSE.split(without_start_clauses(sentence))
         ):
             wrong.append(sentence.strip())
     return wrong

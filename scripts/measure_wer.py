@@ -76,7 +76,9 @@ stops. `--out` and `--summarise-only` work only from a checkout at a commit with
 changed, and the summary records that commit, the number of resamples and the seed.
 `summary.json` is written again from the rows at the end, or alone with `--summarise-only`.
 
-Time per clip is not measured. The engine loads its model once for the run. The
+Each row keeps the seconds its clip took, ffmpeg included, and the summary their median:
+a record of the run, not a latency (whatever else ran on the machine is not recorded). The
+engine loads its model once for the run. The
 English test split of a recent Common Voice release is about 16,000 clips, so the whole of
 it takes hours; run it when nothing else is running on the machine, with no chat model
 loaded. The whole split is read unless `--limit N` (the first N clips of the list) or
@@ -415,6 +417,11 @@ def summarise(rows: list[dict[str, Any]], at: str | None) -> dict[str, Any]:
         "bootstrap": {"over": "speakers", "resamples": RESAMPLES, "seed": BOOTSTRAP_SEED},
         "clips_in_rows": len(rows),
         "overall": rate(read),
+        # The app's silence gate turns away quiet recordings before whisper reads them; such
+        # a clip counts as wholly deleted. The rate without them, beside it, says how much
+        # of the overall rate that is.
+        "taken_as_silence_words": sum(row["reference_words"] for row in read if row["silent"]),
+        "overall_without_taken_as_silence": rate([row for row in read if not row["silent"]]),
         "by_accent": {
             name: rate(group)
             for name, group in sorted(by["accent"].items(), key=lambda kv: (-len(kv[1]), kv[0]))
@@ -437,6 +444,15 @@ def summarise(rows: list[dict[str, Any]], at: str | None) -> dict[str, Any]:
             "Failed clips (their last try) are left out of the rate and counted under `failed`.",
             "Numbers are not spelt out: '50' against 'fifty' is an error.",
             "An accent is the set's own label; 'not given' is speakers who gave none.",
+            (
+                "A clip the app's silence gate takes as silence is never read by whisper and "
+                "counts as wholly deleted; some such clips hold quiet speech."
+            ),
+            (
+                "Insertions include whisper repeating itself and writing text that was not "
+                "said; substitutions, deletions and insertions are given beside each rate."
+            ),
+            "seconds_a_clip includes ffmpeg and is not a latency.",
         ],
     }
 
@@ -463,6 +479,39 @@ def show(summary: dict[str, Any], top: int = 15) -> None:
         f"taken as silence: {summary['taken_as_silence']}; over the app's 30 s: "
         f"{summary['over_app_limit']}"
     )
+
+
+# The temperature increment is not an option of whisper-server, so it is not recorded;
+# with fallback on, the entropy and log-probability thresholds decide when it is used.
+DECODING_OPTIONS = (
+    "--beam-size",
+    "--best-of",
+    "--no-fallback",
+    "--entropy-thold",
+    "--logprob-thold",
+)
+
+
+def decoding_defaults() -> dict[str, str] | None:
+    """The decoding settings whisper-server uses when not given them, as its `--help` prints
+    them for the version installed (they are not passed, so they are the version's)."""
+    try:
+        done = subprocess.run(
+            [voice.WHISPER_SERVER, "--help"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except OSError, subprocess.TimeoutExpired:
+        return None
+    found = {}
+    for line in (done.stdout + done.stderr).splitlines():
+        for option in DECODING_OPTIONS:
+            match = re.search(re.escape(option) + r"\b[^\[]*\[\s*([^\]]+?)\s*\]", line)
+            if match:
+                found[option.lstrip("-")] = match.group(1)
+    return found or None
 
 
 def first_line(arguments: list[str]) -> str | None:
@@ -567,6 +616,7 @@ def main(
             "normaliser": NORMALISER,
             "ffmpeg_arguments": ffmpeg_arguments(Path("CLIP"), Path("WAV")),
             "engine_arguments": voice.server_arguments(Path("MODEL"), 0),
+            "engine_decoding_defaults": decoding_defaults(),
             "engine_request": {"temperature": "0.0", "response_format": "json"},
             "silent_below": voice.SILENT_BELOW,
         },

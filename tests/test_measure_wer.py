@@ -201,6 +201,8 @@ def test_a_run_scores_skips_and_counts(tmp_path: Path, monkeypatch: pytest.Monke
     assert summary["failed"] == {"audio_unreadable": 1}
     assert summary["left_out"] == {"empty_reference": 1}
     assert summary["taken_as_silence"] == 1
+    assert summary["taken_as_silence_words"] == 3
+    assert summary["overall_without_taken_as_silence"]["reference_words"] == 6 + 2
     record = json.loads((out / "run.json").read_text())
     assert record["settings"]["dataset"] == "common-voice"
     assert set(record["inputs"]) == {"list", "whisper_model"}
@@ -321,3 +323,18 @@ def test_summarise_only_rewrites_the_summary(
             ["common-voice", "--folder", str(tmp_path / "en"), "--out", str(out),
              "--summarise-only"]
         )  # fmt: skip
+
+
+def test_decoding_defaults_are_read_from_the_engines_help(monkeypatch: pytest.MonkeyPatch) -> None:
+    help_text = (
+        "  -bo N,     --best-of N                 [2      ] number of best candidates\n"
+        "  -bs N,     --beam-size N               [-1     ] beam size for beam search\n"
+        "  -nf,       --no-fallback               [false  ] do not use temperature fallback\n"
+    )
+    done = subprocess.CompletedProcess([], 0, stdout=help_text, stderr="")
+    monkeypatch.setattr(measure_wer.subprocess, "run", lambda *a, **k: done)
+    assert measure_wer.decoding_defaults() == {
+        "best-of": "2",
+        "beam-size": "-1",
+        "no-fallback": "false",
+    }

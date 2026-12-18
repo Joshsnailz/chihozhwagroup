@@ -3,6 +3,7 @@
 
 import importlib.util
 import json
+import re
 import sys
 import types
 from collections.abc import Iterator
@@ -340,7 +341,8 @@ def ask(module: types.ModuleType, lines: list[bytes]) -> tuple[Response, list[di
     response = Response(lines)
     fired: list[dict[str, Any]] = []
     customer = module.Customer()
-    customer.session = "s1"
+    customer.on_start()
+    customer.new_chat = lambda: "s1"
     customer.client = types.SimpleNamespace(post=lambda *a, **k: response)
     customer.environment = types.SimpleNamespace(
         events=types.SimpleNamespace(
@@ -360,6 +362,40 @@ def test_load_test_times_the_reply_that_stays(locustfile: types.ModuleType) -> N
     # the time kept is the token that stays.
     assert fired[0]["response_time"] == 2000.0
     assert response.request_meta["response_time"] == 3000.0
+
+
+def test_load_test_asks_each_question_in_a_new_chat_in_a_seeded_order(
+    locustfile: types.ModuleType,
+) -> None:
+    opened: list[str] = []
+    asked: list[str] = []
+
+    def customer() -> Any:
+        one = locustfile.Customer()
+        one.on_start()
+        one.new_chat = lambda: opened.append("chat") or f"s{len(opened)}"
+        one.client = types.SimpleNamespace(
+            post=lambda path, json, **k: asked.append(json["text"]) or Response([b"event: done"])
+        )
+        one.environment = types.SimpleNamespace(
+            events=types.SimpleNamespace(request=types.SimpleNamespace(fire=lambda **k: None))
+        )
+        return one
+
+    locustfile.started = locustfile.itertools.count()
+    first = customer()
+    for _ in range(3):
+        first.ask()
+    assert len(opened) == 3 and first.session == "s3"
+    again: list[str] = list(asked)
+    asked.clear()
+    locustfile.started = locustfile.itertools.count()
+    second = customer()
+    for _ in range(3):
+        second.ask()
+    assert asked == again
+    assert "Is there an outage in Leeds?" in locustfile.QUESTIONS
+    assert not any(re.search(r"[A-Z]{1,2}\d", q) for q in locustfile.QUESTIONS)
 
 
 def test_load_test_fails_a_stream_that_ends_in_error(locustfile: types.ModuleType) -> None:
