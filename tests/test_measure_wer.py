@@ -135,8 +135,8 @@ def test_interval_resamples_speakers_and_is_empty_without_clips() -> None:
     errors, words = np.array([1, 0, 2, 0, 1]), np.array([5, 5, 5, 5, 5])
     low, high = measure_wer.interval(errors, words, ["a", "b", "c", "d", "e"])
     assert low <= 4 / 25 <= high
-    # One speaker holds every clip: every resample is that speaker, so no spread at all.
-    assert measure_wer.interval(errors, words, ["a"] * 5) == [0.16, 0.16]
+    # One speaker holds every clip: every resample is that speaker, so no interval is given.
+    assert measure_wer.interval(errors, words, ["a"] * 5) == []
     # Two speakers, one always right and one always wrong: only three rates can come out.
     two = measure_wer.interval(np.array([0, 0, 5, 5]), words[:4], ["a", "a", "b", "b"])
     assert set(two) <= {0.0, 0.5, 1.0}
@@ -345,3 +345,34 @@ def test_decoding_defaults_are_read_from_the_engines_help(monkeypatch: pytest.Mo
         "beam-size": "-1",
         "no-fallback": "false",
     }
+
+
+def test_clips_over_the_app_limit_are_counted_and_given_apart() -> None:
+    def clip(
+        name: str, speaker: str, accent: str, s: int, d: int, i: int, words: int, over: bool
+    ) -> dict[str, object]:
+        return {
+            "id": name, "speaker": speaker, "accent": accent, "gender": "Female",
+            "substitutions": s, "deletions": d, "insertions": i, "reference_words": words,
+            "silent": False, "over_app_limit": over, "seconds": 0.1,
+        }  # fmt: skip
+
+    rows = [
+        clip("a", "s1", "yoruba", 1, 0, 0, 10, False),
+        clip("b", "s2", "yoruba", 0, 1, 0, 10, False),
+        clip("long", "s3", "kanuri", 2, 3, 5, 4, True),
+    ]
+    summary = measure_wer.summarise(rows, "abc123")
+    assert summary["over_app_limit"] == 1
+    assert summary["over_app_limit_words"] == 4
+    without = summary["overall_without_over_app_limit"]
+    assert (without["clips"], without["reference_words"], without["errors"]) == (2, 20, 2)
+    assert (without["substitutions"], without["deletions"], without["insertions"]) == (1, 1, 0)
+    assert without["word_error_rate"] == 0.1
+    assert summary["overall"]["errors"] == 12
+    # One speaker in the group: no interval, and the rate is still given.
+    assert summary["by_accent"]["kanuri"]["interval_95"] == []
+    assert summary["by_accent"]["kanuri"]["word_error_rate"] == 2.5
+    # The rate without the long clip rests on two speakers, so it has an interval.
+    assert len(without["interval_95"]) == 2
+    measure_wer.show(summary)

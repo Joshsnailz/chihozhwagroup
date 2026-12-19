@@ -64,7 +64,8 @@ speakers of a group are drawn with replacement, each with all its clips, because
 person's clips are not independent of each other. The speaker is Common Voice's
 `client_id` and AfriSpeech's `speaker_id`; a clip with none counts as a speaker of its own.
 The overall rate and every accent and gender group give their count of speakers beside
-their count of clips. A group of few speakers has a wide interval, or none worth reading.
+their count of clips. A group of few speakers has a wide interval, or none worth reading;
+a group of one speaker is given no interval. Accent labels are kept as the set gives them.
 
 Rows are written to `rows.jsonl` in `--out` as each clip is read, and a run that was cut
 off is resumed by giving the same command again: clips already read are skipped, and clips
@@ -371,10 +372,13 @@ def interval(
     errors: np.ndarray, words: np.ndarray, speakers: list[str], seed: int = BOOTSTRAP_SEED
 ) -> list[float]:
     """A 95% percentile bootstrap interval of errors over words, resampling speakers with
-    all their clips."""
+    all their clips. An empty list for fewer than two speakers, where resampling gives back the one
+    speaker every time and the interval would be a point."""
     if len(words) == 0:
         return []
     index = {name: n for n, name in enumerate(dict.fromkeys(speakers))}
+    if len(index) < 2:
+        return []
     of = np.array([index[name] for name in speakers])
     by_errors = np.bincount(of, weights=errors, minlength=len(index))
     by_words = np.bincount(of, weights=words, minlength=len(index))
@@ -425,6 +429,12 @@ def summarise(rows: list[dict[str, Any]], at: str | None) -> dict[str, Any]:
         # of the overall rate that is.
         "taken_as_silence_words": sum(row["reference_words"] for row in read if row["silent"]),
         "overall_without_taken_as_silence": rate([row for row in read if not row["silent"]]),
+        # The app turns away a recording over its length limit; the whole clip is read here
+        # all the same. The rate without those clips, beside it, says how much they weigh.
+        "over_app_limit_words": sum(
+            row["reference_words"] for row in read if row["over_app_limit"]
+        ),
+        "overall_without_over_app_limit": rate([row for row in read if not row["over_app_limit"]]),
         "by_accent": {
             name: rate(group)
             for name, group in sorted(by["accent"].items(), key=lambda kv: (-len(kv[1]), kv[0]))
@@ -442,7 +452,7 @@ def summarise(rows: list[dict[str, Any]], at: str | None) -> dict[str, Any]:
             "Word error rate is errors over reference words, summed over clips.",
             (
                 "The interval resamples speakers with all their clips; a group of few "
-                "speakers has a wide interval."
+                "speakers has a wide interval, and a group of one speaker none."
             ),
             "Failed clips (their last try) are left out of the rate and counted under `failed`.",
             "Numbers are not spelt out: '50' against 'fifty' is an error.",
@@ -454,6 +464,11 @@ def summarise(rows: list[dict[str, Any]], at: str | None) -> dict[str, Any]:
             (
                 "Insertions include whisper repeating itself and writing text that was not "
                 "said; substitutions, deletions and insertions are given beside each rate."
+            ),
+            (
+                "A clip over the app's 30-second limit is read whole and counted in `overall`; "
+                "the app would refuse it; `overall_without_over_app_limit` leaves those clips "
+                "out."
             ),
             "seconds_a_clip includes ffmpeg and is not a latency.",
         ],
