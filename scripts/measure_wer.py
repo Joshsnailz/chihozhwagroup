@@ -398,6 +398,9 @@ def rate(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "speakers": len(set(speakers)),
         "reference_words": total,
         "errors": int(errors.sum()),
+        "substitutions": sum(r["substitutions"] for r in rows),
+        "deletions": sum(r["deletions"] for r in rows),
+        "insertions": sum(r["insertions"] for r in rows),
         "word_error_rate": round(int(errors.sum()) / total, 4) if total else None,
         "interval_95": interval(errors, words, speakers),
     }

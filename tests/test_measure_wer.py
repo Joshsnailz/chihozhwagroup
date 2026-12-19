@@ -188,6 +188,13 @@ def test_a_run_scores_skips_and_counts(tmp_path: Path, monkeypatch: pytest.Monke
     assert summary["overall"]["clips"] == 3
     assert summary["overall"]["reference_words"] == 6 + 2 + 3
     assert summary["overall"]["word_error_rate"] == round(4 / 11, 4)
+    overall = summary["overall"]
+    assert (overall["substitutions"], overall["deletions"], overall["insertions"]) == (1, 3, 0)
+    assert (
+        overall["substitutions"] + overall["deletions"] + overall["insertions"] == overall["errors"]
+    )
+    without = summary["overall_without_taken_as_silence"]
+    assert (without["substitutions"], without["deletions"], without["insertions"]) == (1, 0, 0)
     assert summary["by_accent"]["England"]["clips"] == 2
     assert summary["by_accent"]["England"]["speakers"] == 1
     assert summary["overall"]["speakers"] == 2
