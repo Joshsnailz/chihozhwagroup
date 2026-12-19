@@ -797,6 +797,7 @@ ops = [
 voice = [
     { name = "jiwer" },
     { name = "piper-tts" },
+    { name = "pyarrow" },
     { name = "sounddevice" },
 ]
 
@@ -855,6 +856,7 @@ ops = [
 voice = [
     { name = "jiwer", specifier = ">=4.0" },
     { name = "piper-tts", specifier = ">=1.8" },
+    { name = "pyarrow", specifier = "==26.0.1" },
     { name = "sounddevice", specifier = ">=0.5" },
 ]
 
