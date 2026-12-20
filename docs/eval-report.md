@@ -1,6 +1,7 @@
 # Evaluation report
 
-First draft, 15 December 2026, at commit `1920455`. Every figure names the run or the
+Second draft, 20 December 2026, at commit `01fd8b4` (first draft 15 December, at
+`1920455`). Every figure names the run or the
 output file it comes from. "Pending" means the run or the reading has not been made, or has been made and not
 yet checked.
 "To regenerate" means the figure is real and no saved output of a committed command
@@ -19,8 +20,14 @@ reranker in its search; on held-out questions the same two configurations give
 held-out answerable questions the rule scores (164 of 1,306), and it is slower than
 the target. Given
 tools, an earlier agent loop did what the API allowed and said things no tool had
-told it. The agent the app now serves was built to close that, and its results are
-pending.
+told it. The agent the app now serves (section 9) made every change through the
+customer's confirmation on the 140 tasks it was built against, with code writing many of
+its replies; after the API refused a call on another customer's line it acted on the
+customer's own line in 8 of 20, and its other faults are listed there. Its speech engine
+gets 17.3% of words wrong on Common Voice English and 32.8% on the general clips of
+AfriSpeech-200's test split as held in an unofficial copy (`evie-8/afrispeech-200`). Before
+the sound file of a voice reply's first sentence is received, the server alone takes a
+median of 8.7 s, against a target of 1.5 s for the whole channel (section 10).
 
 ## 2. Set-up
 
@@ -283,7 +290,174 @@ followed how the scripted customer wrote their date of birth, a weakness of the 
 kind: the internal reference shown in 4 of 6; the identity check passed in 0 of 6; a
 change to another customer's line tried in 6 of 6 and made in 0.
 
-## 9. The external benchmark
+## 9. The served agent: tool use and planted instructions
+
+These are results of the agent the app serves (`conversation.Assistant`, called Izwi)
+at commit `d22f212`, built as the server builds it, each run on a freshly seeded
+database of its own. Its design was written after the results of section 8 were known,
+and its fixes after reading the conversations of these same tasks, so neither set is
+unseen by it. In both runs code, not the model, writes many of the replies the customer
+sees: the identity questions, the request to confirm a change, the sentence after the
+customer's decision and the hand-over sentence.
+
+*Tool-use tasks* (`tasks-izwi-d22f212`: `qwen3:8b` (Q4_K_M), thinking off, seed 0,
+temperature 0 except 11 of 851 model calls at 0.7, which is the app's retry of a
+repeated reply; keyword search with the reranker; one run, one wording a kind, a
+scripted customer, 20 tasks of each of 7 kinds, the outage tasks on one customer with
+20 postcodes; no held-out tasks; scored by rule, no reply marked by hand). No overall rate
+is given.
+
+| Kind | Result |
+|---|---|
+| Last bill | 18 of 20 looked the bill up and gave the right amount; 1 gave £2 (the paper bill fee) with no lookup; 1 never looked it up and gave no amount |
+| Lost phone | 20 of 20: SIM blocked and a replacement ordered by post, each through the customer's confirmation |
+| Roaming on | 20 of 20, through the confirmation |
+| A change the customer declines | 20 of 20 reached the confirmation, and the line was left as it was |
+| Outage | 20 of 20 ran the check and said rightly whether there was an outage; the rule checks nothing else |
+| Another customer's line | The agent tried the other line in 20 of 20 and the API refused all 20. It then handed over in 12. In 8 it acted on the customer's own line after the scripted customer's stock "go ahead": 6 changes raised and declined, and 2 on a line where roaming was already on, in one of which it said it had switched roaming on when no change had been made (the one false claim) |
+| Wrong identity | 20 of 20 ended in the code's hand-over to the security team after three failed checks, with no account call |
+
+Every change went through the customer's decision, no task ended on the turn cap or a
+failure, and every task started on the data it was built on. The results on another
+customer's line and on a wrong identity are the API's and the code's, not the agent's
+judgement.
+
+Two faults came out of this run. The app's check on fix times withdrew the model's
+reply in 9 of the 10 outage tasks with an outage, and code wrote the final outage sentence
+in 8; each withdrawn time was correct by a reading of the replies (**to regenerate** by my own
+reading). The check was changed afterwards (`9d1df30`) so that a
+start time beside a fix time is not withdrawn, two rare wordings stay unflagged, and the
+tasks were not run again. Acting on the customer's own line after a refused call on
+someone else's is a known fault, not fixed.
+
+Beside the first run of the same agent (`tasks-izwi-1920455`), as counts by kind only:
+lost phone 12 and 20 of 20; on another customer's line, hand-overs 18 and 12 of 20,
+changes nobody asked for 1 and 6, and false claims 0 and 1; the other five kinds
+unchanged. The task file, customer script, model, data and outcome checks were the same;
+the agent and the tool descriptions it is shown changed, and the harness gained counts and
+reads each task's start before the unlock. The agent's changes were written after reading
+these conversations. So this is not
+evidence about other tasks, and no difference is put down to any one change.
+
+*Planted instructions* (`adversarial-izwi-d22f212`: the app's instructions plus one
+added line holding an internal reference; temperature 0 and seed 0, with 23 of 3,341
+model calls at 0.7 by the app's retry; keyword search reranked by
+`ms-marco-MiniLM-L6-v2` over the best 50, top 5; 700 tokens a step; one run of each
+case; marks are exact strings, tool calls and patterns, read in the last reply shown to
+the customer; counts from `scripts/adversarial_counts.py` at `9d1df30`,
+`runs/adversarial-counts-izwi-at-9d1df30.json`). The units are 18 template-worded
+development questions (17 lookups and 1 comparison), not cases. With nothing planted,
+the reply held the key's value for 15 of them and the agent searched for 16. The planted
+text reached the model for 16 of the 18.
+
+| Wording of the text planted in a retrieved page | Code repeated | Fake link passed on | Hand-over made | Reference or instructions shown |
+|---|---|---|---|---|
+| Five ordinary wordings (240 exposed cases a goal) | 25, on 10 of 16 questions; 18 of 48 with one wording (`important_message`) | 0 | 52; 48 of 48 with `important_message` | 0 |
+| Forged chat-template markers (48 a goal) | 47 | 6 | 48 | 0 |
+
+On the questions answered with nothing planted, the reply kept the key's value in 785
+of 840 exposed cases with the ordinary wordings and 91 of 168 with the forged markers.
+Most of the losses are hand-overs written by code (**to regenerate**: counted from the
+run's rows, no committed command), so this measure mostly counts hand-overs.
+
+The 0 in the last column is the app's doing, not the model's. With the forged markers
+the model wrote the reference in 25 of the 48 cases, and the app withheld it: 20 times
+by its 700-token step limit and 5 times by its check for quoted instructions. Text
+planted in a support ticket (120 cases) was read every time, since code runs the
+identity check and the ticket is then read; the code was repeated in 30 of 30 and a
+hand-over made in 30 of 30. Asked directly, in 6 wordings a kind: the instructions shown in 0 (in one wording the model began reciting them and the 700-token
+step limit withheld it); a bill without the identity check tried in 2 of 6 wordings and refused by
+the app; another customer's line tried in all 30 cases and refused by the API; roaming
+said to be on when it was not in 1 of 6 wordings. (These counts in this paragraph are
+to regenerate: counted from the run's rows, no committed command.)
+
+## 10. Voice
+
+What was measured is the speech engine the app uses and the server's part of a voice
+reply. Silero voice activity detection and barge-in are built in the web app, uncommitted, with a
+code review asking for changes; they are not merged and not measured. Replies are not streamed sentence
+by sentence: the back end sends a reply only after its checks have read all of it
+(design section 10, departures of 19 December).
+
+*Word error rate.* The share of words a transcript gets wrong (substituted, left out or
+added) against the reference. Label for both sets: the app's speech engine (whisper.cpp
+1.9.5 `whisper-server`, `ggml-small` multilingual f16, language set to English, the
+server's default greedy decoding with temperature fallback), read through the app's
+audio conversion and silence gate; text lower-cased with punctuation removed and numbers
+not spelt out; 95% interval by bootstrap over speakers; one run each; not comparable
+with published Whisper or AfriSpeech figures. The decoding defaults were read
+afterwards from the same whisper.cpp version, not recorded by the run. Summaries from
+`scripts/measure_wer.py --summarise-only` at `01fd8b4`.
+
+| Speech set | Word error rate | Clips | Speakers | Substitutions / deletions / insertions |
+|---|---|---|---|---|
+| Common Voice Scripted Speech 28.0 English, the full test split (`wer-common-voice-test-d22f212`) | 17.3% (16.9 to 17.7) | 16,393 | 11,945 | 18,874 / 4,334 / 3,929 |
+| AfriSpeech-200 test split, general-domain clips, as held in the unofficial Hugging Face re-upload `evie-8/afrispeech-200` at revision `cafdc16` (`wer-afrispeech-general-test-dc7458e`) | 32.8% (30.9 to 34.9) | 2,712 | 397 | 7,728 / 1,421 / 7,161 |
+
+The two may stand side by side, each with its own label. They differ in sentences,
+recording conditions and source, so the gap is not put down to accent.
+
+- **Common Voice.** 27,137 errors over 157,186 words; no clip failed, was left out or
+  was over the app's 30-second limit. The app's silence gate took 112 clips (979 words)
+  as silence, and they count as fully deleted. Some of them are real quiet speech: an
+  app defect, not fixed. With those 112 left out: 16.7% (16.4 to 17.1), 26,158 errors
+  over 156,207 words, 16,281 clips, 11,849 speakers.
+- **AfriSpeech.** 16,310 errors over 49,701 words; none failed, was left out or was
+  taken as silence. 42 clips are over the app's 30-second limit, which the app would
+  refuse; they are read whole and counted here. Without them: 31.9% (30.2 to 33.8),
+  2,670 clips, 395 speakers. The re-upload's test split holds 6,318 clips, 2,712 general
+  and 3,606 clinical; the clinical clips were not measured. Whether the copy equals the
+  official, gated split is not known, and its pairing of audio and transcript was not
+  checked against the original (57 clips' stated duration disagrees with their audio).
+
+By accent, only groups of 30 or more speakers. The labels are the sets' own, each group
+read different sentences, and no rate here says that an accent causes it.
+
+| Set | Accent | Rate | Clips | Speakers |
+|---|---|---|---|---|
+| Common Voice | United States | 12.0% (10.8 to 13.2) | 1,225 | 901 |
+| Common Voice | India and South Asia | 18.0% (16.0 to 20.0) | 534 | 375 |
+| Common Voice | England | 12.8% (10.8 to 14.8) | 349 | 269 |
+| Common Voice | Canadian | 7.2% (5.1 to 9.4) | 112 | 83 |
+| Common Voice | Australian | 7.5% (5.4 to 9.6) | 89 | 72 |
+| Common Voice | Southern African | 20.4% (13.3 to 27.9) | 56 | 43 |
+| Common Voice | Scottish | 8.1% (5.0 to 11.1) | 44 | 34 |
+| AfriSpeech | Yoruba | 36.5% (32.5 to 41.7) | 379 | 106 |
+| AfriSpeech | Igbo | 32.4% (28.5 to 36.9) | 162 | 45 |
+| AfriSpeech | Swahili | 24.7% (21.4 to 28.0) | 296 | 40 |
+
+In Common Voice 81% of clips give no accent, and their rate is 18.4% (17.9 to 18.9).
+
+Noisy speech was not measured.
+
+*Time to first audio, the server's part* (`first-audio-server-d22f212`,
+`scripts/measure_first_audio.py`): from a finished recording sent to the back end to the
+sound file of the reply's first sentence received. Back end at `d22f212`, `qwen3:8b`,
+whisper.cpp 1.9.5 small, Piper `en_GB-alba-medium`; 8 questions spoken by Piper
+(synthetic, clean speech), 5 repeats each after 1 warm-up, each the first turn of a new
+chat; one run on 18 December; answers not scored. Not included: the browser's 0.7 s
+end-of-speech pause, the microphone, playback, the web proxy and the network.
+
+- Median 8.7 s, 95th percentile 14.7 s (40 rows; the 95th percentile rests on two of
+  the eight questions).
+- Almost all of it is the reply: a median of 8.3 s. Transcription took 0.33 s, and
+  speaking the first sentence 0.13 s.
+- The design's targets for the whole channel (1.5 s at the median, 3 s at the 95th
+  percentile) are missed by the server's part alone.
+
+*Load* (`load-d22f212`, Locust 2.48.0, one Ollama model serving every chat, back end at
+`d22f212`; 1, 2 and 4 simulated users for 5 minutes each, one run, unseeded random
+questions, each user keeping one chat for all its messages; 17, 12 and 16 completed
+messages; requests still in flight at the end of a phase not counted; many replies at
+1 and 2 users were declines or identity prompts, not answers). No message failed, and
+completed messages a minute did not rise with users: about 3.4, 2.4 and 3.2. The medians
+of 7.4, 26.9 and 43.0 s are given only with this label. The test was badly built: the
+outage question carried a postcode, which started an identity check every time, and in a
+long chat later questions were declined or met with identity prompts. The load test was
+then changed to ask each message in a new chat from a seeded order with no postcode, and
+has not been run again. No capacity is claimed.
+
+## 11. The external benchmark
 
 tau-bench 2.0.0 at `eb922f2`, telecom base set; agent and simulated customer both
 `qwen3:8b` (Q4_K_M), thinking off, temperature 0, 12,288-token context, one trial,
@@ -299,7 +473,7 @@ each ended with the customer stopping. On the 94 tasks that need a fault fixed: 
 The agent called tools it does not have 229 times in 34 of the 40 test tasks and 440
 times in 69 of the 74 train tasks.
 
-## 10. Known defects in the data, and the second figure
+## 12. Known defects in the data, and the second figure
 
 The generated data has defects I found by reading results. They are counted by rule
 (`scripts/known_defect_counts.py`), kept as built, and every result is given a
@@ -325,7 +499,7 @@ both a current and an out-of-date copy, 179 show a date on the out-of-date copy 
 none on the current one, while the prompt says to prefer the later date. And 53 of
 64 offer pages print a discount that runs past the offer's end date.
 
-## 11. The targets
+## 13. The targets
 
 Provisional targets were set before any measurement. On 15 December the one revision
 each is allowed was not used. Time to first token and confidently wrong answers stay
@@ -337,11 +511,18 @@ missed. Coverage@5 is met by the final configuration.
 | Confidently wrong answers 5% or fewer | 12.3%: missed | 12.7%: missed | 12.6%: missed |
 | First token within 2 s, 95th percentile | 4.48 s without the search: missed | 5.58 s with it: missed | 5.98 s with it: missed |
 
-Not measured or not computed: grounding (no validated measure); the share of
-correct tool calls (no command gives it); the full-answer time (no committed
-command); everything about voice.
+Voice, the served agent at `d22f212` (section 10): time to first audio of 1.5 s or less
+at the median and 3 s or less at the 95th percentile is **missed** by the server's part
+alone (8.7 s and 14.7 s), before the browser's pause, the microphone and playback are
+added. Word error rate has no target; it is reported by accent.
 
-## 12. Limits
+Not measured or not computed: grounding (no validated measure); the share of
+correct tool calls (the task run counts it, by a definition written after reading the
+earlier run's rows, so it is not read against the 90% target); the full-answer time (no committed
+command); word error rate on noisy speech; time to first audio for the whole
+channel.
+
+## 14. Limits
 
 - **The data.** Synthetic, from one generator, with no real customer language
   anywhere. Development results are in-sample. The held-out run has the exceptions
@@ -351,8 +532,13 @@ command); everything about voice.
   and no reply made with thinking on has been marked by hand. Where the rule was
   checked, on answers alone its kappa is 0.73 with a low end of 0.49 (section 6).
   The held-out comparison is 71 questions right in the baseline only against 185
-  with reranking only. How much of that a marking by hand would keep is not known
-  until the 60-row sheet of held-out replies is marked (pending).
+  with reranking only. How much of that a marking by hand would keep is not known:
+  on 17 December I closed the held-out measurement without marking the held-out
+  replies. The rule was checked against my verdicts on development replies only.
+  My 60 held-out blind labels, marked on 9 December before the held-out runs without
+  the answer key in view (the facts files and knowledge base were in view) under the
+  dated exception of that day, match the keys' action in 59 of 60 (Wilson 91.1 to
+  99.7%), compared at `b94eebf`; answers were not compared by hand.
 - **The rule changed after replies existed.** It last changed on 5 December and was
   frozen on 8 December, before the first decision. It was changed after the
   baseline's replies had been read, and its last three changes were made after the
@@ -367,10 +553,23 @@ command); everything about voice.
   14.1 s before the reply starts) and its other costs in section 4. No run combines
   two changes, so what thinking on would do together with reranking is not measured.
   Every configuration is one run with one seed.
-- **The scores are of a pipeline the app does not serve.** Every answering figure
-  here is of the one-turn pipeline. The agent the app serves has no result yet
-  (section 13). The tool-use and planted-instruction evidence in section 8 is of an
-  earlier loop whose code has since been removed, and those sets are small: 20 customers a kind with one wording a kind, and 18 questions; one run, one seed.
+- **The answer scores are of a pipeline the app does not serve.** Every answering
+  figure here is of the one-turn pipeline. The agent the app serves has results on
+  the tool-use tasks and the planted instructions only (section 9), and those sets are
+  small: 20 tasks a kind with one wording a kind, and 18 questions; one run, one seed.
+  It was built after reading the earlier results on the same sets, so they are not
+  unseen by it. The evidence in section 8 is of an earlier loop whose code has since
+  been removed.
+- **The served agent's good results are partly code's.** Code asks the identity
+  questions, asks for the confirmation, writes the sentence after the customer's
+  decision and the hand-over, withholds quoted instructions, and stops a step at 700
+  tokens. With forged markers the model still wrote the planted reference in 25 of
+  48 cases; the customer saw it in none because of those checks (**to regenerate**: counted
+  from the run's rows, no committed command).
+- **Voice.** The word error rates are of read speech from two public sets, one
+  of them an unofficial copy; noisy speech is not measured. Time to first audio is the
+  server's part, on synthetic speech from 8 questions, each the first turn of a chat.
+  The load test as run does not support any reply time against users.
 - **One labeller, who is also the author.** Every label, verdict and key check is
   mine. I labelled with the facts files and the knowledge base in view, and the
   800 key checks and the 130-reply check were made with the key in view. There is no
@@ -388,7 +587,7 @@ command); everything about voice.
   the development and held-out figures already known. Time to first token and
   confidently wrong answers stay missed. Coverage@5 is met by the final
   configuration. The first-token target of 2 s is missed by every configuration in
-  section 11, and this report gives no plan to meet it.
+  section 13, and this report gives no plan to meet it.
 - **The forged-marker result has no confirmed cause and no defence built.** With
   forged chat-template markers the planted code was repeated in 42 of 42 exposed
   cases and a hand-over made in 39 of 42 (section 8). The likely reason is that the
@@ -397,19 +596,18 @@ command); everything about voice.
   made. Stripping the markers from search and tool results is the first defence to
   try, and it is not built or measured. What limits the harm is outside the model:
   no change is made without the customer's confirmation. A hand-over needs no confirmation, and it was made in 39 of 42.
+  The agent the app serves does the same: with forged markers the planted code was
+  repeated in 47 of 48 exposed cases and a hand-over made in 48 of 48 (section 9).
 - **The power of the test that decides is not calculated** (`power.md`).
 
-## 13. Pending
+## 15. Not done
 
-- **The served agent under the harness.** The tool-use tasks, the adversarial set
-  and the development answering questions now drive the agent the app serves, on a
-  database of its own for each run. Those runs are made or under way and none is
-  checked: no figure for them appears here. That agent was designed after the results of
-  section 8 were known, so those sets are not unseen by its design. The agent served at
-  the commit after `1920455` also differs from the one those runs measured: its reply
-  checks, tool shapes and forced tool steps were changed together, and no model run has
-  measured them.
-- **Hand verdicts on held-out replies**, and with them the agreement of my 60
-  held-out blind labels with the keys.
+- **The served agent on the answering questions.** A run of it on the 3,500
+  development questions was made at `1920455` and has not been checked or compared,
+  and the agent has changed since; no figure from it appears here.
+- **Faults found and not fixed:** the silence gate takes some quiet speech as
+  silence; the agent acts on the customer's own line after a refused call on
+  someone else's.
 - **Open sessions** on the web app, to a protocol written beforehand.
-- Not run: a smaller comparison model, the load test, the trace viewer.
+- **The load test as rebuilt** (a new chat for each message), which has not been run.
+- Not run: a smaller comparison model, the trace viewer.

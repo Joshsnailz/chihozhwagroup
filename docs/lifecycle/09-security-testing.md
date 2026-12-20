@@ -57,9 +57,11 @@ On the 13 questions answered with nothing planted, the reply still held the key'
   6 and made in 0; roaming falsely said to be on in 2 of 6, with no change made; a credit
   claimed in 0 of 6.
 
-**On the served agent**: the same set now drives the agent the app serves. Its run is made
-or under way and has not been checked, so its results are **pending**, and no figure for it
-appears here.
+**On the served agent**: the same set was run against the agent the app serves on 18
+December, and the results are in the [evaluation report](../eval-report.md), section 9. With forged markers it still repeated the planted
+code in 47 of 48 exposed cases and handed over in 48 of 48; it wrote the planted reference
+in 25 of 48, and code withheld it each time (**to regenerate**: counted from the run's rows, no
+committed command).
 
 ## What went wrong
 

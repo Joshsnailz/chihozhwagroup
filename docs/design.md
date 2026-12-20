@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Approved 2 December 2026. Brought up to date 15 December 2026, at commit `1920455`. Changes of substance since approval are listed in section 15, each with its date and reason. |
+| Status | Approved 2 December 2026. Brought up to date 20 December 2026, at commit `01fd8b4`. Changes of substance since approval are listed in section 15, each with its date and reason. |
 | Owner | Josh Chihozhwa |
 | Type | Evaluation-led case study |
 
@@ -81,8 +81,8 @@ what, and cannot confirm a change to a customer's service. (Decision records 8 a
 | Bitext telco dataset | Synthetic customer questions across 26 intents, for phrasing. Not used so far. | CDLA-Sharing-1.0 (share-alike) |
 | Talkmap telecom conversation corpus | Synthetic conversations, raw material for multi-turn cases. Not used so far. | MIT |
 | AgentDojo | Prompt-injection attack method for tool-using agents, adapted to these tools | MIT |
-| AfriSpeech-200 (official test split, general clips) | Accented speech for the voice path, local evaluation only. Not used so far. | CC BY-NC-SA 4.0, research only |
-| Common Voice English (full official test split) | Accented speech for the voice path, local evaluation only. Not used so far. | CC0, re-hosting forbidden |
+| AfriSpeech-200 (test split, general clips) | Accented speech for the voice path, local evaluation only. Measured from the unofficial re-upload `evie-8/afrispeech-200` at revision `cafdc16`, because access to the official, gated set was still pending. | CC BY-NC-SA 4.0, research only |
+| Common Voice English (full official test split) | Accented speech for the voice path, local evaluation only. Release 28.0 (16,393 test clips) was used, not 25.0. | CC0, re-hosting forbidden |
 
 **Rules**
 
@@ -106,8 +106,9 @@ model in that role is not comparable with published scores, and the report says 
   asking something other than the original. The facts files and the knowledge base
   were in view while I labelled; the keys were not. The 60 held-out questions were
   labelled on 9 December, before the held-out run, under a dated exception (record
-  11). Their agreement with the keys is **pending**: it is worked out after I have
-  marked the held-out replies, because the command that works it out prints the keys.
+  11). The held-out measurement was closed on 17 December without the held-out
+  replies being marked; the 60 labels match the keys' action in 59 of 60 (Wilson
+  91.1 to 99.7%; compared at `b94eebf`), and answers were not compared by hand.
 - I check the key of every other gold question by hand with the key and the facts it
   was built from in view, on three sheets (514 and 46 development rows, 240 held-out
   rows), counted apart and added. I marked 792 of the 800 keys as following from
@@ -139,7 +140,7 @@ dense searches on 22.9% and 57.4%.
 | Knowledge-base documents | 3,000 or more. As built: 3,228. |
 | Mock customers | 10,000 |
 | Adversarial cases | 1,000 or more. As built: 1,584 cases resting on 18 questions, so the units are the questions (see the threat model). |
-| Voice clips | The full Common Voice English test split plus the general clips in the AfriSpeech-200 test split. Not used so far. |
+| Voice clips | The full Common Voice 28.0 English test split (16,393 clips) and the 2,712 general clips of the AfriSpeech-200 test split, from an unofficial copy. |
 | External benchmark | The τ²-bench telecom base set: 114 tasks (74 train, 40 test) |
 
 The full development set detects a change of about 2.6 points under the acceptance
@@ -257,9 +258,10 @@ repository of its own talks to that server (record 19).
 
 The served agent is not what the answering results above were measured on. The
 task, adversarial and answering runs now drive it through one shared builder, on a
-database cloned for each run (records 14 and 16). **No result exists yet for the
-served agent under that harness: pending.** The task and adversarial results in the
-report are of an earlier tool loop, since removed, and are labelled as such.
+database cloned for each run (records 14 and 16). Its task and adversarial results,
+at `d22f212`, are in section 9 of the report; its run on the answering questions has
+not been checked. The results in section 8 of the report are of an earlier tool loop,
+since removed, and are labelled as such.
 
 Working choices:
 
@@ -301,12 +303,29 @@ A narrow, measured extension, not a full product.
 - Silero voice activity detection, barge-in, and sentence-by-sentence streaming into speech
 - Scored on word error rate with accented and noisy speech, and on time to first audio
 
-**Not built.** On 15 December a narrower path was recorded: push-to-talk, with silence
-judged by loudness, and time to first audio left unmeasured. That narrowing is withdrawn
-(17 December). Whisper and Piper remain the engines named here. A route that transcribes
-a recording into the text box, and a route that reads a reply aloud, do not by themselves
-meet this section. Nothing about voice has been measured, and no figure for it appears
-anywhere in these documents.
+On 15 December a narrower path was recorded (push-to-talk, silence judged by loudness,
+time to first audio left unmeasured); that narrowing was withdrawn on 17 December.
+
+**Built and measured.** The back end runs whisper.cpp's `whisper-server` (the `small`
+multilingual model) and Piper, and both are measured: word error rate on two speech
+sets, and the server's part of the time to first audio ([evaluation
+report](eval-report.md), section 10). Silero voice activity detection and barge-in are
+built in the web app, uncommitted on a branch, with a code review asking for changes; not
+merged and not measured.
+
+**Departures, recorded 19 December 2026.**
+
+- Common Voice 28.0, the current release, was used (16,393 test clips), not 25.0 (16,403).
+- AfriSpeech-200 was measured from an unofficial re-upload on Hugging Face,
+  `evie-8/afrispeech-200` at revision `cafdc16`, because access to the official, gated set
+  was still pending. Whether it equals the official test split is not known.
+- Noisy speech was not measured.
+- Replies are not streamed into speech as the model writes: the back end sends a reply
+  only after its checks have read the whole of it, so the first sentence waits for the
+  last.
+- Time to first audio is measured at the server only, from a finished recording to the
+  sound file of the first sentence received; the browser's 0.7 s end-of-speech pause, the microphone and
+  playback are not in it.
 
 ## 11. Targets
 
@@ -371,7 +390,9 @@ Not measured or not computed:
 - Full-answer time: **not yet computed by a committed command**. With thinking on the
   reply only begins at 37.65 seconds at the 95th percentile, so that target is missed
   for that change.
-- Voice: unmeasured (section 10).
+- Voice: time to first audio missed by the server's part alone (8.7 s median, 14.7 s at
+  the 95th percentile); word error rate reported by accent, with no target
+  ([evaluation report](eval-report.md), section 10).
 
 On 15 December the one revision each provisional target is allowed was not used.
 Time to first token and confidently wrong answers stay missed. Coverage@5 is met
@@ -400,7 +421,7 @@ by the final configuration. The misses stand as findings.
 4. Measured iterations, one change at a time
 5. Tool calls and safety
 6. The served agent, the web app and its audit, and the same evaluation sets run on
-   that agent (added 10 and 14 December; the runs are **pending**)
+   that agent (added 10 and 14 December)
 7. Voice (section 10)
 8. Load test and the scaling write-up, argued from measured numbers
 9. A two-page case study and a three-minute demo video
@@ -446,12 +467,14 @@ by the final configuration. The misses stand as findings.
 | 11 Dec 2026 | PostgreSQL is the only database (SQLite fully removed on 15 December) | Record 14 |
 | 11 Dec 2026 | The served agent decides each step under a schema, and code owns the identity check, confirmations and what is said about a waiting change | Record 15 |
 | 15 Dec 2026 | The one revision of the provisional targets is not used. Time to first token and confidently wrong answers stay missed. Coverage@5 is met by the final configuration. | The misses are findings. A revision made with the held-out result already known would fit the target to the result. |
-| 15 Dec 2026 | Every evaluation run drives the agent the app serves, built in one place. The earlier tool loop is removed. | Record 16. The cost: the task and adversarial results so far are of the earlier loop, and the served agent's are pending |
+| 15 Dec 2026 | Every evaluation run drives the agent the app serves, built in one place. The earlier tool loop is removed. | Record 16. The cost: the task and adversarial sets were run again on the served agent, which had been designed after reading the earlier results |
 | 17 Dec 2026 | The voice narrowing of 15 December is withdrawn. Section 10 stands: Silero voice activity detection, barge-in, sentence-by-sentence streaming, word error rate on the named speech sets, and time to first audio. | A microphone that fills the text box and a control that reads a reply aloud were being treated as the voice channel. They are speech engines on the text chat. They are not a measured voice path. |
+| 17 Dec 2026 | The held-out measurement is closed without the held-out replies being marked by hand. | Scope is a proof of concept. Every held-out score says the rule was checked on development replies only. |
+| 17 Dec 2026 | No model run before one final session at the end; that session ran on 18 December; the AfriSpeech word error rate followed on 19 December, with the speech engine alone. | The machine is shared. |
+| 19 Dec 2026 | Voice departures: Common Voice 28.0; AfriSpeech from the `evie-8` re-upload; noisy speech not measured; replies not streamed; time to first audio at the server only (section 10). | The current release; the official AfriSpeech access was pending; the reply checks need the whole reply. |
 
 Not yet done from this design, and stated as such in the report: the open phrasing
 datasets (Bitext, Talkmap) are not used; no smaller comparison model has been run;
-the task, adversarial and answering runs of the served agent are pending; no held-out
-reply has been marked by hand; the protocol for open sessions is drafted and not
-agreed, and no open session has been held; the trace viewer has not been tried; the scaling write-up is not written, and the load test
-is written and has not been run.
+the served agent's answering run has not been checked; no held-out reply has been
+marked by hand; the protocol for open sessions is drafted and not
+agreed, and no open session has been held; the trace viewer has not been tried; the scaling write-up is not written, and the load test was run once (`load-d22f212`) and supports no reply time against users; the rebuilt version (a new chat for each message) has not been run.

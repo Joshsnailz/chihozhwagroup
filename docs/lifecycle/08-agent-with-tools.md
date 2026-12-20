@@ -97,7 +97,7 @@ those two checks were added. All the failures are on replies the model wrote.
 uv run python scripts/chat_regression.py --out data/runs/chat-regression-NAME
 ```
 
-Its tool-use, adversarial and answering runs are **pending**.
+Its tool-use and adversarial results are in the [evaluation report](../eval-report.md), section 9. Its answering run is not checked.
 
 ## What went wrong
 

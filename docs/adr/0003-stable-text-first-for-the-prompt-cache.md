@@ -65,8 +65,10 @@ answers stay missed. Coverage@5 is met by the final configuration.
   own search time and little else. Measured: the figures above.
 - The served agent makes more than one request to the model in a turn (a decision,
   then a search or a tool, then a reply), so its wait is a different quantity from
-  this record's first token and is never set beside it. Its measured wait is
-  **pending**.
+  this record's first token and is never set beside it. Its wait is recorded as
+  `wait_for_reply_s` in the answering runner's rows and as timings a turn in task and
+  adversarial rows, and is not reported as a latency. The one measured wait reported is
+  the server's reply time inside time to first audio (evaluation report, section 10).
 - With several clients, each needs its own cache slot or they evict each other
   (record 12).
 

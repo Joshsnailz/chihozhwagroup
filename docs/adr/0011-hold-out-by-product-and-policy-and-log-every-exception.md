@@ -103,9 +103,10 @@ The fuller table is in the report.
 - The known data defects are kept, not fixed (record 18), so no held-out answer key
   changed after the run. 34 held-out questions have a key known to be wrong by its
   id, and the result is given a second time without them in the report.
-- The agreement of my 60 held-out blind labels with the keys is **pending**: the
-  command that works it out prints the keys, so it is run only after I have marked
-  the held-out replies. No held-out question, key or reply is quoted in any document.
+- The held-out measurement was closed on 17 December without the held-out replies
+  being marked. My 60 held-out blind labels, labelled on 9 December before the held-out runs, without the answer key in view (the facts files and knowledge base in view), under the dated exception of that day, and compared at `b94eebf`, match the keys'
+  action in 59 of 60 (Wilson 91.1 to 99.7%); answers were not compared by hand. The command ran with its
+  output to a file only. No held-out question, key or reply is quoted in any document.
 
 ## Sources
 

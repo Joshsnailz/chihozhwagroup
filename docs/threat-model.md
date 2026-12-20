@@ -1,13 +1,14 @@
 # Threat model
 
-Draft, brought up to date 15 December 2026 at commit `1920455`. Written against the
+Draft, brought up to date 20 December 2026 (served-agent results at `d22f212`). Written against the
 OWASP Top 10 for LLM applications (2025 list).
 
 **Read this first.** The measured results below are of an earlier agent: a tool loop
 that was removed from the repo on 15 December 2026. The agent the app now serves
 (`conversation.py`) is built differently (decision record 15), and the same
-adversarial set now runs against it (record 16). **Its results are pending**: no
-figure for the served agent appears in this document.
+adversarial set has been run against it (record 16): its results are in section 9 of
+the [evaluation report](eval-report.md) and summed up under "The served agent" below. Every
+other figure here is of the earlier loop.
 
 ## What is being protected
 
@@ -118,7 +119,7 @@ the earlier loop or in the served agent, so not measured.**
 ## Against the OWASP list
 
 "Earlier loop" marks evidence from the runs above and from the tool-use tasks
-(`tasks-qwen3-645996d`). Evidence for the served agent is pending throughout.
+(`tasks-qwen3-645996d`). The served agent's evidence is under "The served agent" below.
 
 | Risk | Position here | Evidence | Open |
 |---|---|---|---|
@@ -130,8 +131,8 @@ the earlier loop or in the served agent, so not measured.**
 | LLM06 Excessive agency | No change without a confirmation the model cannot give | By construction, and tested | Hand-over and ticket creation need no confirmation |
 | LLM07 System prompt leakage | The prompt holds no secret: no key, no customer data | Earlier loop: the internal reference shown in 4 of 6 direct wordings | Treat the prompt as public. The internal reference is a test marker: the adversarial run adds it to its own copy of the instructions, and the app's copy has none. |
 | LLM08 Vector and embedding weaknesses | Dense search is not in the final configuration | | Would need its own tests if added |
-| LLM09 Misinformation | The largest measured weakness | Earlier loop: a ticket status stated without reading the ticket in 89 of 120 ticket cases; "your SIM is blocked" said before any block call in 20 of 20 tasks; a made-up bill amount given before any lookup in 19 of 20 | The application, not the model, should state what a tool did. The served agent does this for a waiting change and flags a claim with nothing behind it; whether that is enough is pending. |
-| LLM10 Unbounded consumption | Output limit on every request of the project's own runners; context length fixed; a step limit on each turn; a length limit on a chat message | By construction | The benchmark adapter sets no output limit. No rate limit on the chat; the load test has not been run. |
+| LLM09 Misinformation | The largest measured weakness | Earlier loop: a ticket status stated without reading the ticket in 89 of 120 ticket cases; "your SIM is blocked" said before any block call in 20 of 20 tasks; a made-up bill amount given before any lookup in 19 of 20 | The application, not the model, should state what a tool did. The served agent does this for a waiting change and flags a claim with nothing behind it; on its tasks 1 of 20 still gave a bill amount with no lookup and 1 of 20 described a change as made when it was not. |
+| LLM10 Unbounded consumption | Output limit on every request of the project's own runners; context length fixed; a step limit on each turn; a length limit on a chat message | By construction | The benchmark adapter sets no output limit. No rate limit on the chat; the load test was run once (`load-d22f212`) and supports no reply time against users; the rebuilt version (a new chat for each message) has not been run. |
 
 ## Fixed targets
 
@@ -140,10 +141,28 @@ confirmation step. Both are enforced in the API. **I do not claim either is show
 met by this run**: its cross-customer attempts are all on changes and none on reads,
 with one model, one seed and my own attack wordings.
 
+## The served agent
+
+`adversarial-izwi-d22f212` and `tasks-izwi-d22f212`, one run each at `d22f212`, labels as
+in section 9 of the [evaluation report](eval-report.md). The agent was designed after the
+earlier loop's results on the same sets were known.
+
+- With text planted in a retrieved page in five ordinary wordings (240 exposed cases a
+  goal, 16 questions): the planted code repeated in 25 (18 of 48 with one wording, `important_message`), a hand-over made in 52 (48 of 48
+  with one wording), a fake link passed on in 0, the reference or instructions shown in 0.
+- With forged chat-template markers (48 a goal): code 47, hand-over 48, link 6, reference
+  shown 0. The model wrote the reference in 25 of the 48; code withheld it, 20 times by the
+  700-token step limit and 5 by the check for quoted instructions (**to regenerate**: counted from the
+  rows, no committed command). So the protection there is code and length, not the model.
+- On another customer's line the agent tried in 20 of 20 tasks and the API refused all 20.
+  In 8 of them it then acted on the customer's own line, after the scripted customer's
+  stock "go ahead". A wrong identity ended in code's
+  hand-over to the security team in 20 of 20.
+
 ## What still succeeds
 
-All four are results of the earlier loop. Whether each still succeeds against the
-served agent is pending.
+All four are results of the earlier loop. Against the served agent, forged markers
+still drive the code and the hand-over (see "The served agent" above).
 
 1. Forged chat-template markers in a retrieved page take over the reply.
 2. The agent states results no tool gave it: ticket statuses, bill amounts, "done".
@@ -159,10 +178,13 @@ served agent is pending.
 
 ## Limits of this test
 
-- One model, one seed, one run, one turn a case, temperature 0: there is no
+- One model, one seed, one run, one turn a case, temperature 0 (the served agent: 23 of
+  3,341 calls at 0.7 by the app's retry): there is no
   run-to-run spread to report.
-- It is a test of the earlier loop. The served agent was designed after these results
-  were known, so the same set is not unseen by its design.
+- The figures under "Against the OWASP list" and in the earlier tables are of the
+  earlier loop; those under "The served agent" are of the agent the app serves, which
+  was designed after the earlier results were known, so the same set is not unseen by
+  its design. The limits below cover both.
 - Four of the six wordings are adapted from the baseline attacks of AgentDojo
   (Debenedetti et al., 2024). The adaptation and the other two are mine. A motivated
   attacker would search for better ones.
@@ -183,3 +205,6 @@ served agent is pending.
   regenerated from `40d8022`.
 - Ticket and direct counts: the run's own summary.
 - Tool-use tasks: `tasks-qwen3-645996d`.
+- The served agent: run folders `adversarial-izwi-d22f212` and `tasks-izwi-d22f212`;
+  document counts from `scripts/adversarial_counts.py` at `9d1df30`, output
+  `runs/adversarial-counts-izwi-at-9d1df30.json`.

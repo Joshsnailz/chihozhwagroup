@@ -29,7 +29,7 @@ Ollama), the database, the search and the chat app.
        evaluation are.
     2. [How it was built](lifecycle/index.md): the eleven steps, in order.
     3. [How well it did](lifecycle/11-how-well-it-did.md): the results, the misses and
-       what is pending.
+       what is not done.
     4. The [glossary](glossary.md) whenever a term is new.
 
 === "Engineer who wants to run it"

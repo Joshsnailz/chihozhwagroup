@@ -286,10 +286,14 @@ uv run pytest tests/test_conversation.py tests/test_assembly.py
   customer's message, and a separate step that labelled each message. The label step's
   off-topic route met its mark exactly at the threshold, and hand-overs were no better
   with it (record 15).
-- The only evidence for this agent is the scripted chat regression, in-sample: 11 of 13
+- Besides the tool-use tasks and the adversarial set (evaluation report, section 9), its
+  evidence is the scripted chat regression, in-sample: 11 of 13
   conversations passed every check, one run. Its four known failing turns: it does not
   give the named-contact route when asked about someone else's account; it used a
   nickname offered for itself as the customer's name; it offered to chat about the
   weather; and it took laughter as a request to stop.
-- Its results on the tool-use tasks, the adversarial set and the answering questions are
-  **pending**.
+- Its run on the answering questions has not been checked. Two faults found by the
+  task run: refused on another customer's line, it acted on the customer's own line in
+  8 of 20 tasks; and the fix-time check withdrew the model's reply in 9 of 10 outage tasks with an
+  outage, each time correct by a reading of the replies (**to regenerate** by my own reading;
+  changed in `9d1df30`, not run again).

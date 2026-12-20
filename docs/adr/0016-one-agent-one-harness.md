@@ -1,7 +1,7 @@
 # 16. One agent, one harness: every evaluation run drives the agent the app serves
 
 Status: accepted, 14 December 2026. Built on 15 December 2026 (commit `1920455`). Its
-first results are **pending**.
+task and adversarial results, at `d22f212`, are in section 9 of the evaluation report.
 
 ## Context
 
@@ -112,5 +112,5 @@ exists so that they are not explanations after the fact.
 - `src/chihozhwagroup/assembly.py` (the one builder), `harness.py` (the run's
   database, record and rows), `tasks.py`, `adversarial.py`, `answering.py`,
   `server.py`, `scripts/chat_regression.py`, and their tests.
-- No figure in this record is a measurement of the served agent. Every such figure
-  is **pending**.
+- No figure in this record is a measurement of the served agent. Those are in the
+  evaluation report, section 9.

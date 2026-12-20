@@ -122,7 +122,9 @@ uv run python -m chihozhwagroup.tasks run --tasks data/tasks/tasks.jsonl --out d
 ```
 
 The load test runs as a process of its own against a running server; its command is at
-the top of `loadtest/locustfile.py`. It has **not been run**.
+the top of `loadtest/locustfile.py`. It was run once at `d22f212` (evaluation report,
+section 10); that run supports no reply time against users, and the version rebuilt after
+it (a new chat for each message) has not been run.
 
 ## Settings
 

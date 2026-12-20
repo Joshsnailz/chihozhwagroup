@@ -8,7 +8,7 @@ analysis, with every measured count, is the [threat model](../threat-model.md).
 !!! warning "Which agent the numbers are about"
     Every measured result on this page is of an **earlier tool loop**, removed from the
     repository on 15 December 2026. The same adversarial set run against the agent the
-    app serves is **pending**.
+    app serves is in the [evaluation report](../eval-report.md), section 9.
 
 ## The OWASP Top 10 for LLM applications
 

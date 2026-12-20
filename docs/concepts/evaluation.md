@@ -125,7 +125,7 @@ PASS_MARK = {"kappa_at_least": 0.80, "interval_low_at_least": 0.60, "shares_with
 The two checks are on different rows, made differently, and are not pooled. On answers
 alone (the part of the score a change moves), the rule's kappa is 0.73 (0.49 to 0.91) on
 87 rows. No reranked reply, no reply made with thinking on and no held-out reply has been
-marked by hand; the 60-row sheet of held-out replies is **pending**.
+marked by hand; the 60-row sheet of held-out replies was closed unmarked.
 
 ## LLM-as-judge, and why it was not used
 

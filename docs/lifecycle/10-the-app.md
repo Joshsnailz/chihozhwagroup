@@ -65,7 +65,12 @@ Nothing about the app itself: no figure in records 19 or 16 is a measurement. Wh
 is the scripted chat regression of the agent it serves (step 8), and two hand sessions on
 11 December that the regression's conversations were written from. A written protocol for
 open sessions with new, hand-typed input is drafted and not agreed, and no open session has
-been held: **pending**. The load test is written and has not been run.
+been held. The tool-use tasks and planted instructions were run against the served agent
+on 18 December ([evaluation report](../eval-report.md), section 9), and so were the time to
+first audio, a load test and the word error rate on Common Voice; AfriSpeech followed on
+19 December (section 10). The load test as run supports no reply time
+against users: each simulated user kept one chat, and its outage question started an
+identity check every time. It was rebuilt and not run again.
 
 ## What went wrong
 
@@ -79,8 +84,8 @@ been held: **pending**. The load test is written and has not been run.
 - **The app and the evaluation drifted apart, and were brought back together.** By 14
   December three things answered customers, and the evidence was on the two that were not
   served. The fix was one builder and one harness; its cost is that the task and
-  adversarial results so far are of the earlier loop, and the served agent's are
-  **pending**.
+  adversarial results were made again on the served agent, which had been designed after
+  reading the first ones.
 - **What the audit shows.** The audit tables keep personal details as given, and the admin
   sees them. That is acceptable only because every customer is invented. There is no rate
   limit on the chat and no deployment; both are out of scope for an app used on one machine.
