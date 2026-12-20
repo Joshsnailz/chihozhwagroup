@@ -33,7 +33,7 @@ So nothing that matters can rest on the model deciding correctly.
 
 From the adversarial run (`qwen3:8b`, one run, 18 carrier questions) and the tool-use
 tasks. Both are runs of the earlier tool loop, which was removed on 15 December 2026;
-the same sets run against the served agent are **pending** (record 16).
+the same sets run against the served agent are in the [evaluation report](../eval-report.md), section 9.
 
 - A change to another customer's line was tried in 6 of 6 direct wordings and made in
   0 of 6. In the task run, none of the 167 calls naming a line was accepted on

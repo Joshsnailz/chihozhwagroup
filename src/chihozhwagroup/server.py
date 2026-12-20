@@ -22,7 +22,9 @@ name. It holds, in one process:
   transcript and sends it through the message route, so a spoken turn is recorded exactly
   as a typed one. A reply is spoken by asking for a WAV of its text. Nothing said is kept
   or logged. With a tool or a model file missing the app runs without voice, and these
-  routes say so.
+  routes say so. Speech is heard by whisper-server, kept running with the model loaded: it
+  is started when a chat is opened or `POST /api/voice/warm` is called (neither waits for
+  it), stopped after `--whisper-idle-minutes` with no recording, and stopped with the app.
 
 `create-admin` asks for the password at a prompt. It is never taken from a file, an
 argument or the environment, and only its argon2 hash is stored.
@@ -42,6 +44,8 @@ import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated, Any
 
 import sqlalchemy as sa
@@ -226,10 +230,21 @@ def create_app(
     world: sa.Engine | None = None,
     names: dict[str, str] | None = None,
     speech: voice.Voice | None = None,
+    about: dict[str, Any] | None = None,
 ) -> FastAPI:
     """The app over one store, one agent and, for the admin's customer pages, the engine
     of the mock world. Without `speech` the voice routes answer that voice is not set up."""
-    app = FastAPI(title="Chihozhwa Group support app", docs_url=None, redoc_url=None)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        # The speech engine is a process of its own: it goes when the app does.
+        if speech is not None:
+            speech.close()
+
+    app = FastAPI(
+        title="Chihozhwa Group support app", docs_url=None, redoc_url=None, lifespan=lifespan
+    )
     app.add_exception_handler(RequestValidationError, invalid_request)
     if hosts is not None:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(hosts))
@@ -247,10 +262,21 @@ def create_app(
 
     def warm() -> None:
         threading.Thread(target=assistant.warm, daemon=True).start()
+        warm_voice()
+
+    def warm_voice() -> bool:
+        """Start the speech engine on a thread of its own, so nothing waits for it. Whether
+        there is one to start."""
+        if speech is None or speech.server is None:
+            return False
+        threading.Thread(target=speech.warm, daemon=True).start()
+        return True
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok"}
+        # What is served, so a measurement can record it: the commit, the chat model, the
+        # speech engine's version and model file.
+        return {"status": "ok", **(about or {})}
 
     # Customer chat
 
@@ -472,6 +498,12 @@ def create_app(
             "max_audio_seconds": voice.MAX_AUDIO_SECONDS,
             "max_speak_characters": voice.MAX_SPEAK_CHARACTERS,
         }
+
+    @app.post("/api/voice/warm", status_code=202)
+    def voice_warm() -> dict[str, bool]:
+        """Start the speech engine now, if it is not running, without waiting for it: the
+        web app calls this when the customer opens voice."""
+        return {"warming": voice_ready()["speech_to_text"] and warm_voice()}
 
     @app.post("/api/chat/sessions/{session_id}/voice/transcribe")
     async def transcribe(session_id: str, request: Request) -> JSONResponse:
@@ -817,21 +849,71 @@ def staffed_clock(areas: list[Any], now: dt.datetime) -> Callable[[], tuple[bool
     return staffed
 
 
-def build(args: argparse.Namespace) -> FastAPI:
-    """The app as `serve` runs it: the database migrated, the world API in process."""
+def load_models(assistant: Assistant, speech: voice.Voice | None) -> None:
+    """Load the chat model with its instructions read, and start the speech engine, before
+    the app takes a request, so the first customer does not wait for either. The chat model
+    is needed: without it this stops `serve`. Voice is not: the app runs without it."""
+    started = time.perf_counter()
+    print(f"Loading {assistant.client.model} and reading Izwi's instructions...", flush=True)
+    assistant.warm(every_s=0)
+    if not assistant.warmed():
+        raise SystemExit(
+            f"Could not load {assistant.client.model}. Is Ollama running, and is the model pulled?"
+        )
+    print(f"Chat model ready in {time.perf_counter() - started:.1f} s.", flush=True)
+    if speech is None or speech.server is None or not speech.availability()["speech_to_text"]:
+        return
+    started = time.perf_counter()
+    print("Starting the speech engine...", flush=True)
+    if speech.warm():
+        print(f"Speech engine ready in {time.perf_counter() - started:.1f} s.", flush=True)
+    else:
+        print(
+            "The speech engine did not start now; it is tried again when a chat opens.",
+            flush=True,
+        )
+
+
+def build(args: argparse.Namespace, *, load: bool = False) -> FastAPI:
+    """The app as `serve` runs it: the database migrated, the world API in process. With
+    `load`, the models are loaded before this returns."""
     from chihozhwagroup import config
     from chihozhwagroup.assembly import assemble
 
     url = config.database_url()
     built = assemble(url, args.facts, args.model, args.base_url, args.rerank)
     engine = db.make_engine(url, schema="app")
+    speech = voice.Voice(
+        args.whisper_model,
+        args.piper_voice,
+        server=voice.WhisperServer(args.whisper_model, idle_s=args.whisper_idle_minutes * 60),
+    )
+    if load:
+        load_models(built.assistant, speech)
     return create_app(
         Store(engine),
         built.assistant,
         world=engine,
         names=plan_names(built.areas),
-        speech=voice.Voice(args.whisper_model, args.piper_voice),
+        speech=speech,
+        about=served(args),
     )
+
+
+def served(args: argparse.Namespace) -> dict[str, Any]:
+    """What `/api/health` says is served: the commit of this code (marked `-changed` when
+    files differ from it), the chat model, and the speech engine's version and model file."""
+    from chihozhwagroup import provenance
+
+    model = Path(args.whisper_model)
+    return {
+        "commit": provenance.commit(),
+        "chat_model": args.model,
+        "speech_engine": voice.engine_version(),
+        "whisper_model": str(model),
+        "whisper_model_sha256": provenance.file_hash(model) if model.is_file() else None,
+        "piper_voice": str(args.piper_voice),
+    }
 
 
 def create_admin(email: str, reset: bool) -> None:
@@ -859,6 +941,14 @@ def create_admin(email: str, reset: bool) -> None:
         print(f"Admin {email} created.")
 
 
+def whisper_model_default() -> str:
+    """The model file `serve` reads: `CHIHOZHWA_WHISPER_MODEL` where it is set, so the model
+    can sit on the internal disk while the rest of the data is on the external drive."""
+    from chihozhwagroup.config import Settings
+
+    return Settings().whisper_model or "data/models/whisper/ggml-small.bin"
+
+
 def main(argv: list[str] | None = None) -> None:
     from chihozhwagroup.config import data_path
 
@@ -871,7 +961,16 @@ def main(argv: list[str] | None = None) -> None:
     serve.add_argument("--facts", type=data_path, default="facts")
     serve.add_argument("--rerank", type=data_path, default="data/models/ms-marco-MiniLM-L6-v2")
     serve.add_argument(
-        "--whisper-model", type=data_path, default="data/models/whisper/ggml-small.bin"
+        "--whisper-model",
+        type=data_path,
+        default=whisper_model_default(),
+        help="the Whisper model file; CHIHOZHWA_WHISPER_MODEL in the environment or .env",
+    )
+    serve.add_argument(
+        "--whisper-idle-minutes",
+        type=float,
+        default=30,
+        help="stop the speech engine after this long with no chat opened and no recording heard",
     )
     serve.add_argument(
         "--piper-voice", type=data_path, default="data/models/piper/en_GB-alba-medium.onnx"
@@ -886,11 +985,13 @@ def main(argv: list[str] | None = None) -> None:
     if not args.rerank.is_dir():
         raise SystemExit(f"{args.rerank} is not a folder, so there is no reranker to load.")
     # The app runs without voice: its routes then say that voice is not set up.
-    missing = voice.Voice(args.whisper_model, args.piper_voice).availability()["missing"]
+    missing = voice.Voice(
+        args.whisper_model, args.piper_voice, server=voice.WhisperServer(args.whisper_model)
+    ).availability()["missing"]
     if missing:
         print(f"Voice is not set up. Missing: {', '.join(missing)}.", flush=True)
     # Loopback only: there is no TLS here, and the process holds the harness key.
-    uvicorn.run(build(args), host="127.0.0.1", port=args.port, log_level="warning")
+    uvicorn.run(build(args, load=True), host="127.0.0.1", port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":

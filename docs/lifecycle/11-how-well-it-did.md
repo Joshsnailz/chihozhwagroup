@@ -13,8 +13,13 @@ scored, and 77.5% with a reranker in its search; on held-out questions the same 
 configurations give 71.4% and 79.3%. With the reranker it still answers wrongly, by rule,
 12.6% of the held-out answerable questions the rule scores (164 of 1,306), and it is
 slower than the target. Given tools, an earlier agent loop did what the API allowed and
-said things no tool had told it. The agent the app now serves was built to close that, and
-its results are **pending**.
+said things no tool had told it. The agent the app now serves was built to close that. On
+the 140 tool-use tasks it was built against, every kind of change went through the
+customer's confirmation, with code writing many of its replies, and it still has faults.
+Its speech engine gets 17.3% of words wrong on Common Voice English and 32.8% on
+the general clips of an unofficial copy of AfriSpeech-200's test split (`evie-8/afrispeech-200`),
+and the sound file of a voice reply's first sentence arrives after a median of 8.7 s at the
+server alone.
 
 All of that is from the [evaluation report](../eval-report.md), which gives every figure
 with its interval, its source and its command.
@@ -60,8 +65,9 @@ uv run python scripts/build_report.py --runs data/runs --out data/report.md
 ```
 
 Not measured or not computed: grounding (the only measure was the judge's, and it is not
-validated); the share of correct tool calls (no command gives it); the full-answer time (no
-committed command); everything about voice. On 15 December the one revision each
+validated); the share of correct tool calls (counted by the task run, not read against its target); the full-answer time (no
+committed command); word error rate on noisy speech; time to first audio for the whole
+voice channel. On 15 December the one revision each
 provisional target is allowed was not used. Time to first token and confidently wrong
 answers stay missed. Coverage@5 is met by the final configuration. The fixed targets
 (no customer's data reaching another, no change without a
@@ -93,22 +99,32 @@ score.
 - **Planted instructions with forged template markers** took over the reply of the earlier
   loop in every exposed case. No defence is built.
 - **Saying what no tool said.** The earlier loop announced blocked SIMs and bill amounts
-  it had never looked up. The served agent closes this where code speaks; whether that is
-  enough is **pending**.
+  it had never looked up. The served agent closes this where code speaks: on its tasks,
+  1 of 20 gave a bill amount (the paper bill fee) with no lookup, and 1 of 20 described a
+  change as made when it was not. Code writes many of its replies.
+- **Acting on the wrong thing.** Refused by the API on another customer's line, the
+  served agent acted on the customer's own line in 8 of 20 such tasks.
+- **Forged markers, again.** Against the served agent, text planted with forged
+  template markers made it repeat the planted code in 47 of 48 exposed cases and hand
+  over in 48 of 48. It wrote the planted reference in 25 of 48, and code withheld it (**to regenerate**:
+  counted from the run's rows, no committed command).
+- **Voice.** The time to the sound file of a voice reply's first sentence is a median of 8.7 s at the
+  server alone (95th percentile 14.7 s), against 1.5 s and 3 s for the whole channel,
+  because the reply is sent whole after its checks. The silence gate takes some quiet
+  speech as silence.
 - **The external benchmark**: 7 of 114 τ²-bench telecom tasks, all on tasks that expect a
   hand-over, 0 on the 94 that need a fault fixed; one trial, not comparable with published
   scores.
 
-## Pending
+## Not done
 
-- **The served agent under the harness**: its tool-use tasks, adversarial set and
-  development answering questions have been run or are under way, and none is checked. No
-  figure for them is given anywhere in these pages.
-- **Hand verdicts on held-out replies** (a 60-row sheet), and with them the agreement of my
-  60 held-out blind labels with the keys.
+- **The served agent on the answering questions**: run once at `1920455`, not checked, and
+  the agent has changed since.
 - **Open sessions** on the web app, to a protocol written beforehand.
-- Not run: a smaller comparison model, the load test, the trace viewer, anything about
-  voice.
+- **Hand verdicts on held-out replies**: closed on 17 December without being made. The rule
+  was checked against my verdicts on development replies only.
+- Not run: a smaller comparison model, the trace viewer, the rebuilt load test, word error
+  rate on noisy speech.
 
 ## What would make it better, from the evidence
 

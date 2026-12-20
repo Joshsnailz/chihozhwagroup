@@ -64,8 +64,18 @@ interval, its limits and the command that produces it.
   given and wrong (12.6% of the held-out answerable questions the rule scores, 164 of
   1,306, with reranking, against 5% or fewer) and the wait for the reply to start (5.98 s at the 95th percentile with the
   search in it, against 2 s).
-- Results for the agent the chat app serves, measured through the same tasks and cases,
-  are pending.
+- The agent the chat app serves (Izwi), on the 140 tool-use tasks it was built against:
+  each kind of change went through the customer's confirmation, with code writing many
+  of its replies. It still acts on the customer's own line after the API refuses a call
+  on someone else's, in 8 of 20 such tasks. With forged chat-template markers planted
+  in a page (one run, 16 questions), the planted code was repeated in 47 of 48 exposed cases and a hand-over made
+  in 48 of 48.
+- Its speech engine (whisper.cpp, `small`) gets 17.3% of words wrong on the full Common
+  Voice 28.0 English test split (16.9 to 17.7) and 32.8% (30.9 to 34.9) on the general
+  clips of an unofficial copy of AfriSpeech-200's test split. Before the sound file of a
+  voice reply's first sentence is received, the server alone takes a median of 8.7 s, against a target of 1.5 s for
+  the whole channel. Details and labels are in the [evaluation report](docs/eval-report.md),
+  sections 9 and 10.
 
 ## Status
 
@@ -129,25 +139,36 @@ CHIHOZHWA_VOICE_TESTS=1 uv run pytest -m voice
 
 ## Voice
 
-The design's voice channel is not this. That channel is Silero voice activity detection,
-barge-in, and the reply streamed into speech as the model writes it, scored on word error
-rate by accent and on time to first audio. None of that is built, and none of it has been
-measured.
+What is merged in this repository is the back end of voice: the transcribe and speak
+routes, `whisper-server` kept loaded, and Piper. The hands-free channel described next
+(Silero voice activity detection in the browser and barge-in) is built in the web app
+uncommitted on a branch, with a code review asking for changes; not merged and not measured.
 
-What is built is speech-to-text and text-to-speech on the text chat. The customer holds a
-button and speaks. The recording goes to the back end, which answers with its words
-(`ffmpeg`, then whisper.cpp's `whisper-cli` with the multilingual small model, read as
-English). The web app shows that transcript before it is sent, and sends it through the
-same route as a typed message, so a spoken turn is recorded and audited exactly as a typed
-one. A reply is spoken by the web app a sentence at a time: it asks the back end for a WAV
-of each (Piper, the British English voice `en_GB-alba-medium`). Silence is judged by
-loudness, not by Silero. That is a gap, not the voice design.
+Voice is hands-free. The customer presses the waveform button beside the message box;
+typing is off while they talk, and a voice bubble with captions shows what is heard and
+said. Silero voice activity detection in the browser ends a turn after a pause of 0.7 s,
+the recording goes to the back end, which answers with its words (`ffmpeg`, then
+whisper.cpp with the multilingual small model, read as English), and the words go through
+the same route as a typed message, so a spoken turn is recorded and audited exactly as a
+typed one. The reply is spoken a sentence at a time (Piper, the British English voice
+`en_GB-alba-medium`), and the customer can talk over it to stop it (barge-in). The back
+end sends a reply only once its checks have read the whole of it, so the first sentence
+waits for the whole reply: replies are not streamed into speech as the model writes.
+
+The Whisper model is kept loaded in `whisper-server`, a process of its own on `127.0.0.1`
+and a free port, so it is not read from disk for each recording. `serve` loads the chat
+model and starts it before it takes a request; a chat opened (or `POST /api/voice/warm`)
+starts it again if it was stopped; it is stopped after 30 minutes with no chat opened and
+no recording (`--whisper-idle-minutes`), and when the app stops, so the memory goes back to
+the machine. Word error rate and time to first audio are measured by
+`scripts/measure_wer.py` and `scripts/measure_first_audio.py` (results in section 10 of
+the [evaluation report](docs/eval-report.md)).
 
 Nothing said is kept. A recording exists only in a temporary folder while it is read, and
 neither the sound, the transcript nor a text to speak is logged. What the customer then
 sends as a message is recorded as any message is.
 
-Voice needs `ffmpeg` and `whisper-cli` on the path and the two model files, fetched once
+Voice needs `ffmpeg` and `whisper-server` on the path and the two model files, fetched once
 to the data folder:
 
 ```
@@ -156,12 +177,26 @@ uv run python scripts/fetch_voice_models.py
 
 Without them the app runs as before, and `GET /api/voice` says that voice is not available.
 
-How well it recognises real speech has not been measured. What exists is a check that a
-sentence spoken by the Piper voice is read back, and a first reading of the time it takes
-(`scripts/measure_voice.py`). Nothing has been measured on accented or noisy speech, or
-through a microphone. whisper-cli's voice activity detection is not used, because it needs
-a further model file: a recording with no sound in it is answered as silence by its
-loudness alone, so background noise can still come back as a word nobody said.
+The Whisper model can be kept on another disk than the data folder, so that it loads
+quickly: `CHIHOZHWA_WHISPER_MODEL` in the environment or in `.env` names the file `serve`
+reads in place of `data/models/whisper/ggml-small.bin`, and `--whisper-model` names one for
+a single run. Keep the model's `SOURCE` note beside the copy.
+
+whisper.cpp's voice activity detection is not used, because it needs a further model
+file: a recording with no sound in it is answered as silence by its loudness alone, so
+background noise can still come back as a word nobody said. The same gate takes some
+real quiet speech as silence (112 of 16,393 Common Voice clips): a known defect.
+
+Word error rate by accent is measured on the Common Voice English test split and the
+AfriSpeech-200 general test clips (`scripts/measure_wer.py`, the sets read from local
+folders and never committed, with an interval over speakers), and the server part of the
+voice channel's time to first audio (`scripts/measure_first_audio.py`):
+from a finished recording sent to the back end, through transcription, the checked reply
+and its first sentence spoken. It leaves out the browser voice detector's end-of-speech
+pause of 0.7 s, the microphone, playback and the web proxy, and the back end sends a
+reply only once its checks have read it, so the first sentence waits for the whole reply.
+The results are in section 10 of the [evaluation report](docs/eval-report.md). Nothing has
+been measured on noisy speech or through a microphone.
 
 ## What each file is
 

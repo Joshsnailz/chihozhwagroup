@@ -1,7 +1,7 @@
 # 15. The agent decides each step under a schema, and code owns the identity check, confirmations and what is said about a waiting change
 
 Status: accepted, 11 December 2026. What it replaced was tried on 10 and 11 December
-and removed. Its measured results under the evaluation harness are **pending**.
+and removed. Its task and adversarial results are in section 9 of the evaluation report.
 
 ## Context
 
@@ -129,8 +129,8 @@ named-contact route when asked about someone else's account; it used a nickname
 offered for itself as the customer's name; it offered to chat about the weather;
 and it took laughter as a request to stop.
 
-The tool-use tasks, the adversarial set and the answering questions run against this
-agent are **pending** (record 16). This agent was designed after the earlier results
+The tool-use tasks and the adversarial set run against this agent are in section 9 of
+the evaluation report; its answering run is not checked (record 16). This agent was designed after the earlier results
 on those sets were known, so they are not unseen by its design.
 
 ## Consequences

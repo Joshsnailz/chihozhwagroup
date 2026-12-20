@@ -99,7 +99,7 @@ percentile against 4.45, with the 2-second target missed by both.
 - The agent the app serves searches this way: keyword search, best 50, reranked,
   five shown. Its instructions are its own (record 15), not the baseline prompt, so
   "the final configuration" names the answering pipeline that was measured, and the
-  served agent's own results are **pending** (record 16).
+  served agent's own results are of other sets (report, section 9).
 - A reranker adds a model file to fetch and a search time to every question. On
   development the search alone took 0.60 seconds at the median and 1.61 at the 95th
   percentile.

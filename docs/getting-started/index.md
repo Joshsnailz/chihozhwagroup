@@ -18,8 +18,8 @@ if a page names a module, a script or an option that does not exist.
     one-turn question-answering system with no tools: every answer score in the
     [evaluation report](../eval-report.md) is of it. The **support agent** the app serves
     (`conversation.py`, named Izwi in the app) holds a conversation, searches, uses the
-    mock customer API and runs an identity check. Its own evaluation results are
-    pending. Both run on the same local model.
+    mock customer API and runs an identity check. Its results on the tool-use tasks and
+    planted instructions are in the report's section 9. Both run on the same local model.
 
 ## The short version
 

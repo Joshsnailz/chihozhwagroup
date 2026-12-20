@@ -92,6 +92,6 @@ checks how the rule reads a reply, not whether the key is right.
   rule's last change.
 - **What is still unchecked.** No reranked reply, no reply made with thinking on and no
   held-out reply has been marked by hand. A sheet of 60 held-out replies of the final
-  configuration is written and not yet marked: **pending**.
+  configuration was written and, on 17 December, closed without being marked.
 - **One labeller.** Every label and verdict is mine, so no agreement between people is
   measured.

@@ -120,8 +120,8 @@ side by side as one figure.
 - A key that is a bare number matches any reply that holds that number.
 - The rule was checked by hand on baseline, strict, fused and dense replies only. No
   reranked reply, no reply made with thinking on and no held-out reply has been
-  marked by hand. A sheet of 60 held-out replies of the final configuration is
-  written and not yet marked: **pending**.
+  marked by hand. A sheet of 60 held-out replies of the final configuration was
+  written and, on 17 December, closed without being marked.
 
 ## Consequences
 

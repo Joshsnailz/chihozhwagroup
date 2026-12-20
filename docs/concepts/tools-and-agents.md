@@ -247,7 +247,7 @@ def not_typed(chat: ChatState, given: dict[str, str]) -> list[str]:
     return missing
 ```
 
-## What is measured, and what is pending
+## What is measured, and what is not
 
 - The earlier loop's tool-use and adversarial results are in the
   [evaluation report](../eval-report.md), section 8, labelled as the earlier loop.
@@ -257,5 +257,6 @@ def not_typed(chat: ChatState, given: dict[str, str]) -> list[str]:
   `1920455`, the same saved replies fail 7 of 138 checks; still 11 of 13. An earlier
   count, 5 of 137, is the check before those two checks were added. All the failures
   are on replies the model wrote (counts, not rates; decision record 15).
-- The tool-use tasks, the adversarial set and the answering questions run against the
-  served agent are **pending**.
+- The tool-use tasks and the adversarial set run against the served agent are in the
+  [evaluation report](../eval-report.md), section 9. Its run on the answering questions
+  has not been checked.

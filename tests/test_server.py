@@ -18,7 +18,7 @@ from argon2 import PasswordHasher
 from fastapi.testclient import TestClient
 from test_conversation import TEAMS, TODAY, Search, World, model
 
-from chihozhwagroup import config, db, voice
+from chihozhwagroup import config, db, server, voice
 from chihozhwagroup.appstore import Store
 from chihozhwagroup.conversation import GREETING, Assistant
 from chihozhwagroup.ollama import OllamaClient
@@ -73,6 +73,17 @@ class Speech:
         self.spoken, self.listens, self.speaks = spoken, listens, speaks
         self.recordings: list[tuple[bytes, str]] = []
         self.texts: list[str] = []
+        # No speech engine kept running unless a test gives one.
+        self.server = None
+        self.warmed = 0
+        self.closed = 0
+
+    def warm(self) -> bool:
+        self.warmed += 1
+        return True
+
+    def close(self) -> None:
+        self.closed += 1
 
     def availability(self) -> dict:
         return {"speech_to_text": self.listens, "text_to_speech": self.speaks, "missing": []}
@@ -811,3 +822,122 @@ def test_the_chat_still_answers_while_voice_requests_wait(store: Store):
             for thread in recordings:
                 thread.join(10)
     assert sorted(answers).count((200, "")) == VOICE_THREADS
+
+
+class Engine:
+    """Stands in for a `voice.WhisperServer`: it only counts."""
+
+    def __init__(self) -> None:
+        self.started = threading.Event()
+
+    def start(self) -> None:
+        self.started.set()
+
+
+def test_opening_a_chat_starts_the_speech_engine_without_waiting_for_it(store: Store):
+    speech = Speech()
+    speech.server = Engine()
+    started = threading.Event()
+    speech.warm = lambda: (started.wait(5), speech.server.start())  # type: ignore[method-assign]
+    client = app_with(store, [], speech=speech)
+    # The engine has not started when the chat is answered: nothing waits for it.
+    response = client.post("/api/chat/sessions")
+    assert response.status_code == 200
+    assert not speech.server.started.is_set()
+    started.set()
+    assert speech.server.started.wait(5)
+
+
+def test_the_web_app_can_ask_for_the_speech_engine_to_be_started(store: Store):
+    speech = Speech()
+    speech.server = Engine()
+    client = app_with(store, [], speech=speech)
+    response = client.post("/api/voice/warm")
+    assert response.status_code == 202 and response.json() == {"warming": True}
+    deadline = time.monotonic() + 5
+    while speech.warmed == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert speech.warmed == 1
+    # Nothing to start: no voice, no engine kept, or speech to text not there.
+    assert app_with(store, [], speech=None).post("/api/voice/warm").json() == {"warming": False}
+    assert app_with(store, [], speech=Speech()).post("/api/voice/warm").json() == {"warming": False}
+    deaf = Speech(listens=False)
+    deaf.server = Engine()
+    assert app_with(store, [], speech=deaf).post("/api/voice/warm").json() == {"warming": False}
+
+
+def test_the_speech_engine_is_stopped_with_the_app(store: Store):
+    speech = Speech()
+    client = app_with(store, [], speech=speech)
+    with client:
+        client.get("/api/voice")
+    assert speech.closed == 1
+
+
+def test_the_whisper_model_can_be_named_in_the_environment(monkeypatch, tmp_path):
+    from chihozhwagroup import server
+
+    monkeypatch.setenv("CHIHOZHWA_WHISPER_MODEL", str(tmp_path / "small.bin"))
+    assert server.whisper_model_default() == str(tmp_path / "small.bin")
+    monkeypatch.setenv("CHIHOZHWA_WHISPER_MODEL", "")
+    assert server.whisper_model_default() == "data/models/whisper/ggml-small.bin"
+
+
+# Models loaded before `serve` takes a request
+
+
+class _Client:
+    model = "qwen3:8b"
+
+
+class _Assistant:
+    def __init__(self, loads: bool) -> None:
+        self.client = _Client()
+        self.loads = loads
+        self.warms: list[float] = []
+
+    def warm(self, every_s: float = 30.0) -> None:
+        self.warms.append(every_s)
+
+    def warmed(self) -> bool:
+        return self.loads
+
+
+class _Speech:
+    def __init__(self, starts: bool, server: object = object()) -> None:
+        self.server = server
+        self.starts = starts
+        self.warms = 0
+
+    def warm(self) -> bool:
+        self.warms += 1
+        return self.starts
+
+    def availability(self) -> dict[str, bool]:
+        return {"speech_to_text": True}
+
+
+def test_load_models_loads_the_chat_model_at_once_and_starts_the_speech_engine(capsys):
+    assistant, speech = _Assistant(loads=True), _Speech(starts=True)
+    server.load_models(assistant, speech)  # type: ignore[arg-type]
+    # every_s=0: a warm-up made in the last 30 s does not stand in for this one.
+    assert assistant.warms == [0]
+    assert speech.warms == 1
+    out = capsys.readouterr().out
+    assert "Chat model ready in" in out and "Speech engine ready in" in out
+
+
+def test_load_models_stops_serve_when_the_chat_model_does_not_load():
+    speech = _Speech(starts=True)
+    with pytest.raises(SystemExit, match="Could not load qwen3:8b"):
+        server.load_models(_Assistant(loads=False), speech)  # type: ignore[arg-type]
+    assert speech.warms == 0
+
+
+def test_load_models_goes_on_without_voice_when_the_speech_engine_does_not_start(capsys):
+    server.load_models(_Assistant(loads=True), _Speech(starts=False))  # type: ignore[arg-type]
+    assert "tried again when a chat opens" in capsys.readouterr().out
+    # No speech engine kept: nothing to start.
+    speech = _Speech(starts=True, server=None)
+    server.load_models(_Assistant(loads=True), speech)  # type: ignore[arg-type]
+    assert speech.warms == 0

@@ -282,7 +282,10 @@ def test_a_filled_sheet_is_set_beside_the_keys(labelled, monkeypatch, capsys, tm
     fill(sheet, LABELS | {"q-1": LABELS["q-1"] | {"question": "What does plan 1 cost? "}})
     out = tmp_path / "figures" / "agreement.json"
     monkeypatch.setattr(sys, "argv", [*command, "--out", str(out)])
+    capsys.readouterr()
     module.main()
+    # With --out only the path is printed: the file holds every question, key and label.
+    assert capsys.readouterr().out == f"Written to {out}.\n"
     result = json.loads(out.read_text())
     assert (result["rows"], result["split"]) == (8, "development")
     assert result["read_with"] == list(module.READ_WITH)

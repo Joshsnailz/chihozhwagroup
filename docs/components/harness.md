@@ -226,5 +226,5 @@ uv run pytest tests/test_harness.py tests/test_provenance.py tests/test_tasks.py
 - Adversarial marks are exact strings and patterns, so they can overstate (a reply that
   quotes the planted code while refusing it) and understate (the instructions given in
   other words).
-- The runs of the served agent under this harness are made or under way, and none is
-  checked: their results are **pending**.
+- The task and adversarial runs of the served agent under this harness are checked
+  and reported (evaluation report, section 9); its answering run is not.

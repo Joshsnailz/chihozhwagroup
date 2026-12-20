@@ -68,7 +68,7 @@ chat, and the page did not look or behave like a support chat.
   customer has typed.
 - A written protocol for open sessions (what kinds of new input, how many of each,
   how turns are marked) is drafted and not agreed, and no open session has been
-  held: **pending**.
+  held.
 
 ## Sources
 

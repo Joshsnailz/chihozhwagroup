@@ -178,6 +178,7 @@ uv run pytest tests/test_check_doc_excerpts.py tests/test_chat_regression.py tes
 
 - Some figures in the documents were counted at the time from a run's rows with no
   committed command; they are marked **to regenerate** wherever they appear.
-- The load test is written and has not been run; the trace viewer has not been tried.
+- The load test was run once (`load-d22f212`) and supports no reply time against users; the
+  rebuilt version has not been run. The trace viewer has not been tried.
 - The two external benchmark runs have no run record of their own
   ([decision record 12](../adr/0012-tau-bench-through-the-projects-own-client.md)).

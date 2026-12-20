@@ -1,16 +1,25 @@
 """Speech to text and text to speech on the support app's text chat.
 
-This is not the design's voice channel (Silero voice activity detection, barge-in, the
-reply streamed into speech, scored on word error rate and time to first audio), none of
-which is built.
-
-There is no web code here: `server.py` puts its voice routes over a `Voice`.
+The engines under the web app's hands-free voice channel (Silero voice activity detection,
+barge-in and the reply read aloud a sentence at a time are in the web app). There is no
+web code here: `server.py` puts its voice routes over a `Voice`.
 
 - `Voice.transcribe` takes a browser's recording (WebM or Ogg with Opus, MP4, WAV). `ffmpeg`
-  turns it into 16 kHz mono WAV in a temporary folder, and `whisper-cli` (whisper.cpp)
-  reads that with the model file, as English. The text comes back with whisper's marks
-  for what is not speech (`[BLANK_AUDIO]`, `(music)`) taken out. An empty text is the
-  answer for silence.
+  turns it into 16 kHz mono WAV in a temporary folder, and whisper.cpp reads that with the
+  model file, as English. The text comes back with whisper's marks for what is not speech
+  (`[BLANK_AUDIO]`, `(music)`) taken out. An empty text is the answer for silence.
+- whisper.cpp is run one of two ways. Given a `WhisperServer`, as the app is, it is
+  `whisper-server` kept running with the model loaded, on `127.0.0.1` and a free port,
+  and each WAV is posted to its `/inference` route: the model is read from disk once,
+  not for every recording. `serve` starts it before it takes a request, a chat opened
+  starts it again if it was stopped (`Voice.warm`), and it is stopped after `idle_s` with
+  no chat opened and no recording heard, so the shared machine gets the memory back, and
+  when the app stops. It runs in a session of its own, so a `serve` killed outright (not
+  stopped) leaves it running, holding about 0.85 GB, until it is killed by hand
+  (`pkill whisper-server`). There is never more than one. If it has died
+  or stops answering mid-request, it is started again once; a second failure is the same
+  `Failed` as before. Without one, `whisper-cli` is run for each recording, reading the
+  model file each time (`scripts/measure_voice.py` still times that way).
 - `Voice.speak` gives a WAV of a short text, spoken by a Piper voice through its Python
   package on `onnxruntime`. The voice is loaded at the first call and kept.
 - `Voice.availability` says which of the two can work and what is missing, by looking for
@@ -19,7 +28,8 @@ There is no web code here: `server.py` puts its voice routes over a `Voice`.
 Nothing a customer says is kept. The recording and the WAV made from it exist only in a
 temporary folder that is removed before `transcribe` returns, whether it worked, failed or
 ran out of time. Neither the audio, the transcript nor a text to speak is logged, here or
-by the tools, and the errors raised here carry fixed messages, never what was said.
+by the tools (whisper-server's own output goes nowhere), and the errors raised here carry
+fixed messages, never what was said.
 
 Limits: a recording of at most 30 seconds and 5 MB, a text to speak of at most 600
 characters. Each tool is run with a time limit, without a shell, its arguments as a list.
@@ -38,10 +48,12 @@ read, because the small model writes "you" for a recording with nothing in it. T
 is from a few readings on generated noise, not from microphones.
 """
 
+import atexit
 import importlib.util
 import io
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -52,12 +64,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 import numpy as np
 
 MAX_AUDIO_SECONDS = 30
 MAX_AUDIO_BYTES = 5 * 1024 * 1024
 MAX_SPEAK_CHARACTERS = 600
-FFMPEG, WHISPER_CLI = "ffmpeg", "whisper-cli"
+FFMPEG, WHISPER_CLI, WHISPER_SERVER = "ffmpeg", "whisper-cli", "whisper-server"
+# How long whisper-server may take to load its model and answer, and how long it is kept
+# with no recording heard before it is stopped.
+READY_TIMEOUT_S, IDLE_S = 60, 30 * 60
 FFMPEG_TIMEOUT_S, WHISPER_TIMEOUT_S = 20, 90
 # How long a recording or a text waits for the one before it.
 WAIT_S = 30
@@ -100,6 +116,17 @@ class Failed(VoiceError):
 
 class Busy(Failed):
     """Every voice slot is taken: the request is refused at once, to be tried again."""
+
+
+def engine_version() -> str | None:
+    """whisper.cpp's version, read from where `whisper-server` is installed
+    (`.../Cellar/whisper.cpp/1.9.5/bin/whisper-server` from Homebrew), since the program has
+    no version option. None where the path does not say."""
+    found = shutil.which(WHISPER_SERVER)
+    if found is None:
+        return None
+    match = re.search(r"/Cellar/(whisper[.-]cpp)/([^/]+)/", str(Path(found).resolve()))
+    return f"{match.group(1)} {match.group(2)}" if match else None
 
 
 def on_path(tool: str) -> bool:
@@ -166,6 +193,167 @@ def heard(wav: Path) -> tuple[float, bool]:
     return seconds, loudest < SILENT_BELOW * 32768
 
 
+def free_port() -> int:
+    """A port on 127.0.0.1 that nothing is listening on now."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def server_arguments(model: Path, port: int) -> list[str]:
+    """whisper-server with the model loaded, English, no time stamps, on loopback only."""
+    return [
+        WHISPER_SERVER, "-m", str(model), "-l", "en", "-nt",
+        "--host", "127.0.0.1", "--port", str(port),
+    ]  # fmt: skip
+
+
+class WhisperServer:
+    """One whisper-server process, started when it is first wanted and stopped when it has
+    not been used for `idle_s`. `popen` and `transport` stand in for the process and its
+    HTTP in tests."""
+
+    def __init__(
+        self,
+        model: Path,
+        idle_s: float = IDLE_S,
+        *,
+        popen: Callable[..., Any] = subprocess.Popen,
+        transport: httpx.BaseTransport | None = None,
+        port: Callable[[], int] = free_port,
+        ready_timeout_s: float = READY_TIMEOUT_S,
+    ) -> None:
+        self.model, self.idle_s = model, idle_s
+        self.popen, self.transport, self.port = popen, transport, port
+        self.ready_timeout_s = ready_timeout_s
+        # Held while the process is started or stopped: there is never more than one.
+        self.lock = threading.Lock()
+        self.process: Any = None
+        self.client: httpx.Client | None = None
+        self.timer: threading.Timer | None = None
+        self.in_use = 0
+        self.starts = 0
+        self.watching = False
+
+    def running(self) -> bool:
+        return self.process is not None and self.process.poll() is None
+
+    def start(self) -> None:
+        """Running and answering when this returns, started if it was not."""
+        with self.lock:
+            if self.running() and self.client is not None:
+                self._touch()
+                return
+            self._stop_locked()
+            port = self.port()
+            self.process = self.popen(
+                server_arguments(self.model, port),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self.starts += 1
+            if not self.watching:
+                atexit.register(self.stop)
+                self.watching = True
+            self.client = httpx.Client(
+                base_url=f"http://127.0.0.1:{port}", transport=self.transport, timeout=10
+            )
+            try:
+                self._wait_ready()
+            except BaseException:
+                self._stop_locked()
+                raise
+            self._touch()
+
+    def _wait_ready(self) -> None:
+        assert self.client is not None
+        deadline = time.monotonic() + self.ready_timeout_s
+        while time.monotonic() < deadline:
+            if not self.running():
+                raise Failed("voice_failed", "The speech engine could not be started.")
+            try:
+                if self.client.get("/health").status_code == 200:
+                    return
+            except httpx.TransportError:
+                pass
+            time.sleep(0.2)
+        raise Failed("voice_timed_out", "The speech engine took too long to start.")
+
+    def _touch(self) -> None:
+        """Start the idle count again."""
+        if self.timer is not None:
+            self.timer.cancel()
+        self.timer = threading.Timer(self.idle_s, self._idle)
+        self.timer.daemon = True
+        self.timer.start()
+
+    def _idle(self) -> None:
+        with self.lock:
+            if self.in_use == 0:
+                self._stop_locked()
+
+    def stop(self) -> None:
+        with self.lock:
+            self._stop_locked()
+
+    def _stop_locked(self) -> None:
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        if self.client is not None:
+            self.client.close()
+            self.client = None
+        process, self.process = self.process, None
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+    def _post(self, wav: Path) -> str:
+        with self.lock:
+            client = self.client
+            self.in_use += 1
+        try:
+            if client is None:
+                raise httpx.ConnectError("not started")
+            answer = client.post(
+                "/inference",
+                files={"file": ("speech.wav", wav.read_bytes(), "audio/wav")},
+                data={"temperature": "0.0", "response_format": "json"},
+                timeout=WHISPER_TIMEOUT_S,
+            )
+        finally:
+            with self.lock:
+                self.in_use -= 1
+                self._touch()
+        if answer.status_code != 200:
+            raise Failed("voice_failed", "The recording could not be transcribed.")
+        try:
+            return str(answer.json()["text"])
+        except ValueError, KeyError, TypeError:
+            raise Failed("voice_failed", "The recording could not be transcribed.") from None
+
+    def read(self, wav: Path) -> str:
+        """What whisper heard in a 16 kHz WAV. Started again once if it has died or stopped
+        answering; a second failure, or a request that runs out of time, is `Failed`."""
+        for attempt in (1, 2):
+            self.start()
+            try:
+                return self._post(wav)
+            except httpx.TimeoutException:
+                raise Failed("voice_timed_out", "That took too long. Please try again.") from None
+            except httpx.TransportError:
+                if attempt == 2:
+                    break
+                self.stop()
+        raise Failed("voice_failed", "The recording could not be transcribed.")
+
+
 def load_piper(model: Path) -> Any:
     """The Piper voice of a model file, with the settings file beside it."""
     from piper import PiperVoice
@@ -177,10 +365,15 @@ class Voice:
     """Speech to text with one Whisper model file, text to speech with one Piper voice."""
 
     def __init__(
-        self, whisper_model: Path, piper_voice: Path, run: Runner = subprocess.run
+        self,
+        whisper_model: Path,
+        piper_voice: Path,
+        run: Runner = subprocess.run,
+        server: WhisperServer | None = None,
     ) -> None:
         self.whisper_model, self.piper_voice = whisper_model, piper_voice
         self.run = run
+        self.server = server
         self.listening, self.speaking = threading.Lock(), threading.Lock()
         self.piper: Any = None
 
@@ -189,7 +382,7 @@ class Voice:
         settings = self.piper_voice.with_name(self.piper_voice.name + ".json")
         to_listen = [
             (FFMPEG, on_path(FFMPEG)),
-            (WHISPER_CLI, on_path(WHISPER_CLI)),
+            (self.engine, on_path(self.engine)),
             (str(self.whisper_model), self.whisper_model.is_file()),
         ]
         to_speak = [
@@ -205,6 +398,26 @@ class Voice:
             "text_to_speech": not missing[1],
             "missing": missing[0] + missing[1],
         }
+
+    @property
+    def engine(self) -> str:
+        """The whisper.cpp program this voice runs."""
+        return WHISPER_SERVER if self.server is not None else WHISPER_CLI
+
+    def warm(self) -> bool:
+        """Start the speech engine, if this voice keeps one and can run it. Whether it is
+        running when this returns; a failure to start is not raised."""
+        if self.server is None or not self.availability()["speech_to_text"]:
+            return False
+        try:
+            self.server.start()
+        except VoiceError:
+            return False
+        return True
+
+    def close(self) -> None:
+        if self.server is not None:
+            self.server.stop()
 
     def call(self, arguments: list[str], timeout: float) -> str | None:
         """What a tool printed, or None when it ended with an error."""
@@ -254,6 +467,8 @@ class Voice:
                     )
                 if silent:
                     text = ""
+                elif self.server is not None:
+                    text = clean(self.server.read(wav))
                 else:
                     printed = self.call(
                         whisper_arguments(self.whisper_model, wav), WHISPER_TIMEOUT_S

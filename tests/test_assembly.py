@@ -93,6 +93,7 @@ def test_the_server_serves_the_agent_the_builder_gives(monkeypatch, world):
         rerank=None,
         whisper_model=Path("no-model.bin"),
         piper_voice=Path("no-voice.onnx"),
+        whisper_idle_minutes=30,
     )
     server.build(args)
     built = assembly.assemble(world, FACTS, MODEL, "http://localhost:1")

@@ -29,7 +29,7 @@ flowchart LR
 | [8. The agent with tools](08-agent-with-tools.md) | The tool loop and what it got wrong; the agent rebuilt so code owns what matters |
 | [9. Security testing](09-security-testing.md) | The threat model, planted and direct prompt injection, and what still succeeds |
 | [10. The app](10-the-app.md) | A chat server with an audit of every step, and one harness for every evaluation |
-| [11. How well it did](11-how-well-it-did.md) | The results against the targets, what is missed, and what is pending |
+| [11. How well it did](11-how-well-it-did.md) | The results against the targets, what is missed, and what is not done |
 
 Every figure on these pages is copied, with its qualifiers, from the
 [design](../design.md), the [evaluation report](../eval-report.md), the

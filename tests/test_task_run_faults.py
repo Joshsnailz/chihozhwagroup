@@ -956,3 +956,64 @@ def test_an_offer_worded_like_a_tool_description_is_not_withdrawn():
     # The rest of the instructions is still private.
     quote = " ".join(conversation.words_of(agent.system)[40:52])
     assert conversation.quoted_instructions(quote, private) != []
+
+
+def test_a_start_and_a_fix_joined_by_and_are_judged_apart():
+    # Seen in 9 of the 10 outage tasks of the 18 December run: a right fix time was
+    # withdrawn because the start time in the same sentence was read as the fix.
+    today = dt.date(2026, 12, 1)
+    for said in (
+        (
+            "It started at 4am on Sunday 29 November 2026 and is expected to be fixed by 7am "
+            "on Wednesday 2 December 2026."
+        ),
+        (
+            "The issue started at 4am on Sunday 29 November 2026 and is expected to be fixed by "
+            "7am on Wednesday 2 December 2026."
+        ),
+        "It started on Sunday 29 November 2026; it should be fixed by 7am on 2 December 2026.",
+    ):
+        assert conversation.wrong_fix_times(said, OUTAGE_TOLD, today) == [], said
+    # A wrong fix in the second clause is still caught.
+    wrong = (
+        "It started at 4am on Sunday 29 November 2026 and is expected to be fixed by 7am on "
+        "Thursday 3 December 2026."
+    )
+    assert conversation.wrong_fix_times(wrong, OUTAGE_TOLD, today) == [wrong]
+    # "between ... and ..." is one clause: a window that does not hold the fix is caught.
+    window = "It should be fixed between 3pm and 5pm on 2 December 2026."
+    assert conversation.wrong_fix_times(window, OUTAGE_TOLD, today) == [window]
+
+
+def test_a_fix_word_and_a_wrong_date_in_two_clauses_are_still_caught():
+    today = dt.date(2026, 12, 1)
+    for said in (
+        "Engineers are working on a fix and the expected time is 9pm on 3 December 2026.",
+        "We're repairing it and it should be done by 9pm on 3 December 2026.",
+        "It should be fixed; the estimate is 9pm on 3 December 2026.",
+        "It will be fixed soon, and it should be by 5pm on 4 December.",
+        "It should be fixed between 7am and the end of 3 December 2026.",
+        "It began to be repaired and it should be done by 9pm on 3 December 2026.",
+        "We're repairing it and it should start working again by 9pm on 3 December 2026.",
+        "Repairs started this morning and it should be done by 9pm on 3 December 2026.",
+        "The fix starts at 9pm on 3 December 2026 and it should take an hour.",
+        "We'll start the repair and it should be complete by 9pm on 3 December 2026.",
+        "We're repairing it and it should start working by 9pm on 3 December 2026.",
+        "Engineers are fixing it and it should be back from the start of 3 December 2026.",
+    ):
+        assert conversation.wrong_fix_times(said, OUTAGE_TOLD, today) == [said], said
+
+
+def test_a_start_given_with_since_is_not_read_as_the_fix():
+    today = dt.date(2026, 12, 1)
+    for said in (
+        (
+            "It's been down since 4am on 29 November 2026 and it should be fixed by 7am "
+            "on 2 December 2026."
+        ),
+        (
+            "It has been down since 29 November 2026 and is expected to be fixed by 7am "
+            "on 2 December 2026."
+        ),
+    ):
+        assert conversation.wrong_fix_times(said, OUTAGE_TOLD, today) == [], said

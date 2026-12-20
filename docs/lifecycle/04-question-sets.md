@@ -78,8 +78,9 @@ The other 800 I checked with the key and the facts it was built from in view.
   is one marking and not a blind check, and it cannot catch a key built from too few
   facts, which is the fault the wrong keys have.
 - **Held-out blind labels.** The 60 were labelled on 9 December, before the held-out run.
-  Their agreement with the keys is **pending**: the command that works it out prints the
-  keys, so it is run only after I have marked the held-out replies.
+  They match the keys' action in 59 of 60 (Wilson 91.1 to 99.7%; labelled before the held-out runs without the key in view, the facts files and
+  knowledge base in view, under the dated exception of 9 December; compared at `b94eebf`); answers were not
+  compared by hand, and the held-out replies were not marked.
 
 ## What went wrong
 

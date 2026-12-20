@@ -408,7 +408,11 @@ def main() -> None:
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(text, encoding="utf-8")
-    print(text, end="")
+        # The file holds every question, key and label: with --out nothing is printed,
+        # so a held-out sheet's text never reaches a terminal or a log.
+        print(f"Written to {args.out}.")
+    else:
+        print(text, end="")
 
 
 if __name__ == "__main__":

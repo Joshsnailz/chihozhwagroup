@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     # PostgreSQL, as `postgresql+psycopg://user:password@host:port/name`. Never printed.
     database_url: str | None = None
     test_database_url: str | None = None
+    # The Whisper model file the app's speech engine loads; the data folder's copy when unset.
+    whisper_model: str | None = None
 
 
 def database_url(test: bool = False) -> str:
